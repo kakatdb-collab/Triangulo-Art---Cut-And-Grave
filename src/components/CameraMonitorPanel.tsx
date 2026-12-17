@@ -259,7 +259,7 @@ export const CameraMonitorPanel: React.FC<CameraMonitorPanelProps> = ({
             }`}
           >
             <Video className="w-3 h-3" />
-            Chapa 2D
+            Tela Webcam
           </button>
           <button
             type="button"

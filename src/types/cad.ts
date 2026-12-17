@@ -10,7 +10,34 @@ export type WorkspaceTab =
   | 'camera'
   | 'admin';
 
-export type ViewportMode = '2d' | '3d' | 'gcode' | 'split';
+export type ViewportMode = '2d' | '3d' | 'gcode' | 'split' | 'webcam';
+
+export type LaserFrameMode = 'rect' | 'contour' | 'corners';
+
+export interface LaserAlignmentConfig {
+  focusPowerPct: number; // Safe clamped 0.5..5.0%
+  frameSpeedMmMin: number; // 600..4000 mm/min
+  autoOffSeconds: 30 | 60 | 120;
+  frameMode: LaserFrameMode;
+  frameWithLaser: boolean;
+}
+
+export interface WebcamSheetQuad {
+  topLeft: Point2D; // normalized 0..1 image coords
+  topRight: Point2D;
+  bottomRight: Point2D;
+  bottomLeft: Point2D;
+}
+
+export interface WebcamSheetCalibration {
+  corners: WebcamSheetQuad;
+  detected: boolean;
+  detectionConfidence: number; // 0..100
+  simulateProjectOverlay: boolean;
+  showLaserCrosshair: boolean;
+  overlayOpacity: number; // 0.25..1.0
+  lockCorners: boolean;
+}
 
 export type LayerRole = 'cut' | 'engrave' | 'score';
 

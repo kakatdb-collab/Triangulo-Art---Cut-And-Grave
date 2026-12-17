@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
+  Camera,
   Cpu,
   Download,
   FolderKanban,
+  Frame,
   Gauge,
   Keyboard,
   Laptop,
@@ -14,6 +16,8 @@ import {
   Redo2,
   ShieldCheck,
   SlidersHorizontal,
+  Square,
+  Target,
   Undo2,
   User as UserIcon,
   Volume2,
@@ -34,6 +38,8 @@ import {
   DrawToolMode,
   GrblMachineState,
   JobOriginAnchor,
+  LaserAlignmentConfig,
+  LaserFrameMode,
   LaserPresetMode,
   LayerRole,
   MachineProfile,
@@ -55,6 +61,7 @@ import {
   ThemeId,
   ValidationIssue,
   ViewportMode,
+  WebcamSheetCalibration,
   WorkspaceTab,
 } from './types/cad';
 import {
@@ -169,6 +176,7 @@ import { ValidatorPanel } from './components/ValidatorPanel';
 import { CopilotPanel } from './components/CopilotPanel';
 import { MachineControlPanel } from './components/MachineControlPanel';
 import { CameraMonitorPanel } from './components/CameraMonitorPanel';
+import { WebcamStudioViewport } from './components/WebcamStudioViewport';
 import { RemoteMonitorStandaloneView } from './components/RemoteMonitorStandaloneView';
 import { FloatingMonitorPip } from './components/FloatingMonitorPip';
 import { AccountAuthModal } from './components/AccountAuthModal';
@@ -193,6 +201,12 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { vectorizeTextElementToNormalizedPaths } from './engine/textRasterVectorEngine';
+import { buildTextElementPaths } from './engine/vectorFont';
+import { buildArtworkElementPaths } from './engine/artworkEngine';
+import {
+  analyzeProjectSheetBounds,
+  DEFAULT_WEBCAM_SHEET_QUAD,
+} from './engine/webcamHomography';
 import {
   loadShortcutMap,
   matchShortcutAction,
@@ -203,6 +217,26 @@ import {
 
 const MACHINE_SETUP_STORAGE_KEY = 'cutandgrave_machine_setup_confirmed_v1';
 const HOST_STATION_STORAGE_KEY = 'cutandgrave_host_station_enabled_v1';
+const LASER_ALIGNMENT_STORAGE_KEY = 'cutandgrave_laser_alignment_v1';
+const WEBCAM_CALIBRATION_STORAGE_KEY = 'cutandgrave_webcam_sheet_cal_v1';
+
+const DEFAULT_LASER_ALIGNMENT: LaserAlignmentConfig = {
+  focusPowerPct: 1.5,
+  frameSpeedMmMin: 1800,
+  autoOffSeconds: 60,
+  frameMode: 'rect',
+  frameWithLaser: true,
+};
+
+const DEFAULT_WEBCAM_CALIBRATION: WebcamSheetCalibration = {
+  corners: DEFAULT_WEBCAM_SHEET_QUAD,
+  detected: false,
+  detectionConfidence: 0,
+  simulateProjectOverlay: true,
+  showLaserCrosshair: true,
+  overlayOpacity: 0.85,
+  lockCorners: false,
+};
 
 const DEFAULT_CAMERA_OVERLAY: CameraOverlayConfig = {
   enabled: false,
@@ -354,7 +388,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [myActiveSessions, setMyActiveSessions] = useState<RemoteMonitorSession[]>([]);
   const [watchingSession, setWatchingSession] = useState<RemoteMonitorSession | null>(null);
 
-  // Webcam & IP Camera Bed Overlay
+  // Webcam & Dedicated Sheet Alignment Studio State
   const webcamVideoRef = useRef<HTMLVideoElement | null>(null);
   const webcamStreamRef = useRef<MediaStream | null>(null);
   const cameraUrlImgRef = useRef<HTMLImageElement | null>(null);
@@ -362,6 +396,49 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [availableCameras, setAvailableCameras] = useState<Array<{ deviceId: string; label: string }>>([]);
   const [webcamActive, setWebcamActive] = useState(false);
   const [webcamError, setWebcamError] = useState<string | null>(null);
+
+  // Low-Power Visual Focus Spot (with Safety Auto-Off) & Multi-Mode Laser Framing
+  const [alignmentConfig, setAlignmentConfig] = useState<LaserAlignmentConfig>(() => {
+    try {
+      const raw = localStorage.getItem(LASER_ALIGNMENT_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<LaserAlignmentConfig>;
+        return {
+          ...DEFAULT_LASER_ALIGNMENT,
+          ...parsed,
+          focusPowerPct: Math.max(0.5, Math.min(5, Number(parsed.focusPowerPct ?? 1.5))),
+          frameSpeedMmMin: Math.max(600, Math.min(4000, Number(parsed.frameSpeedMmMin ?? 1800))),
+          autoOffSeconds:
+            parsed.autoOffSeconds === 30 || parsed.autoOffSeconds === 120 ? parsed.autoOffSeconds : 60,
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_LASER_ALIGNMENT;
+  });
+  const [focusActive, setFocusActive] = useState(false);
+  const [focusRemainingSec, setFocusRemainingSec] = useState<number>(DEFAULT_LASER_ALIGNMENT.autoOffSeconds);
+  const [framingActive, setFramingActive] = useState(false);
+  const [framingCornerIndex, setFramingCornerIndex] = useState<number | null>(null);
+
+  const [webcamCalibration, setWebcamCalibration] = useState<WebcamSheetCalibration>(() => {
+    try {
+      const raw = localStorage.getItem(WEBCAM_CALIBRATION_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<WebcamSheetCalibration>;
+        if (parsed.corners?.topLeft && parsed.corners?.topRight && parsed.corners?.bottomRight && parsed.corners?.bottomLeft) {
+          return {
+            ...DEFAULT_WEBCAM_CALIBRATION,
+            ...parsed,
+          };
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_WEBCAM_CALIBRATION;
+  });
 
   // Live Remote Monitoring Broadcast
   const [broadcastInfo, setBroadcastInfo] = useState<{
@@ -1070,7 +1147,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         deviceId: requestedDeviceId ?? prev.deviceId,
       }));
       void handleRefreshCameras();
-      notify('Webcam conectada e projetada sobre a chapa 2D.');
+      notify('Webcam conectada na Tela Exclusiva da Webcam.');
     } catch (err) {
       const msg =
         err instanceof Error && err.name === 'NotAllowedError'
@@ -1099,17 +1176,275 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       sourceType: 'snapshot',
       enabled: true,
     }));
-    notify('Foto fixa da chapa capturada — posicione suas peças com precisão.');
+    notify('Foto fixa da chapa capturada — ajuste os 4 cantos na Tela da Webcam.');
   };
 
-  // Cleanup webcam tracks on unmount
+  // Persist laser alignment & webcam sheet calibration
+  useEffect(() => {
+    try {
+      localStorage.setItem(LASER_ALIGNMENT_STORAGE_KEY, JSON.stringify(alignmentConfig));
+    } catch {
+      // ignore storage errors
+    }
+  }, [alignmentConfig]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WEBCAM_CALIBRATION_STORAGE_KEY, JSON.stringify(webcamCalibration));
+    } catch {
+      // ignore storage errors
+    }
+  }, [webcamCalibration]);
+
+  // Safety auto-off countdown for Low-Power Visual Focus Spot
+  const machineForFocusRef = useRef(machine);
+  machineForFocusRef.current = machine;
+
+  useEffect(() => {
+    if (!focusActive) return;
+    if (machineState.jobRunning) {
+      setFocusActive(false);
+      void grblController.toggleFocusAim(false, machineForFocusRef.current);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setFocusRemainingSec((prev) => {
+        if (prev <= 1) {
+          setFocusActive(false);
+          void grblController.toggleFocusAim(false, machineForFocusRef.current);
+          notify('Ponto de foco desligado automaticamente por segurança (M5).');
+          return alignmentConfig.autoOffSeconds;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [focusActive, machineState.jobRunning, alignmentConfig.autoOffSeconds]);
+
+  // Shut off focus beam automatically if USB disconnects while focus is active
+  useEffect(() => {
+    if (!machineState.connected && focusActive) {
+      setFocusActive(false);
+    }
+  }, [machineState.connected, focusActive]);
+
+  // Cleanup webcam tracks & laser focus/framing on unmount
   useEffect(() => {
     return () => {
       if (webcamStreamRef.current) {
         webcamStreamRef.current.getTracks().forEach((t) => t.stop());
       }
+      grblController.stopFraming();
+      void grblController.toggleFocusAim(false, machineForFocusRef.current);
     };
   }, []);
+
+  const handleChangeAlignmentConfig = (patch: Partial<LaserAlignmentConfig>) => {
+    setAlignmentConfig((prev) => {
+      const next: LaserAlignmentConfig = {
+        ...prev,
+        ...patch,
+        focusPowerPct: Math.max(0.5, Math.min(5, Number((patch.focusPowerPct ?? prev.focusPowerPct).toFixed(1)))),
+        frameSpeedMmMin: Math.max(600, Math.min(4000, Math.round(patch.frameSpeedMmMin ?? prev.frameSpeedMmMin))),
+      };
+      if (focusActive && patch.focusPowerPct !== undefined && machineState.connected) {
+        void grblController.toggleFocusAim(true, machine, next.focusPowerPct);
+      }
+      if (!focusActive && patch.autoOffSeconds !== undefined) {
+        setFocusRemainingSec(next.autoOffSeconds);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleFocus = async () => {
+    if (machineState.jobRunning) {
+      notify('Não é possível acionar o Ponto de Foco durante um corte ativo.');
+      return;
+    }
+    if (focusActive) {
+      setFocusActive(false);
+      setFocusRemainingSec(alignmentConfig.autoOffSeconds);
+      await grblController.toggleFocusAim(false, machine);
+      notify('Ponto de foco desligado (M5).');
+      return;
+    }
+    if (framingActive) {
+      grblController.stopFraming();
+      setFramingActive(false);
+      setFramingCornerIndex(null);
+    }
+    setFocusRemainingSec(alignmentConfig.autoOffSeconds);
+    setFocusActive(true);
+    await grblController.toggleFocusAim(true, machine, alignmentConfig.focusPowerPct);
+    if (machineState.connected) {
+      notify(
+        `Ponto de foco ligado em ${alignmentConfig.focusPowerPct.toFixed(1)}% — auto-off em ${alignmentConfig.autoOffSeconds}s.`
+      );
+    } else {
+      notify(
+        `Modo Ponto de Foco ativo (${alignmentConfig.focusPowerPct.toFixed(1)}%). Conecte a máquina USB para emitir o feixe real.`
+      );
+    }
+  };
+
+  const handleStopFrame = () => {
+    grblController.stopFraming();
+    setFramingActive(false);
+    setFramingCornerIndex(null);
+    notify('Framing interrompido imediatamente (M5).');
+  };
+
+  const handleRunFrame = async (modeOverride?: LaserFrameMode) => {
+    if (machineState.jobRunning) {
+      notify('Aguarde o término do corte antes de iniciar o Framing.');
+      return;
+    }
+    if (!machineState.connected) {
+      notify('Conecte a máquina USB primeiro para executar o Framing Laser na mesa.');
+      return;
+    }
+    const mode = modeOverride ?? alignmentConfig.frameMode;
+    if (modeOverride && modeOverride !== alignmentConfig.frameMode) {
+      setAlignmentConfig((prev) => ({ ...prev, frameMode: modeOverride }));
+    }
+
+    if (focusActive) {
+      setFocusActive(false);
+      await grblController.toggleFocusAim(false, machine);
+    }
+
+    // Gather actual active-sheet vertices for Contorno Real (Rubber-Band) framing
+    const contourPointsMm: Point2D[] = [];
+    for (const p of panels) {
+      if ((p.sheetIndex ?? 0) !== activeSheetIndex || p.hidden) continue;
+      for (const path of p.paths) {
+        const step = Math.max(1, Math.floor(path.points.length / 40));
+        for (let i = 0; i < path.points.length; i += step) {
+          contourPointsMm.push({
+            x: p.nestedX + path.points[i].x,
+            y: p.nestedY + path.points[i].y,
+          });
+        }
+      }
+    }
+    for (const t of textElements) {
+      if (t.sheetIndex !== activeSheetIndex || !t.enabled) continue;
+      const paths = buildTextElementPaths(t);
+      for (const path of paths) {
+        const step = Math.max(1, Math.floor(path.points.length / 20));
+        for (let i = 0; i < path.points.length; i += step) {
+          contourPointsMm.push(path.points[i]);
+        }
+      }
+    }
+    for (const a of artworkElements) {
+      if (a.sheetIndex !== activeSheetIndex || !a.enabled) continue;
+      const paths = buildArtworkElementPaths(a);
+      for (const path of paths) {
+        const step = Math.max(1, Math.floor(path.points.length / 20));
+        for (let i = 0; i < path.points.length; i += step) {
+          contourPointsMm.push(path.points[i]);
+        }
+      }
+    }
+
+    const modeLabels: Record<LaserFrameMode, string> = {
+      rect: 'Retangular',
+      contour: 'Contorno Real',
+      corners: '4 Cantos',
+    };
+    setFramingActive(true);
+    setFramingCornerIndex(null);
+    notify(
+      `Framing ${modeLabels[mode]} iniciado (${alignmentConfig.frameWithLaser ? `${alignmentConfig.focusPowerPct.toFixed(1)}%` : 'laser desligado'} · ${alignmentConfig.frameSpeedMmMin} mm/min).`
+    );
+    try {
+      await grblController.runFrame(gcodeProgram.boundsMm, machine, alignmentConfig.frameWithLaser, {
+        startFrom,
+        jobOrigin,
+        sheetHeightMm: sheetConfig.heightMm,
+        mode,
+        powerPct: alignmentConfig.focusPowerPct,
+        speedMmMin: alignmentConfig.frameSpeedMmMin,
+        contourPointsMm,
+        onCornerStep: (idx) => setFramingCornerIndex(idx),
+      });
+    } finally {
+      setFramingActive(false);
+      setFramingCornerIndex(null);
+    }
+  };
+
+  const handleNudgeActiveSheetProjectMm = (dxMm: number, dyMm: number) => {
+    if (Math.abs(dxMm) < 0.001 && Math.abs(dyMm) < 0.001) return;
+    setPanels((prev) =>
+      prev.map((p) =>
+        (p.sheetIndex ?? 0) === activeSheetIndex && !p.hidden && !p.locked
+          ? {
+              ...p,
+              nestedX: Number((p.nestedX + dxMm).toFixed(2)),
+              nestedY: Number((p.nestedY + dyMm).toFixed(2)),
+            }
+          : p
+      )
+    );
+    setTextElements((prev) =>
+      prev.map((t) =>
+        t.sheetIndex === activeSheetIndex && t.enabled
+          ? {
+              ...t,
+              x: Number((t.x + dxMm).toFixed(2)),
+              y: Number((t.y + dyMm).toFixed(2)),
+            }
+          : t
+      )
+    );
+    setArtworkElements((prev) =>
+      prev.map((a) =>
+        a.sheetIndex === activeSheetIndex && a.enabled
+          ? {
+              ...a,
+              x: Number((a.x + dxMm).toFixed(2)),
+              y: Number((a.y + dyMm).toFixed(2)),
+            }
+          : a
+      )
+    );
+  };
+
+  const handleFitProjectToSheet = () => {
+    const analysis = analyzeProjectSheetBounds(
+      panels,
+      textElements,
+      artworkElements,
+      sheetConfig,
+      activeSheetIndex
+    );
+    if (analysis.totalItems === 0) {
+      notify('Nenhum elemento ativo na chapa para encaixar.');
+      return;
+    }
+    const { minX, minY, maxX, maxY } = analysis.projectBoundsMm;
+    const margin = Math.max(0, Math.min(sheetConfig.marginMm, 12));
+    const usableW = Math.max(10, sheetConfig.widthMm - margin * 2);
+    const usableH = Math.max(10, sheetConfig.heightMm - margin * 2);
+    const projW = maxX - minX;
+    const projH = maxY - minY;
+
+    if (projW <= usableW + 0.1 && projH <= usableH + 0.1) {
+      const targetMinX = margin + (usableW - projW) / 2;
+      const targetMinY = margin + (usableH - projH) / 2;
+      const dx = Number((targetMinX - minX).toFixed(2));
+      const dy = Number((targetMinY - minY).toFixed(2));
+      pushHistory();
+      handleNudgeActiveSheetProjectMm(dx, dy);
+      notify('Projeto centralizado e encaixado dentro dos limites seguros da chapa!');
+    } else {
+      handleRepackSheets();
+      notify('Projeto excedia a área útil — Auto-Nesting redistribuiu as peças respeitando a chapa.');
+    }
+  };
 
   // Capture compressed frame for remote live monitoring (Webcam preferred, 2D CAD fallback)
   const captureMonitorFrameJpeg = (): string | null => {
@@ -3302,7 +3637,14 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             <button
               key={id}
               type="button"
-              onClick={() => setActiveTab(id)}
+              onClick={() => {
+                setActiveTab(id);
+                if (id === 'camera') {
+                  setViewportMode('webcam');
+                } else if (viewportMode === 'webcam') {
+                  setViewportMode('2d');
+                }
+              }}
               className={`py-3.5 border-b-2 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
                 activeTab === id
                   ? 'border-[var(--accent)] text-[var(--text-primary)]'
@@ -3490,19 +3832,88 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               ['3d', '3D Montagem'],
               ['gcode', 'Simulador G-Code'],
               ['split', 'Dividido 2D+3D'],
+              ['webcam', 'Tela Webcam'],
             ] as Array<[ViewportMode, string]>
           ).map(([mode, label]) => (
             <button
               key={mode}
               type="button"
               onClick={() => setViewportMode(mode)}
-              className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap ${
+              className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap flex items-center gap-1 ${
                 viewportMode === mode ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
               }`}
             >
+              {mode === 'webcam' && <Camera className="w-3 h-3" />}
               {label}
             </button>
           ))}
+        </div>
+
+        {/* Quick Optical Alignment Bar: Low-Power Visual Focus + Multi-Mode Laser Framing */}
+        <div className="flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-hairline surface-panel shrink-0">
+          <button
+            type="button"
+            disabled={machineState.jobRunning}
+            onClick={() => void handleToggleFocus()}
+            className={`px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-40 ${
+              focusActive
+                ? 'bg-amber-500 text-slate-950 shadow-[0_0_10px_rgba(245,158,11,0.45)]'
+                : 'text-amber-300 hover:bg-amber-500/15'
+            }`}
+            title={`Ponto de foco visual em baixa potência (${alignmentConfig.focusPowerPct.toFixed(1)}%) com auto-off de segurança em ${alignmentConfig.autoOffSeconds}s`}
+          >
+            <Target className="w-3 h-3" />
+            <span>
+              {focusActive
+                ? `Foco ${String(Math.floor(focusRemainingSec / 60)).padStart(2, '0')}:${String(
+                    focusRemainingSec % 60
+                  ).padStart(2, '0')}`
+                : `Foco ${alignmentConfig.focusPowerPct.toFixed(1)}%`}
+            </span>
+          </button>
+
+          <span className="h-3.5 w-px bg-[var(--border-hairline)]" />
+
+          <select
+            aria-label="Modo de Framing Laser"
+            value={alignmentConfig.frameMode}
+            onChange={(e) => handleChangeAlignmentConfig({ frameMode: e.target.value as LaserFrameMode })}
+            className="bg-transparent text-[11px] text-muted hover:text-[var(--text-primary)] focus:outline-none cursor-pointer pr-0.5"
+            title="Modo de Framing (contorno em baixa potência antes de gravar)"
+          >
+            <option value="rect" className="bg-[#131924] text-white">
+              Retangular
+            </option>
+            <option value="contour" className="bg-[#131924] text-white">
+              Contorno Real
+            </option>
+            <option value="corners" className="bg-[#131924] text-white">
+              4 Cantos
+            </option>
+          </select>
+
+          {framingActive ? (
+            <button
+              type="button"
+              onClick={handleStopFrame}
+              className="px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap animate-pulse"
+              title="Parar Framing imediatamente e desligar laser (M5)"
+            >
+              <Square className="w-2.5 h-2.5 fill-current" />
+              Parar
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!machineState.connected || machineState.jobRunning}
+              onClick={() => void handleRunFrame()}
+              className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-200 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap disabled:opacity-40 transition-colors"
+              title="Executar Framing Laser em baixa potência para conferir o posicionamento na chapa antes de gravar"
+            >
+              <Frame className="w-3 h-3" />
+              Framing
+            </button>
+          )}
         </div>
 
         {/* Active Material & Sheet Size Readout */}
@@ -3839,6 +4250,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               remoteJobs={remoteJobs}
               onDispatchRemoteJob={handleDispatchRemoteJob}
               onSendRemoteJobCommand={handleSendRemoteJobCommand}
+              alignmentConfig={alignmentConfig}
+              onChangeAlignmentConfig={handleChangeAlignmentConfig}
+              focusActive={focusActive}
+              focusRemainingSec={focusRemainingSec}
+              framingActive={framingActive}
+              framingCornerIndex={framingCornerIndex}
+              onToggleFocus={() => void handleToggleFocus()}
+              onRunFrame={(mode) => void handleRunFrame(mode)}
+              onStopFrame={handleStopFrame}
             />
           )}
           {activeTab === 'camera' && (
@@ -3936,24 +4356,26 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             }}
           />
 
-          <ContextualTransformBar
-            selectedPanels={activeSelectedPanels}
-            onMirror={handleMirrorSelected}
-            onAlign={handleAlignSelected}
-            onDistribute={handleDistributeSelected}
-            onZOrder={handleZOrderSelected}
-            onCreateGridArray={handleCreateGridArrayAction}
-            onCreateCircularArray={handleCreateCircularArrayAction}
-            onCreateOutline={handleCreateOutlineAction}
-            onSimplifyPaths={handleSimplifySelectedPaths}
-            onResizeSelectedNumeric={handleResizeSelectedNumeric}
-            onMoveSelectedNumeric={handleMoveSelectedNumeric}
-            onRotateSelected={handleRotateSelectedAction}
-            onApplyCornerRadius={handleApplyCornerRadiusAction}
-            onOpenProjectInfo={handleOpenProjectInfoModal}
-            showObjectsPanel={showObjectsPanel}
-            onToggleObjectsPanel={() => setShowObjectsPanel((v) => !v)}
-          />
+          {viewportMode !== 'webcam' && (
+            <ContextualTransformBar
+              selectedPanels={activeSelectedPanels}
+              onMirror={handleMirrorSelected}
+              onAlign={handleAlignSelected}
+              onDistribute={handleDistributeSelected}
+              onZOrder={handleZOrderSelected}
+              onCreateGridArray={handleCreateGridArrayAction}
+              onCreateCircularArray={handleCreateCircularArrayAction}
+              onCreateOutline={handleCreateOutlineAction}
+              onSimplifyPaths={handleSimplifySelectedPaths}
+              onResizeSelectedNumeric={handleResizeSelectedNumeric}
+              onMoveSelectedNumeric={handleMoveSelectedNumeric}
+              onRotateSelected={handleRotateSelectedAction}
+              onApplyCornerRadius={handleApplyCornerRadiusAction}
+              onOpenProjectInfo={handleOpenProjectInfoModal}
+              showObjectsPanel={showObjectsPanel}
+              onToggleObjectsPanel={() => setShowObjectsPanel((v) => !v)}
+            />
+          )}
 
           <div className="flex-1 min-h-0 flex overflow-hidden">
             {(viewportMode === '2d' || viewportMode === 'split') && (
@@ -4015,7 +4437,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     onMovePanelsMulti={handleMovePanelsMulti}
                     onResizePanel={handleResizePanel}
                     onUpdateText={handleUpdateText}
-                    cameraOverlay={cameraOverlay}
+                    cameraOverlay={{ ...cameraOverlay, enabled: false }}
                     cameraVideoElement={webcamVideoRef.current}
                     cameraUrlImageElement={cameraUrlImgRef.current}
                     onLassoWeld={handleLassoWeld}
@@ -4057,6 +4479,54 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     program={gcodeProgram}
                     machine={machine}
                     theme={theme}
+                  />
+                </div>
+              )}
+
+              {viewportMode === 'webcam' && (
+                <div className="w-full h-full min-w-0">
+                  <WebcamStudioViewport
+                    webcamActive={webcamActive}
+                    webcamError={webcamError}
+                    webcamVideoElement={webcamVideoRef.current}
+                    cameraUrlImageElement={cameraUrlImgRef.current}
+                    cameraStreamUrl={cameraOverlay.streamUrl}
+                    cameraSourceType={cameraOverlay.sourceType}
+                    snapshotDataUrl={cameraOverlay.snapshotDataUrl ?? undefined}
+                    onStartWebcam={() => void handleStartWebcam(cameraOverlay.deviceId || undefined)}
+                    onStopWebcam={handleStopWebcam}
+                    onCaptureSnapshot={handleCaptureBedSnapshot}
+                    onUploadBedPhoto={(dataUrl) => {
+                      setCameraOverlay((prev) => ({
+                        ...prev,
+                        sourceType: 'snapshot',
+                        snapshotDataUrl: dataUrl,
+                        enabled: true,
+                      }));
+                      notify('Foto da mesa carregada — clique em Detectar Chapa para alinhar os 4 cantos.');
+                    }}
+                    panels={panels}
+                    textElements={textElements}
+                    artworkElements={artworkElements}
+                    layers={layers}
+                    sheetConfig={sheetConfig}
+                    activeSheetIndex={activeSheetIndex}
+                    calibration={webcamCalibration}
+                    onChangeCalibration={(patch) =>
+                      setWebcamCalibration((prev) => ({ ...prev, ...patch }))
+                    }
+                    onBeginDragTransform={pushHistory}
+                    onNudgeProjectMm={handleNudgeActiveSheetProjectMm}
+                    onFitProjectToSheet={handleFitProjectToSheet}
+                    machineState={machineState}
+                    alignmentConfig={alignmentConfig}
+                    focusActive={focusActive}
+                    focusRemainingSec={focusRemainingSec}
+                    framingActive={framingActive}
+                    onToggleFocus={() => void handleToggleFocus()}
+                    onRunFrame={(mode) => void handleRunFrame(mode)}
+                    onStopFrame={handleStopFrame}
+                    onBackToCad={() => setViewportMode('2d')}
                   />
                 </div>
               )}

@@ -26,6 +26,7 @@ import {
   Smartphone,
   Sparkles,
   Square,
+  Target,
   Terminal,
   Trash2,
   Unplug,
@@ -40,6 +41,8 @@ import {
   GrblMachineState,
   GrblMacro,
   JobOriginAnchor,
+  LaserAlignmentConfig,
+  LaserFrameMode,
   LaserPresetMode,
   MachineProfile,
   MaterialPreset,
@@ -104,6 +107,16 @@ interface MachineControlPanelProps {
   remoteJobs: RemoteCutJob[];
   onDispatchRemoteJob: (station: RemoteCutStation) => Promise<void>;
   onSendRemoteJobCommand: (jobId: string, command: RemoteControlCommand) => Promise<void>;
+  // Shared Optical Focus & Multi-Mode Framing Controls
+  alignmentConfig: LaserAlignmentConfig;
+  onChangeAlignmentConfig: (patch: Partial<LaserAlignmentConfig>) => void;
+  focusActive: boolean;
+  focusRemainingSec: number;
+  framingActive: boolean;
+  framingCornerIndex: number | null;
+  onToggleFocus: () => void;
+  onRunFrame: (modeOverride?: LaserFrameMode) => void;
+  onStopFrame: () => void;
 }
 
 const ORIGIN_GRID: JobOriginAnchor[] = [
@@ -150,9 +163,17 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   remoteJobs,
   onDispatchRemoteJob,
   onSendRemoteJobCommand,
+  alignmentConfig,
+  onChangeAlignmentConfig,
+  focusActive,
+  focusRemainingSec,
+  framingActive,
+  framingCornerIndex,
+  onToggleFocus,
+  onRunFrame,
+  onStopFrame,
 }) => {
   const [jogStep, setJogStep] = useState(10);
-  const [aimOn, setAimOn] = useState(false);
   const [connectingUsb, setConnectingUsb] = useState(false);
   const [autoHomeOnConnect, setAutoHomeOnConnect] = useState(true);
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -623,21 +644,161 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           </button>
           <button
             type="button"
-            disabled={!machineState.connected}
-            onClick={() => {
-              const next = !aimOn;
-              setAimOn(next);
-              void grblController.toggleFocusAim(next, machine);
-            }}
-            className={`col-span-2 p-1.5 rounded border text-[11px] font-medium disabled:opacity-40 ${
-              aimOn
-                ? 'border-[var(--warning)] bg-amber-500/15 text-[var(--warning)]'
-                : 'border-hairline surface-elevated text-muted'
+            disabled={!machineState.connected || machineState.jobRunning}
+            onClick={onToggleFocus}
+            className={`col-span-2 p-1.5 rounded border text-[11px] font-semibold flex items-center justify-center gap-1 disabled:opacity-40 ${
+              focusActive
+                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                : 'border-hairline surface-elevated text-muted hover:border-amber-400 hover:text-[var(--text-primary)]'
             }`}
           >
-            {aimOn ? 'Desligar Mira (M5)' : `Mira ${machine.frameMacroPowerPct}% (M3)`}
+            <Target className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            {focusActive
+              ? `Desligar Foco · 00:${String(focusRemainingSec).padStart(2, '0')}`
+              : `Ponto Foco ${alignmentConfig.focusPowerPct.toFixed(1)}%`}
           </button>
         </div>
+      </div>
+
+      {/* Optical Alignment: Low-Power Focus Spot + Multi-Mode Framing (Rect / Contorno / 4 Cantos) */}
+      <div className="p-2.5 rounded-lg border border-hairline surface-elevated space-y-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-semibold flex items-center gap-1.5">
+            <Target className="w-3.5 h-3.5 text-amber-400" />
+            Foco Visual & Framing Laser
+          </span>
+          <span className="text-[10px] font-mono tabular-nums text-amber-300">
+            {alignmentConfig.focusPowerPct.toFixed(1)}% · {alignmentConfig.frameSpeedMmMin} mm/min
+          </span>
+        </div>
+
+        {/* Safe Power & Framing Speed Sliders */}
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <div className="flex justify-between text-[10px] text-subtle mb-0.5">
+              <span>Potência Segura</span>
+              <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                {alignmentConfig.focusPowerPct.toFixed(1)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.5}
+              max={5.0}
+              step={0.5}
+              value={alignmentConfig.focusPowerPct}
+              onChange={(e) =>
+                onChangeAlignmentConfig({ focusPowerPct: Number(e.target.value) })
+              }
+              className="w-full accent-amber-400"
+            />
+          </div>
+          <div>
+            <div className="flex justify-between text-[10px] text-subtle mb-0.5">
+              <span>Velocidade Frame</span>
+              <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                {alignmentConfig.frameSpeedMmMin}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={600}
+              max={4000}
+              step={100}
+              value={alignmentConfig.frameSpeedMmMin}
+              onChange={(e) =>
+                onChangeAlignmentConfig({ frameSpeedMmMin: Number(e.target.value) })
+              }
+              className="w-full accent-[var(--accent)]"
+            />
+          </div>
+        </div>
+
+        {/* Safety Auto-Off Timer & Laser-On during Framing */}
+        <div className="flex items-center justify-between gap-2 text-[10px]">
+          <label className="flex items-center gap-1.5 cursor-pointer text-muted">
+            <input
+              type="checkbox"
+              checked={alignmentConfig.frameWithLaser}
+              onChange={(e) =>
+                onChangeAlignmentConfig({ frameWithLaser: e.target.checked })
+              }
+              className="accent-amber-400"
+            />
+            Feixe baixo no Framing
+          </label>
+          <div className="flex items-center gap-1">
+            <span className="text-subtle">Auto-OFF:</span>
+            {([30, 60, 120] as const).map((sec) => (
+              <button
+                key={sec}
+                type="button"
+                onClick={() => onChangeAlignmentConfig({ autoOffSeconds: sec })}
+                className={`px-1.5 py-0.5 rounded border font-mono tabular-nums ${
+                  alignmentConfig.autoOffSeconds === sec
+                    ? 'border-amber-400 bg-amber-500/20 text-amber-200 font-semibold'
+                    : 'border-hairline text-muted'
+                }`}
+              >
+                {sec}s
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* 3 Multi-Mode Framing Buttons + Stop */}
+        {framingActive ? (
+          <div className="space-y-1.5">
+            {framingCornerIndex !== null && (
+              <div className="text-[10px] font-mono text-amber-300 text-center">
+                Conferindo Canto {framingCornerIndex + 1} de 4...
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={onStopFrame}
+              className="w-full py-1.5 px-2.5 rounded-md bg-red-600 hover:bg-red-500 text-white font-semibold text-[11px] flex items-center justify-center gap-1.5"
+            >
+              <Square className="w-3.5 h-3.5" />
+              Parar Framing Agora (M5)
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-3 gap-1">
+            {(
+              [
+                ['rect', 'Retangular'],
+                ['contour', 'Contorno Real'],
+                ['corners', '4 Cantos'],
+              ] as Array<[LaserFrameMode, string]>
+            ).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                disabled={!machineState.connected || machineState.jobRunning}
+                onClick={() => {
+                  onChangeAlignmentConfig({ frameMode: mode });
+                  onRunFrame(mode);
+                }}
+                className={`py-1.5 px-1.5 rounded border text-[10px] font-semibold flex items-center justify-center gap-1 transition-colors disabled:opacity-40 ${
+                  alignmentConfig.frameMode === mode
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-hairline surface-panel text-muted hover:text-[var(--text-primary)] hover:border-[var(--accent)]'
+                }`}
+                title={
+                  mode === 'rect'
+                    ? 'Percorre o retângulo da área total do projeto'
+                    : mode === 'contour'
+                      ? 'Percorre o contorno real (Rubber-Band) acompanhando o formato das peças'
+                      : 'Para 1,2s com ponto de foco baixo em cada um dos 4 cantos extremos'
+                }
+              >
+                <Frame className="w-3 h-3 shrink-0" />
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Start From + 9-Point Origin Grid + 1-Click Center Alignment (LightBurn style) */}
@@ -712,19 +873,19 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             <button
               type="button"
               disabled={!machineState.connected || machineState.jobRunning}
-              onClick={() =>
-                void grblController.runFrame(gcodeProgram.boundsMm, machine, aimOn, {
-                  startFrom,
-                  jobOrigin,
-                  sheetHeightMm: sheetConfig.heightMm,
-                })
-              }
+              onClick={() => onRunFrame()}
               className="w-full py-1.5 px-2.5 rounded border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] font-medium flex items-center justify-center gap-1.5 disabled:opacity-40"
             >
               <Frame className="w-3.5 h-3.5" />
               {startFrom === 'current-position' && jobOrigin === 'center'
-                ? 'Enquadrar pelo Centro (Frame)'
-                : 'Enquadrar (Frame)'}
+                ? 'Framing pelo Centro'
+                : `Framing (${
+                    alignmentConfig.frameMode === 'contour'
+                      ? 'Contorno'
+                      : alignmentConfig.frameMode === 'corners'
+                        ? '4 Cantos'
+                        : 'Retangular'
+                  })`}
             </button>
           </div>
 

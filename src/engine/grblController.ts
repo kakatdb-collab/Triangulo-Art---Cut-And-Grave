@@ -4,10 +4,13 @@ import {
   ConsoleLogEntry,
   DetectedHardwareInfo,
   GrblMachineState,
+  LaserFrameMode,
   MachineProfile,
+  Point2D,
   StartFromMode,
 } from '../types/cad';
 import { identifyUsbChip, parseGrblProbeResponses } from './machineAutoDetect';
+import { computeConvexHull2D } from './webcamHomography';
 
 type StateListener = (state: GrblMachineState) => void;
 type LogListener = (entry: ConsoleLogEntry) => void;
@@ -192,6 +195,8 @@ export class GrblController {
   private lastRxTimestamp = 0;
   private jobAborted = false;
   private jobAbortReason: string | null = null;
+  private framingAbortRequested = false;
+  private framingInProgress = false;
   private virtualJobTimer: number | null = null;
   private virtualWorkOffset = { x: 0, y: 0, z: 0 };
   private virtualLimits = { x: 460, y: 460, z: 80 };
@@ -1340,14 +1345,37 @@ export class GrblController {
     await this.sendCommand('G90 G0 X0 Y0');
   }
 
-  public async toggleFocusAim(enable: boolean, machine: MachineProfile) {
+  public async toggleFocusAim(
+    enable: boolean,
+    machine: MachineProfile,
+    powerPctOverride?: number
+  ) {
     if (!this.state.connected || this.state.jobRunning) return;
     const realSMax = this.state.sMax > 0 ? this.state.sMax : machine.sMax;
     if (enable) {
-      const s = Math.max(5, Math.min(realSMax, Math.round((machine.frameMacroPowerPct / 100) * realSMax)));
+      // Strictly cap visual focus spot power to safe 0.5%..5.0% range so it never burns material
+      const safePct = Math.max(
+        0.5,
+        Math.min(5.0, powerPctOverride ?? machine.frameMacroPowerPct ?? 1.5)
+      );
+      const s = Math.max(3, Math.min(realSMax, Math.round((safePct / 100) * realSMax)));
       await this.sendCommand(`M3 S${s}`);
+      this.pushLog('sys', `Ponto de foco visual LIGADO (${safePct.toFixed(1)}% · S${s}).`);
     } else {
       await this.sendCommand('M5');
+      this.pushLog('sys', 'Ponto de foco visual DESLIGADO (M5).');
+    }
+  }
+
+  public isFramingActive(): boolean {
+    return this.framingInProgress;
+  }
+
+  public async stopFraming() {
+    this.framingAbortRequested = true;
+    if (this.state.connected) {
+      await this.sendCommand('M5');
+      this.pushLog('sys', 'Framing interrompido pelo operador (M5).');
     }
   }
 
@@ -1404,70 +1432,155 @@ export class GrblController {
       startFrom?: StartFromMode;
       jobOrigin?: string;
       sheetHeightMm?: number;
+      mode?: LaserFrameMode;
+      powerPct?: number;
+      speedMmMin?: number;
+      contourPointsMm?: Point2D[];
+      onCornerStep?: (cornerIndex: number | null) => void;
     }
   ) {
     if (!this.state.connected || this.state.jobRunning) return;
     if (this.state.status === 'Alarm') {
-      this.pushLog('err', 'Máquina em Alarme — faça Home ($H) ou destrave ($X) antes do Enquadramento.');
+      this.pushLog('err', 'Máquina em Alarme — faça Home ($H) ou destrave ($X) antes do Framing.');
       return;
     }
 
     const startFrom = options?.startFrom ?? 'absolute';
     const jobOrigin = options?.jobOrigin ?? 'bottom-left';
+    const frameMode: LaserFrameMode = options?.mode ?? 'rect';
     const limits = this.getEffectiveLimitsMm(machine);
     const originSheetH = options?.sheetHeightMm ?? machine.bedHeightMm;
     const realSMax = this.state.sMax > 0 ? this.state.sMax : machine.sMax;
-    const s = laserAimOn ? Math.max(5, Math.min(realSMax, Math.round((machine.frameMacroPowerPct / 100) * realSMax))) : 0;
+    const safePct = Math.max(
+      0.5,
+      Math.min(5.0, options?.powerPct ?? machine.frameMacroPowerPct ?? 1.5)
+    );
+    const s = laserAimOn
+      ? Math.max(3, Math.min(realSMax, Math.round((safePct / 100) * realSMax)))
+      : 0;
 
-    let x0: number;
-    let x1: number;
-    let y0: number;
-    let y1: number;
-
-    if (startFrom === 'absolute') {
-      // Home-Anchored sheet coordinates: sheet bottom-left (0, originSheetH) = Machine Home (0, 0)
-      x0 = Math.max(0, Math.min(limits.x, boundsMm.minX));
-      x1 = Math.max(0, Math.min(limits.x, boundsMm.maxX));
-      y0 = Math.max(0, Math.min(limits.y, originSheetH - boundsMm.maxY));
-      y1 = Math.max(0, Math.min(limits.y, originSheetH - boundsMm.minY));
-    } else {
+    const mapSheetPointToGrbl = (pt: Point2D): Point2D => {
+      if (startFrom === 'absolute') {
+        return {
+          x: Math.max(0, Math.min(limits.x, pt.x)),
+          y: Math.max(0, Math.min(limits.y, originSheetH - pt.y)),
+        };
+      }
       const bw = Math.max(0.5, boundsMm.maxX - boundsMm.minX);
       const bh = Math.max(0.5, boundsMm.maxY - boundsMm.minY);
       const col = jobOrigin.includes('left') ? 0 : jobOrigin.includes('right') ? 1 : 0.5;
       const row = jobOrigin.includes('bottom') ? 0 : jobOrigin.includes('top') ? 1 : 0.5;
-      x0 = -bw * col;
-      x1 = bw * (1 - col);
-      y0 = -bh * row;
-      y1 = bh * (1 - row);
-    }
+      const ox = boundsMm.minX + bw * col;
+      const oy = boundsMm.maxY - bh * row;
+      return {
+        x: pt.x - ox,
+        y: oy - pt.y,
+      };
+    };
 
-    const safeRapid = Math.min(
+    const pBL = mapSheetPointToGrbl({ x: boundsMm.minX, y: boundsMm.maxY });
+    const pBR = mapSheetPointToGrbl({ x: boundsMm.maxX, y: boundsMm.maxY });
+    const pTR = mapSheetPointToGrbl({ x: boundsMm.maxX, y: boundsMm.minY });
+    const pTL = mapSheetPointToGrbl({ x: boundsMm.minX, y: boundsMm.minY });
+
+    const maxHwRate = Math.min(
       machine.rapidSpeedMmMin,
-      Number.isFinite(this.eepromMap[110]) && this.eepromMap[110] > 100 ? this.eepromMap[110] : machine.rapidSpeedMmMin,
-      Number.isFinite(this.eepromMap[111]) && this.eepromMap[111] > 100 ? this.eepromMap[111] : machine.rapidSpeedMmMin
+      Number.isFinite(this.eepromMap[110]) && this.eepromMap[110] > 100
+        ? this.eepromMap[110]
+        : machine.rapidSpeedMmMin,
+      Number.isFinite(this.eepromMap[111]) && this.eepromMap[111] > 100
+        ? this.eepromMap[111]
+        : machine.rapidSpeedMmMin
+    );
+    const frameFeed = Math.max(
+      400,
+      Math.min(maxHwRate, Math.round(options?.speedMmMin ?? Math.min(2200, maxHwRate)))
     );
 
-    this.pushLog(
-      'sys',
-      `Executando Frame seguro: X[${x0.toFixed(1)}..${x1.toFixed(1)}] Y[${y0.toFixed(1)}..${y1.toFixed(1)}] mm (limite ${limits.x}×${limits.y} mm)`
-    );
-    const cmds = [
-      'G21',
-      'G90',
-      'M5',
-      ...(startFrom === 'current-position' ? ['G92 X0 Y0'] : []),
-      `G0 X${x0.toFixed(2)} Y${y0.toFixed(2)}`,
-      ...(s > 0 ? [`M3 S${s}`] : []),
-      `G1 X${x1.toFixed(2)} Y${y0.toFixed(2)} F${Math.round(safeRapid)}`,
-      `G1 X${x1.toFixed(2)} Y${y1.toFixed(2)}`,
-      `G1 X${x0.toFixed(2)} Y${y1.toFixed(2)}`,
-      `G1 X${x0.toFixed(2)} Y${y0.toFixed(2)}`,
-      'M5',
-      ...(startFrom === 'current-position' ? ['G0 X0 Y0', 'G92.1'] : []),
-    ];
-    for (const c of cmds) {
-      const ok = await this.sendCommand(c);
-      if (!ok) break;
+    this.framingAbortRequested = false;
+    this.framingInProgress = true;
+
+    try {
+      const modeLabel =
+        frameMode === 'contour'
+          ? 'Contorno Real (Rubber-Band)'
+          : frameMode === 'corners'
+            ? '4 Cantos com Pausa'
+            : 'Retangular';
+
+      this.pushLog(
+        'sys',
+        `Framing ${modeLabel}: ${s > 0 ? `${safePct.toFixed(1)}% (S${s})` : 'Laser OFF'} @ ${frameFeed} mm/min`
+      );
+
+      await this.sendCommand('G21');
+      await this.sendCommand('G90');
+      await this.sendCommand('M5');
+      if (startFrom === 'current-position') {
+        await this.sendCommand('G92 X0 Y0');
+      }
+
+      if (frameMode === 'corners') {
+        const corners = [pBL, pBR, pTR, pTL];
+        for (let i = 0; i < corners.length; i++) {
+          if (this.framingAbortRequested) break;
+          options?.onCornerStep?.(i);
+          const c = corners[i];
+          const okMove = await this.sendCommand(
+            `G0 X${c.x.toFixed(2)} Y${c.y.toFixed(2)}`
+          );
+          if (!okMove || this.framingAbortRequested) break;
+          if (s > 0) {
+            await this.sendCommand(`M3 S${s}`);
+          }
+          // Pause 1.2s at each corner so the operator visually inspects the physical sheet alignment
+          for (let step = 0; step < 12; step++) {
+            if (this.framingAbortRequested) break;
+            await sleep(100);
+          }
+          await this.sendCommand('M5');
+        }
+        options?.onCornerStep?.(null);
+      } else {
+        let traceLoop: Point2D[] = [pBL, pBR, pTR, pTL, pBL];
+        if (
+          frameMode === 'contour' &&
+          options?.contourPointsMm &&
+          options.contourPointsMm.length >= 3
+        ) {
+          const hull = computeConvexHull2D(options.contourPointsMm);
+          if (hull.length >= 3) {
+            const mapped = hull.map(mapSheetPointToGrbl);
+            traceLoop = [...mapped, mapped[0]];
+          }
+        }
+
+        const startPt = traceLoop[0];
+        await this.sendCommand(`G0 X${startPt.x.toFixed(2)} Y${startPt.y.toFixed(2)}`);
+        if (!this.framingAbortRequested && s > 0) {
+          await this.sendCommand(`M3 S${s}`);
+        }
+        for (let i = 1; i < traceLoop.length; i++) {
+          if (this.framingAbortRequested) break;
+          const pt = traceLoop[i];
+          const cmd =
+            i === 1
+              ? `G1 X${pt.x.toFixed(2)} Y${pt.y.toFixed(2)} F${frameFeed}`
+              : `G1 X${pt.x.toFixed(2)} Y${pt.y.toFixed(2)}`;
+          const ok = await this.sendCommand(cmd);
+          if (!ok) break;
+        }
+        await this.sendCommand('M5');
+      }
+
+      if (startFrom === 'current-position') {
+        await this.sendCommand('G0 X0 Y0');
+        await this.sendCommand('G92.1');
+      }
+    } finally {
+      this.framingInProgress = false;
+      this.framingAbortRequested = false;
+      options?.onCornerStep?.(null);
     }
   }
 
