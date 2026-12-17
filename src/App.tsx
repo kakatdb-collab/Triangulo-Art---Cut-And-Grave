@@ -1,0 +1,3946 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { User } from 'firebase/auth';
+import {
+  Cpu,
+  Download,
+  FolderKanban,
+  Gauge,
+  Keyboard,
+  Layers,
+  Palette,
+  Radio,
+  Redo2,
+  ShieldCheck,
+  SlidersHorizontal,
+  Undo2,
+  User as UserIcon,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import {
+  AiAuditReport,
+  CadArtworkElement,
+  CadPanel,
+  CadTextElement,
+  CalibrationSpec,
+  CameraOverlayConfig,
+  CatalogCategory,
+  ConsoleLogEntry,
+  CutLayerConfig,
+  DetectedHardwareInfo,
+  DrawToolMode,
+  GrblMachineState,
+  JobOriginAnchor,
+  LaserPresetMode,
+  LayerRole,
+  MachineProfile,
+  MaterialPreset,
+  ParametricBoxSpec,
+  PatternOverlayConfig,
+  Point2D,
+  PostProcessorId,
+  ProjectInfoMetadata,
+  RemoteControlCommand,
+  RemoteCutJob,
+  RemoteCutStation,
+  RemoteMonitorSession,
+  SaasPlanConfig,
+  SaasUserProfile,
+  SavedLaserProject,
+  SheetConfig,
+  StartFromMode,
+  ThemeId,
+  ValidationIssue,
+  ViewportMode,
+  WorkspaceTab,
+} from './types/cad';
+import {
+  createDefaultLayers,
+  DEFAULT_BOX_SPEC,
+  DEFAULT_MACHINES,
+  DEFAULT_MATERIALS,
+} from './data/presets';
+import { generateCalibrationPanels, generateParametricBoxPanels } from './engine/boxGenerator';
+import {
+  createStandalonePatternPanel,
+  DEFAULT_PATTERN_CONFIG,
+  PATTERN_CATALOG,
+  StandalonePanelPreset,
+} from './engine/patternEngine';
+import {
+  composeEffectivePanels,
+  DEFAULT_SHEET_CONFIG,
+  filterPanelsBySheet,
+  getTotalSheetCount,
+  packPanelsIntoSheets,
+  scalePanelGeometry,
+} from './engine/sheetEngine';
+import { autoFixPanels, calculateCostAndTime, validatePanels } from './engine/validator';
+import { buildEditableProjectJson, exportToSvg, generateGCodeProgram } from './engine/exporters';
+import {
+  applyRecommendationToLayers,
+  computeLaserRecommendation,
+  LaserJobContext,
+} from './engine/laserAdvisor';
+import { parseDxfToPanels, parseSvgToPanels } from './engine/cadParsers';
+import { LacImportResult, parseLacToProject } from './engine/lacParser';
+import { parse3mfToPanels } from './engine/threeMfParser';
+import { weldOpenVectorsInLasso } from './engine/vectorRepair';
+import {
+  alignPanels,
+  AlignMode,
+  applyBooleanOperation,
+  applyCornerRadiusToPanel,
+  BooleanOpType,
+  createCircularArray,
+  createGridArray,
+  createOffsetOutlinePanel,
+  distributePanels,
+  mirrorPanelHorizontal,
+  mirrorPanelVertical,
+  reorderPanelsZ,
+  rotatePanelByDegrees,
+  simplifyPanelPaths,
+  ZOrderAction,
+} from './engine/cadToolsEngine';
+import { instantiateShapePanel, ShapePresetDef } from './engine/shapesLibrary';
+import { grblController } from './engine/grblController';
+import {
+  isSoundMuted,
+  playJobAlarmSound,
+  playJobCompletedSound,
+  playMachineConnectSound,
+  playMachineDisconnectSound,
+  setSoundMuted,
+  unlockAudioEngine,
+} from './engine/soundAlerts';
+import {
+  deleteLocalProject,
+  loadCustomMaterials,
+  loadLocalProjects,
+  loadSavedTheme,
+  saveCustomMaterial,
+  saveLocalProject,
+  saveThemePreference,
+} from './lib/localStore';
+import {
+  clearDriveAccessToken,
+  DEFAULT_SAAS_PLANS,
+  deleteCloudProject,
+  dispatchRemoteCutJob,
+  ensureUserProfile,
+  getDriveAccessToken,
+  listCloudProjects,
+  listMyActiveMonitorSessions,
+  listSaasPlans,
+  logUserActivity,
+  publishMonitorSessionDoc,
+  saveCloudProject,
+  sendRemoteJobControlCommand,
+  signInWithGoogle,
+  signOutGoogle,
+  stopMonitorSessionDoc,
+  subscribeAuth,
+  subscribeMyRemoteJobs,
+  subscribeMyRemoteStations,
+  updateMonitorSessionStatusDoc,
+  updateRemoteJobExecution,
+  upsertRemoteStation,
+} from './lib/firebase';
+import { getInstanceId, getInstanceLabel, setInstanceLabel } from './lib/instanceIdentity';
+import { DriveAuthExpiredError, uploadReviewedProjectToDrive } from './lib/googleDrive';
+import { BatchReviewedItemReport } from './components/GoogleDriveLibraryTab';
+import { Canvas2DHandle, Canvas2DViewport } from './components/Canvas2DViewport';
+import { Viewport3D, Viewport3DHandle } from './components/Viewport3D';
+import { GCodeSimHandle, GCodeSimulatorViewport } from './components/GCodeSimulatorViewport';
+import { BoxGeneratorPanel } from './components/BoxGeneratorPanel';
+import { DesignStudioPanel } from './components/DesignStudioPanel';
+import { PatternPickerModal } from './components/PatternPickerModal';
+import { VectorizerPanel } from './components/VectorizerPanel';
+import { ValidatorPanel } from './components/ValidatorPanel';
+import { CopilotPanel } from './components/CopilotPanel';
+import { MachineControlPanel } from './components/MachineControlPanel';
+import { CameraMonitorPanel } from './components/CameraMonitorPanel';
+import { RemoteMonitorStandaloneView } from './components/RemoteMonitorStandaloneView';
+import { FloatingMonitorPip } from './components/FloatingMonitorPip';
+import { AccountAuthModal } from './components/AccountAuthModal';
+import { AdminDashboardView } from './components/AdminDashboardView';
+import { CutsLayersBar } from './components/CutsLayersBar';
+import { ExportModal } from './components/ExportModal';
+import { FirstCutSetupModal } from './components/FirstCutSetupModal';
+import { LibraryModal } from './components/LibraryModal';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import { LeftToolRail } from './components/LeftToolRail';
+import { ContextualTransformBar } from './components/ContextualTransformBar';
+import { ObjectsBooleansPanel } from './components/ObjectsBooleansPanel';
+import { CodeGeneratorModal } from './components/CodeGeneratorModal';
+import { MaterialCalibrationModal } from './components/MaterialCalibrationModal';
+import { ProjectInfoModal } from './components/ProjectInfoModal';
+import { IphonePairModal } from './components/IphonePairModal';
+import { IphoneCompanionView } from './components/IphoneCompanionView';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  loadShortcutMap,
+  matchShortcutAction,
+  saveShortcutMap,
+  ShortcutActionId,
+  ShortcutMap,
+} from './engine/shortcuts';
+
+const MACHINE_SETUP_STORAGE_KEY = 'cutandgrave_machine_setup_confirmed_v1';
+const HOST_STATION_STORAGE_KEY = 'cutandgrave_host_station_enabled_v1';
+
+const DEFAULT_CAMERA_OVERLAY: CameraOverlayConfig = {
+  enabled: false,
+  sourceType: 'webcam',
+  deviceId: '',
+  streamUrl: '',
+  snapshotDataUrl: null,
+  opacity: 0.65,
+  scale: 1,
+  offsetXMm: 0,
+  offsetYMm: 0,
+  rotationDeg: 0,
+  flipX: false,
+  flipY: false,
+  fitToSheet: true,
+};
+
+function layerIdForRole(role: LayerRole): string {
+  if (role === 'cut') return 'layer-cut';
+  if (role === 'engrave') return 'layer-engrave';
+  return 'layer-score';
+}
+
+interface WorkspaceSnapshot {
+  panels: CadPanel[];
+  textElements: CadTextElement[];
+  artworkElements: CadArtworkElement[];
+  patternConfig: PatternOverlayConfig;
+  boxSpec: ParametricBoxSpec;
+  sourceType: SavedLaserProject['sourceType'];
+  sheetConfig: SheetConfig;
+}
+
+interface CutAndGraveWorkspaceProps {
+  onEnterIphoneMode: () => void;
+}
+
+function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) {
+  const canvas2DRef = useRef<Canvas2DHandle>(null);
+  const viewport3DRef = useRef<Viewport3DHandle>(null);
+  const gcodeSimRef = useRef<GCodeSimHandle>(null);
+
+  // 3 Switchable Themes
+  const [theme, setTheme] = useState<ThemeId>(() => loadSavedTheme());
+
+  // Navigation & Viewport State
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('boxes');
+  const [viewportMode, setViewportMode] = useState<ViewportMode>('split');
+  const [lightweightMode, setLightweightMode] = useState(false);
+  const [showLayersBar, setShowLayersBar] = useState(true);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [patternPickerOpen, setPatternPickerOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [shortcutMap, setShortcutMap] = useState<ShortcutMap>(() => loadShortcutMap());
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Machine, Material & Cutting Sheet (default 400 x 400 mm = 40 x 40 cm)
+  const [machines, setMachines] = useState<MachineProfile[]>(DEFAULT_MACHINES);
+  const [machine, setMachine] = useState<MachineProfile>(DEFAULT_MACHINES[0]);
+  const [materials, setMaterials] = useState<MaterialPreset[]>(() => [
+    ...loadCustomMaterials(),
+    ...DEFAULT_MATERIALS,
+  ]);
+  const [material, setMaterial] = useState<MaterialPreset>(DEFAULT_MATERIALS[0]);
+  const [sheetConfig, setSheetConfig] = useState<SheetConfig>(DEFAULT_SHEET_CONFIG);
+  const [activeSheetIndex, setActiveSheetIndex] = useState(0);
+  const [minSheetCount, setMinSheetCount] = useState(1);
+
+  // Project State
+  const [projectId, setProjectId] = useState(() => `proj-${Date.now()}`);
+  const [projectName, setProjectName] = useState(DEFAULT_BOX_SPEC.name);
+  const [sourceType, setSourceType] = useState<SavedLaserProject['sourceType']>('parametric-box');
+  const [boxSpec, setBoxSpec] = useState<ParametricBoxSpec>(DEFAULT_BOX_SPEC);
+  const [layers, setLayers] = useState<CutLayerConfig[]>(() => createDefaultLayers(DEFAULT_MATERIALS[0]));
+  const [panels, setPanels] = useState<CadPanel[]>(() =>
+    generateParametricBoxPanels(DEFAULT_BOX_SPEC, DEFAULT_MATERIALS[0], DEFAULT_MACHINES[0], DEFAULT_SHEET_CONFIG)
+  );
+  const [rawSvgSource, setRawSvgSource] = useState<string | undefined>(undefined);
+  const [selectedPanelId, setSelectedPanelId] = useState<string | null>(null);
+  const [selectedPanelIds, setSelectedPanelIds] = useState<string[]>([]);
+  const [activeDrawTool, setActiveDrawTool] = useState<DrawToolMode>('edit');
+  const [drawRole, setDrawRole] = useState<LayerRole>('cut');
+  const [showObjectsPanel, setShowObjectsPanel] = useState(true);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [calibrationModalOpen, setCalibrationModalOpen] = useState(false);
+  const [projectInfoOpen, setProjectInfoOpen] = useState(false);
+  const [projectInfoPreview, setProjectInfoPreview] = useState<string | null>(null);
+  const [projectInfoMeta, setProjectInfoMeta] = useState<ProjectInfoMetadata>({
+    author: '',
+    description: '',
+    accessories: '',
+    assemblyNotes: '',
+  });
+  const quickImportInputRef = useRef<HTMLInputElement>(null);
+
+  // Patterns, Imported Photo/Drawing Artworks & Manual Text Elements
+  const [patternConfig, setPatternConfig] = useState<PatternOverlayConfig>(DEFAULT_PATTERN_CONFIG);
+  const [artworkElements, setArtworkElements] = useState<CadArtworkElement[]>([]);
+  const [selectedArtworkId, setSelectedArtworkId] = useState<string | null>(null);
+  const [textElements, setTextElements] = useState<CadTextElement[]>([]);
+  const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+
+  // Laser Advisor Mode + Hardware Auto-Detection / First-Cut Setup Wizard
+  const [laserPresetMode, setLaserPresetMode] = useState<LaserPresetMode>('best-for-job');
+  const [machineSetupConfirmed, setMachineSetupConfirmed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(MACHINE_SETUP_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [firstCutModalOpen, setFirstCutModalOpen] = useState(false);
+  const [firstCutTriggerMode, setFirstCutTriggerMode] = useState(false);
+  const [pendingStartCutAfterSetup, setPendingStartCutAfterSetup] = useState(false);
+  const [detectedHardware, setDetectedHardware] = useState<DetectedHardwareInfo | null>(null);
+
+  // Validation, Unified Undo/Redo History & AI Audit
+  const [focusedIssueId, setFocusedIssueId] = useState<string | null>(null);
+  const [aiAudit, setAiAudit] = useState<AiAuditReport | null>(null);
+  const [undoStack, setUndoStack] = useState<WorkspaceSnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<WorkspaceSnapshot[]>([]);
+  const [lastFixDetails, setLastFixDetails] = useState<string[]>([]);
+
+  // Machine & LightBurn Origin Controls
+  const [startFrom, setStartFrom] = useState<StartFromMode>('absolute');
+  const [jobOrigin, setJobOrigin] = useState<JobOriginAnchor>('bottom-left');
+  const [machineState, setMachineState] = useState<GrblMachineState>(() => grblController.getState());
+  const [consoleLogs, setConsoleLogs] = useState<ConsoleLogEntry[]>([]);
+
+  // Hybrid Persistence (Local + Firebase Cloud + Google Drive in-memory token + SaaS Account)
+  const [user, setUser] = useState<User | null>(null);
+  const [userProfile, setUserProfile] = useState<SaasUserProfile | null>(null);
+  const [saasPlans, setSaasPlans] = useState<SaasPlanConfig[]>(DEFAULT_SAAS_PLANS);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [driveAccessToken, setDriveAccessToken] = useState<string | null>(() => getDriveAccessToken());
+  const [localProjects, setLocalProjects] = useState<SavedLaserProject[]>(() => loadLocalProjects());
+  const [cloudProjects, setCloudProjects] = useState<SavedLaserProject[]>([]);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+
+  // Multi-Instance Identity (independent per tab / computer)
+  const instanceId = useMemo(() => getInstanceId(), []);
+  const [instanceLabel, setInstanceLabelState] = useState(() => getInstanceLabel());
+  const [myActiveSessions, setMyActiveSessions] = useState<RemoteMonitorSession[]>([]);
+  const [watchingSession, setWatchingSession] = useState<RemoteMonitorSession | null>(null);
+
+  // Webcam & IP Camera Bed Overlay
+  const webcamVideoRef = useRef<HTMLVideoElement | null>(null);
+  const webcamStreamRef = useRef<MediaStream | null>(null);
+  const cameraUrlImgRef = useRef<HTMLImageElement | null>(null);
+  const [cameraOverlay, setCameraOverlay] = useState<CameraOverlayConfig>(DEFAULT_CAMERA_OVERLAY);
+  const [availableCameras, setAvailableCameras] = useState<Array<{ deviceId: string; label: string }>>([]);
+  const [webcamActive, setWebcamActive] = useState(false);
+  const [webcamError, setWebcamError] = useState<string | null>(null);
+
+  // Live Remote Monitoring Broadcast
+  const [broadcastInfo, setBroadcastInfo] = useState<{
+    sessionId: string;
+    shareToken: string;
+    hostSecret: string;
+  } | null>(null);
+  const [broadcastViewers, setBroadcastViewers] = useState(0);
+  const [broadcastError, setBroadcastError] = useState<string | null>(null);
+  const broadcastMetaSyncRef = useRef<{ status: string; project: string; sheet: string }>({
+    status: '',
+    project: '',
+    sheet: '',
+  });
+  const latestTelemetryRef = useRef({
+    machineState,
+    machineName: machine.name,
+    projectName,
+    sheetLabel: `Chapa 1`,
+    instanceLabel,
+  });
+
+  // Sound alerts, iPhone pairing modal, & Remote Cutting Station (Host / Client)
+  const [soundMuted, setSoundMutedState] = useState<boolean>(() => isSoundMuted());
+  const [iphoneModalOpen, setIphoneModalOpen] = useState(false);
+  const [hostStationEnabled, setHostStationEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(HOST_STATION_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [remoteStations, setRemoteStations] = useState<RemoteCutStation[]>([]);
+  const [remoteJobs, setRemoteJobs] = useState<RemoteCutJob[]>([]);
+
+  const prevConnectedRef = useRef<boolean>(machineState.connected);
+  const prevJobRunningRef = useRef<boolean>(machineState.jobRunning);
+  const prevMachineStatusRef = useRef<GrblMachineState['status']>(machineState.status);
+  const activeRemoteJobRef = useRef<{
+    id: string;
+    projectName: string;
+    totalLines: number;
+    lastSyncMs: number;
+    lastStatus: string;
+    cancelledByRemote: boolean;
+  } | null>(null);
+
+  const notify = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+  };
+
+  // Sync HTML theme attributes & Tailwind v4 .dark class
+  useEffect(() => {
+    const html = document.documentElement;
+    html.setAttribute('data-theme', theme);
+    if (theme === 'drafting-light') {
+      html.classList.remove('dark');
+    } else {
+      html.classList.add('dark');
+    }
+    saveThemePreference(theme);
+  }, [theme]);
+
+  // Subscribe to GRBL Controller & Console
+  useEffect(() => {
+    const unsubState = grblController.subscribeState(setMachineState);
+    const unsubLog = grblController.subscribeLog((entry) => {
+      setConsoleLogs((prev) => [...prev.slice(-120), entry]);
+    });
+    return () => {
+      unsubState();
+      unsubLog();
+    };
+  }, []);
+
+  // Audible Chimes on Machine Connect / Disconnect, Alarm, & Job Completion
+  useEffect(() => {
+    const wasConnected = prevConnectedRef.current;
+    const isConnected = machineState.connected;
+    if (!wasConnected && isConnected) {
+      playMachineConnectSound();
+      notify(`Máquina conectada (${machineState.portLabel}).`);
+    } else if (wasConnected && !isConnected) {
+      playMachineDisconnectSound();
+      notify('Máquina de corte desconectada.');
+    }
+    prevConnectedRef.current = isConnected;
+
+    const wasRunning = prevJobRunningRef.current;
+    const isRunning = machineState.jobRunning;
+    if (wasRunning && !isRunning) {
+      if (
+        machineState.connected &&
+        machineState.status === 'Idle' &&
+        machineState.jobLineTotal > 0 &&
+        machineState.jobLineCurrent >= machineState.jobLineTotal
+      ) {
+        playJobCompletedSound();
+        notify('Corte finalizado com segurança!');
+      } else if (machineState.status === 'Alarm') {
+        playJobAlarmSound();
+      }
+    } else if (prevMachineStatusRef.current !== 'Alarm' && machineState.status === 'Alarm') {
+      playJobAlarmSound();
+    }
+    prevJobRunningRef.current = isRunning;
+    prevMachineStatusRef.current = machineState.status;
+  }, [
+    machineState.connected,
+    machineState.portLabel,
+    machineState.jobRunning,
+    machineState.status,
+    machineState.jobLineCurrent,
+    machineState.jobLineTotal,
+  ]);
+
+  // Subscribe to Remote Cutting Stations & Remote Job Queue for the signed-in account
+  useEffect(() => {
+    if (!user) {
+      setRemoteStations([]);
+      setRemoteJobs([]);
+      return;
+    }
+    const unsubStations = subscribeMyRemoteStations(user.uid, setRemoteStations);
+    const unsubJobs = subscribeMyRemoteJobs(user.uid, setRemoteJobs);
+    return () => {
+      unsubStations();
+      unsubJobs();
+    };
+  }, [user]);
+
+  // Host Station Presence & Heartbeat Publisher (Firestore remoteStations/{instanceId})
+  useEffect(() => {
+    if (!user) return;
+    if (!hostStationEnabled && !machineState.connected) return;
+
+    const publishStation = () => {
+      const pct =
+        machineState.jobLineTotal > 0
+          ? Math.min(100, Math.round((machineState.jobLineCurrent / machineState.jobLineTotal) * 100))
+          : 0;
+      const activeJob = activeRemoteJobRef.current;
+      void upsertRemoteStation({
+        stationId: instanceId,
+        stationName: instanceLabel,
+        machineName: machine.name,
+        portLabel: machineState.portLabel,
+        laserPowerWatts: machine.laserPowerWatts,
+        connected: machineState.connected,
+        acceptingRemoteJobs: hostStationEnabled && machineState.connected,
+        machineStatus: machineState.status,
+        activeJobId: activeJob?.id ?? null,
+        activeProjectName: activeJob?.projectName ?? (machineState.jobRunning ? projectName : null),
+        progressPct: machineState.jobRunning ? pct : 0,
+      }).catch(() => {});
+    };
+
+    publishStation();
+    const timer = window.setInterval(publishStation, 25_000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [
+    user,
+    hostStationEnabled,
+    instanceId,
+    instanceLabel,
+    machine.name,
+    machine.laserPowerWatts,
+    machineState.connected,
+    machineState.portLabel,
+    machineState.status,
+    machineState.jobRunning,
+    projectName,
+  ]);
+
+  // Host Station Auto-Pickup of Queued Remote Jobs & Remote Control Commands (Pause/Resume/Cancel)
+  useEffect(() => {
+    if (!user || !hostStationEnabled) return;
+
+    // 1. Honor remote control commands (pause / resume / cancel) for active job on this station
+    const runningMeta = activeRemoteJobRef.current;
+    if (runningMeta) {
+      const liveDoc = remoteJobs.find((j) => j.id === runningMeta.id);
+      if (liveDoc && liveDoc.controlCommand !== 'none') {
+        const cmd = liveDoc.controlCommand;
+        if (cmd === 'pause' && machineState.jobRunning && !machineState.jobPaused) {
+          void grblController.pauseJob();
+          void updateRemoteJobExecution(liveDoc.id, {
+            status: 'paused',
+            currentLine: machineState.jobLineCurrent,
+            progressPct:
+              runningMeta.totalLines > 0
+                ? Math.round((machineState.jobLineCurrent / runningMeta.totalLines) * 100)
+                : 0,
+            controlCommand: 'none',
+          }).catch(() => {});
+        } else if (cmd === 'resume' && machineState.jobRunning && machineState.jobPaused) {
+          void grblController.resumeJob();
+          void updateRemoteJobExecution(liveDoc.id, {
+            status: 'running',
+            currentLine: machineState.jobLineCurrent,
+            progressPct:
+              runningMeta.totalLines > 0
+                ? Math.round((machineState.jobLineCurrent / runningMeta.totalLines) * 100)
+                : 0,
+            controlCommand: 'none',
+          }).catch(() => {});
+        } else if (cmd === 'cancel') {
+          runningMeta.cancelledByRemote = true;
+          void grblController.emergencyStop();
+          void updateRemoteJobExecution(liveDoc.id, {
+            status: 'cancelled',
+            currentLine: machineState.jobLineCurrent,
+            progressPct:
+              runningMeta.totalLines > 0
+                ? Math.round((machineState.jobLineCurrent / runningMeta.totalLines) * 100)
+                : 0,
+            controlCommand: 'none',
+            markFinished: true,
+          }).catch(() => {});
+          activeRemoteJobRef.current = null;
+        }
+      }
+      return;
+    }
+
+    // 2. Auto-cancel queued jobs targeted to this station if user pressed Cancel before start
+    const cancelledQueued = remoteJobs.find(
+      (j) =>
+        j.targetStationId === instanceId &&
+        j.status === 'queued' &&
+        j.controlCommand === 'cancel'
+    );
+    if (cancelledQueued) {
+      void updateRemoteJobExecution(cancelledQueued.id, {
+        status: 'cancelled',
+        currentLine: 0,
+        progressPct: 0,
+        controlCommand: 'none',
+        markFinished: true,
+      }).catch(() => {});
+      return;
+    }
+
+    // 3. Pick up oldest queued remote job targeting this station when machine is connected & idle
+    if (!machineState.connected || machineState.jobRunning) return;
+    const queuedForMe = remoteJobs
+      .filter(
+        (j) =>
+          j.targetStationId === instanceId &&
+          j.status === 'queued' &&
+          j.controlCommand !== 'cancel'
+      )
+      .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+
+    const nextJob = queuedForMe[0];
+    if (!nextJob) return;
+
+    const lines = nextJob.gcodeText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (lines.length === 0) {
+      void updateRemoteJobExecution(nextJob.id, {
+        status: 'failed',
+        currentLine: 0,
+        progressPct: 0,
+        errorMessage: 'Arquivo G-Code vazio.',
+        markFinished: true,
+      }).catch(() => {});
+      return;
+    }
+
+    activeRemoteJobRef.current = {
+      id: nextJob.id,
+      projectName: nextJob.projectName,
+      totalLines: lines.length,
+      lastSyncMs: Date.now(),
+      lastStatus: 'running',
+      cancelledByRemote: false,
+    };
+
+    void updateRemoteJobExecution(nextJob.id, {
+      status: 'running',
+      currentLine: 0,
+      progressPct: 0,
+      controlCommand: 'none',
+    }).catch(() => {});
+
+    notify(
+      `Corte remoto recebido: "${nextJob.projectName}" (de ${nextJob.senderInstanceLabel}) — iniciando execução!`
+    );
+    void grblController.startJob(lines);
+  }, [
+    user,
+    hostStationEnabled,
+    remoteJobs,
+    instanceId,
+    machineState.connected,
+    machineState.jobRunning,
+    machineState.jobPaused,
+    machineState.jobLineCurrent,
+  ]);
+
+  // Host Station Throttled Progress & Completion Sync back to Firestore (powers iPhone live progress + completion alert!)
+  useEffect(() => {
+    const active = activeRemoteJobRef.current;
+    if (!active || !user) return;
+
+    const total = Math.max(1, machineState.jobLineTotal || active.totalLines);
+    const current = Math.min(total, machineState.jobLineCurrent);
+    const pct = Math.min(100, Math.round((current / total) * 100));
+
+    if (!machineState.jobRunning) {
+      // Wait if startJob hasn't flipped jobRunning=true yet (within first 500ms)
+      if (Date.now() - active.lastSyncMs < 500 && current === 0) {
+        return;
+      }
+      activeRemoteJobRef.current = null;
+      if (active.cancelledByRemote) return;
+
+      const finishedCleanly =
+        machineState.connected &&
+        machineState.status === 'Idle' &&
+        current >= total;
+      void updateRemoteJobExecution(active.id, {
+        status: finishedCleanly ? 'completed' : machineState.status === 'Alarm' ? 'failed' : 'cancelled',
+        currentLine: finishedCleanly ? total : current,
+        progressPct: finishedCleanly ? 100 : pct,
+        controlCommand: 'none',
+        errorMessage: finishedCleanly
+          ? undefined
+          : machineState.status === 'Alarm'
+            ? `Alarme GRBL (${machineState.alarmCode ?? 'emergência'})`
+            : 'Máquina desconectada durante o corte',
+        markFinished: true,
+      }).catch(() => {});
+
+      void upsertRemoteStation({
+        stationId: instanceId,
+        stationName: instanceLabel,
+        machineName: machine.name,
+        portLabel: machineState.portLabel,
+        laserPowerWatts: machine.laserPowerWatts,
+        connected: machineState.connected,
+        acceptingRemoteJobs: hostStationEnabled && machineState.connected,
+        machineStatus: machineState.status,
+        activeJobId: null,
+        activeProjectName: null,
+        progressPct: 0,
+      }).catch(() => {});
+      return;
+    }
+
+    const nextStatus = machineState.jobPaused ? 'paused' : 'running';
+    const now = Date.now();
+    if (nextStatus !== active.lastStatus || now - active.lastSyncMs >= 2500) {
+      active.lastSyncMs = now;
+      active.lastStatus = nextStatus;
+      void updateRemoteJobExecution(active.id, {
+        status: nextStatus,
+        currentLine: current,
+        progressPct: pct,
+      }).catch(() => {});
+      void upsertRemoteStation({
+        stationId: instanceId,
+        stationName: instanceLabel,
+        machineName: machine.name,
+        portLabel: machineState.portLabel,
+        laserPowerWatts: machine.laserPowerWatts,
+        connected: machineState.connected,
+        acceptingRemoteJobs: hostStationEnabled && machineState.connected,
+        machineStatus: machineState.status,
+        activeJobId: active.id,
+        activeProjectName: active.projectName,
+        progressPct: pct,
+      }).catch(() => {});
+    }
+  }, [
+    user,
+    hostStationEnabled,
+    instanceId,
+    instanceLabel,
+    machine.name,
+    machine.laserPowerWatts,
+    machineState.connected,
+    machineState.portLabel,
+    machineState.status,
+    machineState.alarmCode,
+    machineState.jobRunning,
+    machineState.jobPaused,
+    machineState.jobLineCurrent,
+    machineState.jobLineTotal,
+  ]);
+
+  // Subscribe to Firebase Auth, SaaS User Profile, Plans, Cloud Projects & Active Sessions
+  useEffect(() => {
+    return subscribeAuth(async (nextUser) => {
+      setUser(nextUser);
+      setCloudError(null);
+      if (nextUser) {
+        setCloudLoading(true);
+        try {
+          const [profile, plansList, activeSess] = await Promise.all([
+            ensureUserProfile(nextUser).catch(() => null),
+            listSaasPlans().catch(() => DEFAULT_SAAS_PLANS),
+            listMyActiveMonitorSessions().catch(() => []),
+          ]);
+          setUserProfile(profile);
+          setSaasPlans(plansList);
+          setMyActiveSessions(activeSess);
+
+          void logUserActivity({
+            category: 'auth',
+            action: 'auth.session_active',
+            summary: `Sessão iniciada na estação ${instanceLabel}`,
+            instanceId,
+          });
+
+          if (nextUser.emailVerified) {
+            const docs = await listCloudProjects();
+            setCloudProjects(docs);
+          } else {
+            setCloudProjects([]);
+          }
+        } catch (err) {
+          setCloudError(err instanceof Error ? err.message : 'Erro ao listar projetos da nuvem.');
+        } finally {
+          setCloudLoading(false);
+        }
+      } else {
+        setUserProfile(null);
+        setCloudProjects([]);
+        setMyActiveSessions([]);
+        setWatchingSession(null);
+        setDriveAccessToken(null);
+        setActiveTab((cur) => (cur === 'admin' ? 'boxes' : cur));
+      }
+    });
+  }, []);
+
+  // Keep latest telemetry ref synced for the remote broadcast push loop
+  useEffect(() => {
+    latestTelemetryRef.current = {
+      machineState,
+      machineName: machine.name,
+      projectName,
+      sheetLabel: `Chapa ${activeSheetIndex + 1} (${sheetConfig.widthMm}×${sheetConfig.heightMm}mm)`,
+      instanceLabel,
+    };
+  }, [machineState, machine.name, projectName, activeSheetIndex, sheetConfig.widthMm, sheetConfig.heightMm, instanceLabel]);
+
+  // Webcam & IP Camera Management
+  const handleRefreshCameras = async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices
+        .filter((d) => d.kind === 'videoinput')
+        .map((d, i) => ({
+          deviceId: d.deviceId,
+          label: d.label || `Webcam USB ${i + 1}`,
+        }));
+      setAvailableCameras(cams);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleStopWebcam = () => {
+    if (webcamStreamRef.current) {
+      webcamStreamRef.current.getTracks().forEach((t) => t.stop());
+      webcamStreamRef.current = null;
+    }
+    if (webcamVideoRef.current) {
+      webcamVideoRef.current.srcObject = null;
+    }
+    setWebcamActive(false);
+  };
+
+  const handleStartWebcam = async (requestedDeviceId?: string) => {
+    setWebcamError(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setWebcamError('Este navegador não oferece suporte a acesso à webcam.');
+      return;
+    }
+    handleStopWebcam();
+    try {
+      const constraints: MediaStreamConstraints = {
+        video: requestedDeviceId
+          ? { deviceId: { exact: requestedDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      };
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      webcamStreamRef.current = stream;
+      if (webcamVideoRef.current) {
+        webcamVideoRef.current.srcObject = stream;
+        await webcamVideoRef.current.play().catch(() => {});
+      }
+      setWebcamActive(true);
+      setCameraOverlay((prev) => ({
+        ...prev,
+        sourceType: 'webcam',
+        enabled: true,
+        deviceId: requestedDeviceId ?? prev.deviceId,
+      }));
+      void handleRefreshCameras();
+      notify('Webcam conectada e projetada sobre a chapa 2D.');
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === 'NotAllowedError'
+          ? 'Permissão de câmera negada pelo navegador. Libere o acesso à webcam na barra de endereço.'
+          : 'Não foi possível iniciar a webcam. Verifique se ela está conectada e livre.';
+      setWebcamError(msg);
+    }
+  };
+
+  const handleCaptureBedSnapshot = () => {
+    const vid = webcamVideoRef.current;
+    if (!vid || vid.videoWidth === 0 || vid.videoHeight === 0) {
+      notify('Conecte a webcam primeiro para capturar uma foto da chapa.');
+      return;
+    }
+    const snapCanvas = document.createElement('canvas');
+    snapCanvas.width = vid.videoWidth;
+    snapCanvas.height = vid.videoHeight;
+    const ctx = snapCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(vid, 0, 0);
+    const dataUrl = snapCanvas.toDataURL('image/jpeg', 0.88);
+    setCameraOverlay((prev) => ({
+      ...prev,
+      snapshotDataUrl: dataUrl,
+      sourceType: 'snapshot',
+      enabled: true,
+    }));
+    notify('Foto fixa da chapa capturada — posicione suas peças com precisão.');
+  };
+
+  // Cleanup webcam tracks on unmount
+  useEffect(() => {
+    return () => {
+      if (webcamStreamRef.current) {
+        webcamStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
+
+  // Capture compressed frame for remote live monitoring (Webcam preferred, 2D CAD fallback)
+  const captureMonitorFrameJpeg = (): string | null => {
+    const vid = webcamVideoRef.current;
+    const maxW = 640;
+
+    if (webcamActive && vid && vid.readyState >= 2 && vid.videoWidth > 0) {
+      const scale = Math.min(1, maxW / vid.videoWidth);
+      const c = document.createElement('canvas');
+      c.width = Math.round(vid.videoWidth * scale);
+      c.height = Math.round(vid.videoHeight * scale);
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(vid, 0, 0, c.width, c.height);
+        return c.toDataURL('image/jpeg', 0.62);
+      }
+    }
+
+    // Fallback: stream the live 2D CAD viewport preview if no USB webcam is attached
+    const cadPngBase64 = canvas2DRef.current?.capturePngBase64();
+    if (cadPngBase64) {
+      const dataUrl = `data:image/png;base64,${cadPngBase64}`;
+      if (dataUrl.length <= 300_000) return dataUrl;
+    }
+    return null;
+  };
+
+  const handleStartBroadcast = async () => {
+    setBroadcastError(null);
+    try {
+      const latest = latestTelemetryRef.current;
+      const resp = await fetch('/api/monitor/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          machineName: latest.machineName,
+          projectName: latest.projectName,
+          sheetLabel: latest.sheetLabel,
+          instanceLabel: latest.instanceLabel,
+          status: latest.machineState.status,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.sessionId) {
+        throw new Error(data.error || 'Falha ao iniciar servidor de transmissão.');
+      }
+
+      setBroadcastInfo({
+        sessionId: data.sessionId,
+        shareToken: data.shareToken,
+        hostSecret: data.hostSecret,
+      });
+      broadcastMetaSyncRef.current = {
+        status: latest.machineState.status,
+        project: latest.projectName,
+        sheet: latest.sheetLabel,
+      };
+
+      if (user) {
+        await publishMonitorSessionDoc({
+          sessionId: data.sessionId,
+          instanceId,
+          instanceLabel: latest.instanceLabel,
+          machineName: latest.machineName,
+          projectName: latest.projectName,
+          sheetLabel: latest.sheetLabel,
+          status: latest.machineState.status,
+          shareToken: data.shareToken,
+        }).catch(() => {});
+        listMyActiveMonitorSessions().then(setMyActiveSessions).catch(() => {});
+      }
+
+      notify('Transmissão ao vivo iniciada — copie o link para acompanhar de qualquer lugar.');
+    } catch (err) {
+      setBroadcastError(err instanceof Error ? err.message : 'Erro ao iniciar transmissão.');
+    }
+  };
+
+  const handleStopBroadcast = async () => {
+    if (!broadcastInfo) return;
+    const current = broadcastInfo;
+    setBroadcastInfo(null);
+    setBroadcastViewers(0);
+    await fetch(`/api/monitor/${encodeURIComponent(current.sessionId)}`, {
+      method: 'DELETE',
+      headers: { 'x-host-secret': current.hostSecret },
+    }).catch(() => {});
+    if (user) {
+      await stopMonitorSessionDoc(current.sessionId);
+      listMyActiveMonitorSessions().then(setMyActiveSessions).catch(() => {});
+    }
+    notify('Transmissão remota encerrada.');
+  };
+
+  // Broadcast live push loop (~1.1 FPS) when broadcasting is active
+  useEffect(() => {
+    if (!broadcastInfo) return;
+    let active = true;
+
+    const pushFrameAndTelemetry = async () => {
+      if (!active) return;
+      const latest = latestTelemetryRef.current;
+      const ms = latest.machineState;
+      const progressPct =
+        ms.jobLineTotal > 0 ? Math.min(100, (ms.jobLineCurrent / ms.jobLineTotal) * 100) : 0;
+
+      const frameDataUrl = captureMonitorFrameJpeg();
+      try {
+        const resp = await fetch(`/api/monitor/${encodeURIComponent(broadcastInfo.sessionId)}/push`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-host-secret': broadcastInfo.hostSecret,
+          },
+          body: JSON.stringify({
+            frameDataUrl,
+            telemetry: {
+              status: ms.status,
+              wpos: ms.wpos,
+              progressPct,
+              jobLineCurrent: ms.jobLineCurrent,
+              jobLineTotal: ms.jobLineTotal,
+              machineName: latest.machineName,
+              projectName: latest.projectName,
+              sheetLabel: latest.sheetLabel,
+              instanceLabel: latest.instanceLabel,
+            },
+          }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (active && typeof data.viewers === 'number') {
+            setBroadcastViewers(data.viewers);
+          }
+        }
+      } catch {
+        // retry on next tick
+      }
+
+      // Sync lightweight Firestore metadata ONLY when status/project/sheet changes
+      const prevMeta = broadcastMetaSyncRef.current;
+      if (
+        user &&
+        (prevMeta.status !== ms.status ||
+          prevMeta.project !== latest.projectName ||
+          prevMeta.sheet !== latest.sheetLabel)
+      ) {
+        broadcastMetaSyncRef.current = {
+          status: ms.status,
+          project: latest.projectName,
+          sheet: latest.sheetLabel,
+        };
+        void updateMonitorSessionStatusDoc(broadcastInfo.sessionId, {
+          status: ms.status,
+          projectName: latest.projectName,
+          sheetLabel: latest.sheetLabel,
+          machineName: latest.machineName,
+        });
+      }
+    };
+
+    void pushFrameAndTelemetry();
+    const timer = window.setInterval(() => {
+      void pushFrameAndTelemetry();
+    }, 950);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [broadcastInfo, webcamActive, user]);
+
+  // Derived Composed Panels (base geometry + patterns + manual texts + imported photos/drawings)
+  const effectivePanelsFor3D = useMemo(
+    () =>
+      composeEffectivePanels(
+        panels,
+        patternConfig,
+        textElements,
+        { includeStandaloneTexts: false },
+        artworkElements
+      ),
+    [panels, patternConfig, textElements, artworkElements]
+  );
+
+  const effectivePanelsFull = useMemo(
+    () =>
+      composeEffectivePanels(
+        panels,
+        patternConfig,
+        textElements,
+        { includeStandaloneTexts: true },
+        artworkElements
+      ),
+    [panels, patternConfig, textElements, artworkElements]
+  );
+
+  const sheetCount = useMemo(
+    () => Math.max(minSheetCount, getTotalSheetCount(panels, textElements, artworkElements)),
+    [minSheetCount, panels, textElements, artworkElements]
+  );
+
+  const allPanelsCountBySheet = useMemo(() => {
+    const counts = Array.from({ length: sheetCount }, () => 0);
+    for (const p of panels) {
+      const idx = p.sheetIndex ?? 0;
+      if (idx < counts.length) counts[idx]++;
+    }
+    return counts;
+  }, [panels, sheetCount]);
+
+  // Panels shown in 2D Canvas (base + patterns + artworks; text overlays rendered natively by Canvas2DViewport)
+  const activeSheetPanelsFor2D = useMemo(() => {
+    const withPatternsAndArtwork = composeEffectivePanels(
+      panels,
+      patternConfig,
+      [],
+      { includeStandaloneTexts: true },
+      artworkElements
+    );
+    return filterPanelsBySheet(withPatternsAndArtwork, activeSheetIndex);
+  }, [panels, patternConfig, artworkElements, activeSheetIndex]);
+
+  // Full panels (including texts & artworks) for active sheet G-Code & Machine execution
+  const activeSheetPanelsForGCode = useMemo(
+    () => filterPanelsBySheet(effectivePanelsFull, activeSheetIndex),
+    [effectivePanelsFull, activeSheetIndex]
+  );
+
+  // Live Laser Configuration Advisor (4 modes: Best-for-Job, Longevity, Max Speed, Manual)
+  const laserJobContext: LaserJobContext = useMemo(
+    () => ({
+      hasPhotoScanline: artworkElements.some((a) => a.enabled && a.mode === 'photo-scanline'),
+      hasVectorArtwork: artworkElements.some((a) => a.enabled && a.mode !== 'photo-scanline'),
+      hasIntricatePattern: patternConfig.enabled && patternConfig.targetPanelIds.length > 0,
+      hasSmallText: textElements.some((t) => t.enabled && t.heightMm <= 12),
+    }),
+    [artworkElements, patternConfig.enabled, patternConfig.targetPanelIds.length, textElements]
+  );
+
+  const laserRecommendation = useMemo(
+    () =>
+      computeLaserRecommendation({
+        machine,
+        material,
+        mode: laserPresetMode,
+        context: laserJobContext,
+      }),
+    [machine, material, laserPresetMode, laserJobContext]
+  );
+
+  // Keep layers calibrated to active laser/material whenever an advisor mode (non-manual) is selected
+  useEffect(() => {
+    if (laserPresetMode === 'manual') return;
+    setLayers((prev) => applyRecommendationToLayers(prev, laserRecommendation));
+  }, [laserPresetMode, laserRecommendation]);
+
+  // Derived Validation, Metrics, and G-Code Program
+  const validationIssues = useMemo(
+    () => validatePanels(effectivePanelsFull, material, machine, sheetConfig),
+    [effectivePanelsFull, material, machine, sheetConfig]
+  );
+
+  const costMetrics = useMemo(
+    () => calculateCostAndTime(effectivePanelsFull, layers, material, machine),
+    [effectivePanelsFull, layers, material, machine]
+  );
+
+  const gcodeProgram = useMemo(
+    () => generateGCodeProgram(activeSheetPanelsForGCode, layers, machine, { startFrom, jobOrigin }),
+    [activeSheetPanelsForGCode, layers, machine, startFrom, jobOrigin]
+  );
+
+  const captureWorkspaceSnapshot = (): WorkspaceSnapshot => ({
+    panels,
+    textElements,
+    artworkElements,
+    patternConfig,
+    boxSpec,
+    sourceType,
+    sheetConfig,
+  });
+
+  const pushHistory = () => {
+    const snap = captureWorkspaceSnapshot();
+    setUndoStack((prev) => [...prev.slice(-39), snap]);
+    setRedoStack([]);
+  };
+
+  const restoreWorkspaceSnapshot = (snap: WorkspaceSnapshot) => {
+    setPanels(snap.panels);
+    setTextElements(snap.textElements);
+    setArtworkElements(snap.artworkElements);
+    setPatternConfig(snap.patternConfig);
+    setBoxSpec(snap.boxSpec);
+    setSourceType(snap.sourceType);
+    setSheetConfig(snap.sheetConfig);
+    setLastFixDetails([]);
+  };
+
+  const handleBoxSpecChange = (nextSpec: ParametricBoxSpec) => {
+    pushHistory();
+    setBoxSpec(nextSpec);
+    setProjectName(nextSpec.name);
+    setSourceType('parametric-box');
+    setRawSvgSource(undefined);
+    setAiAudit(null);
+    const nextPanels = generateParametricBoxPanels(nextSpec, material, machine, sheetConfig);
+    setPanels(nextPanels);
+    const totalSheets = getTotalSheetCount(nextPanels, textElements);
+    if (activeSheetIndex >= totalSheets) setActiveSheetIndex(0);
+  };
+
+  const handleSelectMaterial = (mat: MaterialPreset) => {
+    pushHistory();
+    setMaterial(mat);
+    if (laserPresetMode === 'manual') {
+      setLayers(createDefaultLayers(mat));
+    }
+    if (sourceType === 'parametric-box') {
+      setPanels(generateParametricBoxPanels(boxSpec, mat, machine, sheetConfig));
+    }
+    notify(`Material alterado para ${mat.name} (Kerf ${mat.kerfMm} mm)`);
+  };
+
+  const handleSelectMachine = (nextMachine: MachineProfile) => {
+    setMachine(nextMachine);
+    if (sourceType === 'parametric-box') {
+      setPanels(generateParametricBoxPanels(boxSpec, material, nextMachine, sheetConfig));
+    }
+    notify(`Perfil de máquina: ${nextMachine.name} (${nextMachine.laserPowerWatts}W)`);
+  };
+
+  const handleChangeSheetConfig = (nextSheet: SheetConfig) => {
+    pushHistory();
+    setSheetConfig(nextSheet);
+    const repacked = packPanelsIntoSheets(panels, nextSheet);
+    setPanels(repacked);
+    setMinSheetCount(1);
+    const total = getTotalSheetCount(repacked, textElements);
+    if (activeSheetIndex >= total) setActiveSheetIndex(0);
+    notify(`Chapa ajustada para ${nextSheet.widthMm}×${nextSheet.heightMm} mm (${total} chapa${total > 1 ? 's' : ''}).`);
+  };
+
+  const handleRepackSheets = () => {
+    pushHistory();
+    const repacked = packPanelsIntoSheets(panels, sheetConfig);
+    setPanels(repacked);
+    setMinSheetCount(1);
+    const total = getTotalSheetCount(repacked, textElements);
+    if (activeSheetIndex >= total) setActiveSheetIndex(0);
+    notify(`Peças distribuídas automaticamente em ${total} chapa${total > 1 ? 's' : ''} (${sheetConfig.widthMm}×${sheetConfig.heightMm} mm).`);
+  };
+
+  const handleAddSheet = () => {
+    const nextTotal = sheetCount + 1;
+    setMinSheetCount(nextTotal);
+    setActiveSheetIndex(nextTotal - 1);
+    notify(`Chapa ${nextTotal} criada.`);
+  };
+
+  const handleMovePanel = (panelId: string, nextX: number, nextY: number) => {
+    setPanels((prev) =>
+      prev.map((p) => (p.id === panelId ? { ...p, nestedX: nextX, nestedY: nextY } : p))
+    );
+  };
+
+  const handleResizePanel = (panelId: string, nextX: number, nextY: number, nextW: number, nextH: number) => {
+    setPanels((prev) =>
+      prev.map((p) => {
+        if (p.id !== panelId) return p;
+        const scaled = scalePanelGeometry(p, nextW, nextH);
+        return { ...scaled, nestedX: nextX, nestedY: nextY };
+      })
+    );
+  };
+
+  const handleSelectPanelMulti = (panelId: string | null, additive = false) => {
+    if (!panelId) {
+      setSelectedPanelId(null);
+      setSelectedPanelIds([]);
+      return;
+    }
+    const target = panels.find((p) => p.id === panelId);
+    const groupSiblings =
+      target?.groupId
+        ? panels.filter((p) => p.groupId === target.groupId).map((p) => p.id)
+        : [panelId];
+
+    if (additive) {
+      setSelectedPanelIds((prev) => {
+        const set = new Set(prev);
+        if (set.has(panelId)) {
+          groupSiblings.forEach((id) => set.delete(id));
+        } else {
+          groupSiblings.forEach((id) => set.add(id));
+        }
+        const next = Array.from(set);
+        setSelectedPanelId(next[next.length - 1] ?? null);
+        return next;
+      });
+    } else {
+      setSelectedPanelId(panelId);
+      setSelectedPanelIds(groupSiblings);
+    }
+  };
+
+  const handleMovePanelsMulti = (moves: Array<{ id: string; nextX: number; nextY: number }>) => {
+    const map = new Map(moves.map((m) => [m.id, m]));
+    setPanels((prev) =>
+      prev.map((p) => {
+        const mv = map.get(p.id);
+        return mv ? { ...p, nestedX: mv.nextX, nestedY: mv.nextY } : p;
+      })
+    );
+  };
+
+  const activeSelectedIds = selectedPanelIds.length > 0 ? selectedPanelIds : selectedPanelId ? [selectedPanelId] : [];
+  const activeSelectedPanels = panels.filter((p) => activeSelectedIds.includes(p.id));
+
+  const handleInsertStudioPanel = (newPanel: CadPanel, toastMsg?: string) => {
+    pushHistory();
+    setPanels((prev) => [...prev, newPanel]);
+    setSelectedPanelId(newPanel.id);
+    setSelectedPanelIds([newPanel.id]);
+    setSelectedTextId(null);
+    if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+    notify(toastMsg || `"${newPanel.label}" adicionado na chapa.`);
+  };
+
+  const handleInsertShapePreset = (preset: ShapePresetDef, role: LayerRole) => {
+    const offset = (panels.length % 6) * 8;
+    const x = Math.min(sheetConfig.widthMm - preset.defaultSizeMm - 8, 20 + offset);
+    const y = Math.min(sheetConfig.heightMm - preset.defaultSizeMm - 8, 20 + offset);
+    const panel = instantiateShapePanel(preset, Math.max(8, x), Math.max(8, y), activeSheetIndex, role);
+    handleInsertStudioPanel(panel, `Forma "${preset.name}" inserida na chapa.`);
+  };
+
+  const handleQuickImportFile = async (file: File) => {
+    const lower = file.name.toLowerCase();
+    const baseName = file.name.replace(/\.[^.]+$/, '');
+    try {
+      if (lower.endsWith('.lac')) {
+        const buf = await file.arrayBuffer();
+        const res = await parseLacToProject(buf, file.name);
+        handleImportLacProject(res);
+      } else if (lower.endsWith('.3mf')) {
+        const buf = await file.arrayBuffer();
+        const res = await parse3mfToPanels(buf, file.name);
+        handleImportPanels(res.panels, baseName);
+      } else if (lower.endsWith('.svg')) {
+        const txt = await file.text();
+        const parsed = parseSvgToPanels(txt, baseName);
+        if (parsed.length === 0) notify('Nenhum vetor SVG encontrado.');
+        else handleImportPanels(parsed, baseName, txt);
+      } else if (lower.endsWith('.dxf')) {
+        const txt = await file.text();
+        const parsed = parseDxfToPanels(txt, baseName);
+        if (parsed.length === 0) notify('Nenhum vetor DXF encontrado.');
+        else handleImportPanels(parsed, baseName);
+      } else if (lower.endsWith('.json')) {
+        const txt = await file.text();
+        handleImportEditableJson(txt);
+      } else if (file.type.startsWith('image/')) {
+        setActiveTab('vectorizer');
+        notify('Imagem detectada — use o Vetorizador ou Padrões, Foto & Texto para ajustar o contraste.');
+      } else {
+        notify('Formato suportado: SVG, DXF, 3MF, .LAC, .lasercraft.json ou imagens.');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erro ao importar arquivo.');
+    }
+  };
+
+  const handleMirrorSelected = (axis: 'h' | 'v') => {
+    if (activeSelectedIds.length === 0) return;
+    pushHistory();
+    const idSet = new Set(activeSelectedIds);
+    setPanels((prev) =>
+      prev.map((p) => {
+        if (!idSet.has(p.id) || p.locked) return p;
+        return axis === 'h' ? mirrorPanelHorizontal(p) : mirrorPanelVertical(p);
+      })
+    );
+    notify(axis === 'h' ? 'Objeto(s) espelhado(s) horizontalmente.' : 'Objeto(s) espelhado(s) verticalmente.');
+  };
+
+  const handleAlignSelected = (mode: AlignMode) => {
+    if (activeSelectedIds.length === 0) return;
+    pushHistory();
+    setPanels((prev) => alignPanels(prev, activeSelectedIds, mode, sheetConfig));
+    notify('Alinhamento aplicado.');
+  };
+
+  const handleDistributeSelected = (axis: 'horizontal' | 'vertical') => {
+    if (activeSelectedIds.length < 3) return;
+    pushHistory();
+    setPanels((prev) => distributePanels(prev, activeSelectedIds, axis));
+    notify(axis === 'horizontal' ? 'Objetos distribuídos horizontalmente.' : 'Objetos distribuídos verticalmente.');
+  };
+
+  const handleZOrderSelected = (action: ZOrderAction) => {
+    if (activeSelectedIds.length === 0) return;
+    pushHistory();
+    setPanels((prev) => reorderPanelsZ(prev, activeSelectedIds, action));
+    notify('Ordem das camadas atualizada.');
+  };
+
+  const handleCreateGridArrayAction = (rows: number, cols: number, gapX: number, gapY: number) => {
+    if (activeSelectedPanels.length === 0) return;
+    const copies = createGridArray(activeSelectedPanels, rows, cols, gapX, gapY);
+    if (copies.length === 0) return;
+    pushHistory();
+    setPanels((prev) => [...prev, ...copies]);
+    notify(`Matriz de grade criada (+${copies.length} cópias).`);
+  };
+
+  const handleCreateCircularArrayAction = (
+    count: number,
+    radiusMm: number,
+    totalAngleDeg: number,
+    rotateCopies: boolean
+  ) => {
+    if (activeSelectedPanels.length === 0) return;
+    const copies = createCircularArray(activeSelectedPanels, count, radiusMm, totalAngleDeg, rotateCopies);
+    if (copies.length === 0) return;
+    pushHistory();
+    setPanels((prev) => [...prev, ...copies]);
+    notify(`Matriz circular criada (+${copies.length} cópias).`);
+  };
+
+  const handleCreateOutlineAction = (offsetMm: number, role: LayerRole) => {
+    if (activeSelectedPanels.length === 0) return;
+    const created: CadPanel[] = [];
+    for (const pnl of activeSelectedPanels) {
+      const outline = createOffsetOutlinePanel(pnl, offsetMm, role);
+      if (outline) created.push(outline);
+    }
+    if (created.length === 0) {
+      notify('Selecione um contorno fechado para gerar deslocamento.');
+      return;
+    }
+    pushHistory();
+    setPanels((prev) => [...prev, ...created]);
+    setSelectedPanelId(created[0].id);
+    setSelectedPanelIds(created.map((c) => c.id));
+    notify(`Contorno (${offsetMm >= 0 ? '+' : ''}${offsetMm} mm) criado.`);
+  };
+
+  const handleSimplifySelectedPaths = (toleranceMm: number) => {
+    if (activeSelectedIds.length === 0) return;
+    const idSet = new Set(activeSelectedIds);
+    let totalBefore = 0;
+    let totalAfter = 0;
+    pushHistory();
+    setPanels((prev) =>
+      prev.map((p) => {
+        if (!idSet.has(p.id) || p.locked) return p;
+        const res = simplifyPanelPaths(p, toleranceMm);
+        totalBefore += res.beforeNodes;
+        totalAfter += res.afterNodes;
+        return res.panel;
+      })
+    );
+    notify(`Caminho simplificado: ${totalBefore} → ${totalAfter} nós.`);
+  };
+
+  const handleResizeSelectedNumeric = (nextW: number, nextH: number) => {
+    if (activeSelectedPanels.length !== 1) return;
+    const p = activeSelectedPanels[0];
+    if (p.locked) return;
+    pushHistory();
+    handleResizePanel(p.id, p.nestedX, p.nestedY, nextW, nextH);
+  };
+
+  const handleMoveSelectedNumeric = (nextX: number, nextY: number) => {
+    if (activeSelectedPanels.length !== 1) return;
+    const p = activeSelectedPanels[0];
+    if (p.locked) return;
+    pushHistory();
+    handleMovePanel(p.id, nextX, nextY);
+  };
+
+  const handleRotateSelectedAction = (deltaDeg: number) => {
+    if (activeSelectedIds.length === 0) return;
+    const idSet = new Set(activeSelectedIds);
+    pushHistory();
+    setPanels((prev) =>
+      prev.map((p) => (!idSet.has(p.id) || p.locked ? p : rotatePanelByDegrees(p, deltaDeg)))
+    );
+  };
+
+  const handleApplyCornerRadiusAction = (radiusMm: number) => {
+    if (activeSelectedIds.length === 0) return;
+    const idSet = new Set(activeSelectedIds);
+    pushHistory();
+    setPanels((prev) =>
+      prev.map((p) => (!idSet.has(p.id) || p.locked ? p : applyCornerRadiusToPanel(p, radiusMm)))
+    );
+    notify(`Raio de canto ${radiusMm} mm aplicado.`);
+  };
+
+  const handleTogglePanelHidden = (panelId: string) => {
+    pushHistory();
+    setPanels((prev) => prev.map((p) => (p.id === panelId ? { ...p, hidden: !p.hidden } : p)));
+  };
+
+  const handleTogglePanelLocked = (panelId: string) => {
+    setPanels((prev) => prev.map((p) => (p.id === panelId ? { ...p, locked: !p.locked } : p)));
+  };
+
+  const handleChangeSinglePanelRole = (panelId: string, role: LayerRole) => {
+    pushHistory();
+    const lid = layerIdForRole(role);
+    setPanels((prev) =>
+      prev.map((p) =>
+        p.id === panelId
+          ? { ...p, paths: p.paths.map((pt) => ({ ...pt, role, layerId: lid })) }
+          : p
+      )
+    );
+  };
+
+  const handleDeletePanelById = (panelId: string) => {
+    if (panels.length <= 1) {
+      notify('Não é possível remover o último objeto do projeto.');
+      return;
+    }
+    pushHistory();
+    setPanels((prev) => prev.filter((p) => p.id !== panelId));
+    setSelectedPanelIds((prev) => prev.filter((id) => id !== panelId));
+    if (selectedPanelId === panelId) setSelectedPanelId(null);
+    notify('Objeto removido (Ctrl+Z para desfazer).');
+  };
+
+  const handleGroupSelected = () => {
+    if (activeSelectedIds.length < 2) {
+      notify('Selecione 2 ou mais objetos (Shift+Clique) para agrupar.');
+      return;
+    }
+    const gid = `grp-${Date.now()}`;
+    const idSet = new Set(activeSelectedIds);
+    pushHistory();
+    setPanels((prev) => prev.map((p) => (idSet.has(p.id) ? { ...p, groupId: gid } : p)));
+    notify(`${activeSelectedIds.length} objetos agrupados.`);
+  };
+
+  const handleUngroupSelected = () => {
+    if (activeSelectedIds.length === 0) return;
+    const idSet = new Set(activeSelectedIds);
+    pushHistory();
+    setPanels((prev) =>
+      prev.map((p) => (idSet.has(p.id) ? { ...p, groupId: undefined } : p))
+    );
+    notify('Objetos desagrupados.');
+  };
+
+  const handleBooleanOperationAction = (op: BooleanOpType) => {
+    if (activeSelectedPanels.length < 2) {
+      notify('Selecione 2 ou mais objetos fechados (Shift+Clique) para operações booleanas.');
+      return;
+    }
+    const resultPanel = applyBooleanOperation(activeSelectedPanels, op);
+    if (!resultPanel) {
+      notify('Não foi possível calcular essa operação booleana (verifique se as formas estão fechadas e se sobrepõem).');
+      return;
+    }
+    const removeSet = new Set(activeSelectedPanels.map((p) => p.id));
+    pushHistory();
+    setPanels((prev) => [...prev.filter((p) => !removeSet.has(p.id)), resultPanel]);
+    setSelectedPanelId(resultPanel.id);
+    setSelectedPanelIds([resultPanel.id]);
+    notify(`Operação booleana "${resultPanel.label}" aplicada.`);
+  };
+
+  const handleOpenProjectInfoModal = () => {
+    const snap = canvas2DRef.current?.captureDataUrl() ?? null;
+    if (snap) setProjectInfoPreview(snap);
+    setProjectInfoOpen(true);
+  };
+
+  const handleMovePanelToSheet = (panelId: string, targetSheetIdx: number) => {
+    pushHistory();
+    setPanels((prev) =>
+      prev.map((p) =>
+        p.id === panelId
+          ? { ...p, sheetIndex: targetSheetIdx, nestedX: sheetConfig.marginMm, nestedY: sheetConfig.marginMm }
+          : p
+      )
+    );
+    setActiveSheetIndex(targetSheetIdx);
+    notify(`Peça movida para a Chapa ${targetSheetIdx + 1}.`);
+  };
+
+  const handleChangePanelGroupRole = (
+    panelId: string,
+    group: 'outer' | 'holes' | 'engrave',
+    action: LayerRole | 'ignore'
+  ) => {
+    pushHistory();
+    setPanels((prev) =>
+      prev.map((p) => {
+        if (p.id !== panelId) return p;
+        return {
+          ...p,
+          paths: p.paths.map((path, idx) => {
+            const isOuter = idx === 0 && !path.isHole;
+            const isHolePath = Boolean(path.isHole);
+            const isEngraveDetail = !isOuter && !isHolePath;
+
+            const matches =
+              (group === 'outer' && isOuter) ||
+              (group === 'holes' && isHolePath) ||
+              (group === 'engrave' && isEngraveDetail);
+            if (!matches) return path;
+
+            if (action === 'ignore') {
+              return { ...path, ignored: true };
+            }
+            return {
+              ...path,
+              ignored: false,
+              role: action,
+              layerId: layerIdForRole(action),
+            };
+          }),
+        };
+      })
+    );
+    notify('Roteiro de corte/gravação atualizado.');
+  };
+
+  // Manual Text Handlers
+  const handleAddText = () => {
+    pushHistory();
+    const targetPanel =
+      panels.find((p) => p.id === selectedPanelId && (p.sheetIndex ?? 0) === activeSheetIndex) ??
+      panels.find((p) => (p.sheetIndex ?? 0) === activeSheetIndex);
+
+    const w = targetPanel ? Math.min(80, Math.max(32, targetPanel.widthMm * 0.65)) : 70;
+    const h = 14;
+    const x = targetPanel ? targetPanel.nestedX + (targetPanel.widthMm - w) / 2 : 24;
+    const y = targetPanel ? targetPanel.nestedY + (targetPanel.heightMm - h) / 2 : 24;
+
+    const newTxt: CadTextElement = {
+      id: `txt-${Date.now()}`,
+      text: 'SEU NOME',
+      x: Number(x.toFixed(1)),
+      y: Number(y.toFixed(1)),
+      widthMm: Number(w.toFixed(1)),
+      heightMm: h,
+      rotationDeg: 0,
+      fontStyle: 'single-stroke',
+      role: 'engrave',
+      sheetIndex: activeSheetIndex,
+      attachedPanelId: targetPanel?.id,
+      enabled: true,
+    };
+    setTextElements((prev) => [...prev, newTxt]);
+    setSelectedTextId(newTxt.id);
+    setSelectedPanelId(null);
+    notify('Texto adicionado — arraste no Canvas 2D para posicionar ou redimensionar.');
+  };
+
+  const handleUpdateText = (id: string, patch: Partial<CadTextElement>) => {
+    setTextElements((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+  };
+
+  const handleDeleteText = (id: string) => {
+    pushHistory();
+    setTextElements((prev) => prev.filter((t) => t.id !== id));
+    if (selectedTextId === id) setSelectedTextId(null);
+  };
+
+  const handleDuplicateText = (id: string) => {
+    const src = textElements.find((t) => t.id === id);
+    if (!src) return;
+    pushHistory();
+    const copy: CadTextElement = {
+      ...src,
+      id: `txt-${Date.now()}`,
+      x: Number((src.x + 8).toFixed(1)),
+      y: Number((src.y + 12).toFixed(1)),
+    };
+    setTextElements((prev) => [...prev, copy]);
+    setSelectedTextId(copy.id);
+  };
+
+  const handleCenterTextOnSelectedPanel = (id: string) => {
+    const txt = textElements.find((t) => t.id === id);
+    if (!txt) return;
+    const panel =
+      panels.find((p) => p.id === selectedPanelId) ??
+      panels.find((p) => (p.sheetIndex ?? 0) === txt.sheetIndex) ??
+      panels[0];
+    if (!panel) return;
+    pushHistory();
+    handleUpdateText(id, {
+      sheetIndex: panel.sheetIndex ?? 0,
+      attachedPanelId: panel.id,
+      x: Number((panel.nestedX + (panel.widthMm - txt.widthMm) / 2).toFixed(1)),
+      y: Number((panel.nestedY + (panel.heightMm - txt.heightMm) / 2).toFixed(1)),
+    });
+    setActiveSheetIndex(panel.sheetIndex ?? 0);
+    notify(`Texto centralizado em "${panel.label}".`);
+  };
+
+  // Imported Photo / Drawing Artwork Handlers
+  const handleAddArtwork = (art: CadArtworkElement) => {
+    pushHistory();
+    setArtworkElements((prev) => [...prev, art]);
+    setSelectedArtworkId(art.id);
+    setSelectedTextId(null);
+    setActiveSheetIndex(art.sheetIndex);
+    notify(`"${art.name}" aplicado como ${art.role === 'cut' ? 'Corte Vazado' : 'Gravação'} no modelo.`);
+    void logUserActivity({
+      category: 'pattern',
+      action: 'artwork.import',
+      summary: `Foto/desenho "${art.name}" (${art.mode}) aplicado em "${projectName}"`,
+      instanceId,
+    });
+  };
+
+  const handleUpdateArtwork = (id: string, patch: Partial<CadArtworkElement>) => {
+    setArtworkElements((prev) => prev.map((a) => (a.id === id ? { ...a, ...patch } : a)));
+  };
+
+  const handleDeleteArtwork = (id: string) => {
+    pushHistory();
+    setArtworkElements((prev) => prev.filter((a) => a.id !== id));
+    if (selectedArtworkId === id) setSelectedArtworkId(null);
+  };
+
+  const handleCenterArtworkOnSelectedPanel = (id: string) => {
+    const art = artworkElements.find((a) => a.id === id);
+    if (!art) return;
+    const panel =
+      panels.find((p) => p.id === selectedPanelId) ??
+      panels.find((p) => p.id === art.attachedPanelId) ??
+      panels.find((p) => (p.sheetIndex ?? 0) === art.sheetIndex) ??
+      panels[0];
+    if (!panel) return;
+    const maxW = Math.max(16, panel.widthMm - 8);
+    const maxH = Math.max(16, panel.heightMm - 8);
+    let nextW = Math.min(art.widthMm, maxW);
+    let nextH = nextW / Math.max(0.15, art.aspectRatio);
+    if (nextH > maxH) {
+      nextH = maxH;
+      nextW = nextH * Math.max(0.15, art.aspectRatio);
+    }
+    handleUpdateArtwork(id, {
+      sheetIndex: panel.sheetIndex ?? 0,
+      attachedPanelId: panel.id,
+      widthMm: Number(nextW.toFixed(1)),
+      heightMm: Number(nextH.toFixed(1)),
+      x: Number((panel.nestedX + (panel.widthMm - nextW) / 2).toFixed(1)),
+      y: Number((panel.nestedY + (panel.heightMm - nextH) / 2).toFixed(1)),
+    });
+    setActiveSheetIndex(panel.sheetIndex ?? 0);
+    notify(`Arte centralizada em "${panel.label}".`);
+  };
+
+  const handleSelectLaserPresetMode = (mode: LaserPresetMode) => {
+    setLaserPresetMode(mode);
+    if (mode !== 'manual') {
+      const rec = computeLaserRecommendation({
+        machine,
+        material,
+        mode,
+        context: laserJobContext,
+      });
+      setLayers((prev) => applyRecommendationToLayers(prev, rec));
+      notify(`Sugestão aplicada: ${rec.title} (${rec.badge}).`);
+    } else {
+      notify('Modo Manual ativado — edite qualquer parâmetro livremente.');
+    }
+  };
+
+  const handleUpdateLayer = (id: string, patch: Partial<CutLayerConfig>) => {
+    const isManualNumericEdit =
+      patch.speedMmMin !== undefined ||
+      patch.powerPct !== undefined ||
+      patch.passes !== undefined ||
+      patch.zStepMm !== undefined ||
+      patch.airAssist !== undefined;
+    if (isManualNumericEdit && laserPresetMode !== 'manual') {
+      setLaserPresetMode('manual');
+    }
+    setLayers((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)));
+  };
+
+  const handleOpenMachineSetupModal = (fromFirstCut = false) => {
+    setFirstCutTriggerMode(fromFirstCut);
+    setPendingStartCutAfterSetup(fromFirstCut);
+    setFirstCutModalOpen(true);
+  };
+
+  const handleToggleHostStation = (enabled: boolean) => {
+    setHostStationEnabled(enabled);
+    try {
+      localStorage.setItem(HOST_STATION_STORAGE_KEY, enabled ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
+    if (user) {
+      void upsertRemoteStation({
+        stationId: instanceId,
+        stationName: instanceLabel,
+        machineName: machine.name,
+        portLabel: machineState.portLabel,
+        laserPowerWatts: machine.laserPowerWatts,
+        connected: machineState.connected,
+        acceptingRemoteJobs: enabled && machineState.connected,
+        machineStatus: machineState.status,
+        activeJobId: activeRemoteJobRef.current?.id ?? null,
+        activeProjectName: activeRemoteJobRef.current?.projectName ?? null,
+        progressPct: 0,
+      }).catch(() => {});
+    }
+    notify(
+      enabled
+        ? `Modo Estação Remota ATIVO ("${instanceLabel}") — pronto para receber cortes de outros PCs e reportar ao iPhone.`
+        : 'Modo Estação Remota desativado neste computador.'
+    );
+  };
+
+  const handleDispatchRemoteJob = async (targetStation: RemoteCutStation) => {
+    if (!user) {
+      setAccountOpen(true);
+      throw new Error('Faça login para enviar cortes remotos.');
+    }
+    const created = await dispatchRemoteCutJob({
+      targetStationId: targetStation.id,
+      targetStationName: targetStation.stationName,
+      senderInstanceLabel: instanceLabel,
+      projectName,
+      materialName: material.name,
+      machineName: targetStation.machineName,
+      gcodeLines: gcodeProgram.lines,
+      estimatedSeconds: gcodeProgram.estimatedSeconds || costMetrics.estimatedSeconds,
+    });
+    notify(
+      `Projeto "${created.projectName}" enviado para "${targetStation.stationName}"! Você já pode sair deste PC.`
+    );
+    void logUserActivity({
+      category: 'machine',
+      action: 'machine.remote_dispatch',
+      summary: `Corte remoto "${created.projectName}" enviado para estação "${targetStation.stationName}" (${created.totalLines} linhas)`,
+      instanceId,
+    });
+  };
+
+  const handleSendRemoteJobCommand = async (jobId: string, command: RemoteControlCommand) => {
+    await sendRemoteJobControlCommand(jobId, command);
+    notify(
+      command === 'pause'
+        ? 'Comando remoto de pausa enviado.'
+        : command === 'resume'
+          ? 'Comando remoto para retomar corte enviado.'
+          : 'Comando remoto de cancelamento enviado.'
+    );
+  };
+
+  const handleToggleSoundMuted = () => {
+    const next = !soundMuted;
+    setSoundMutedState(next);
+    setSoundMuted(next);
+    if (!next) {
+      unlockAudioEngine();
+      playMachineConnectSound();
+      notify('Sinais sonoros da máquina ativados.');
+    } else {
+      notify('Sinais sonoros da máquina silenciados.');
+    }
+  };
+
+  const handleRequestStartCut = (linesToRun: string[]) => {
+    if (!machineSetupConfirmed) {
+      handleOpenMachineSetupModal(true);
+      return;
+    }
+    // If logged in and Host Station mode is active, queue via remoteJobs so the iPhone app tracks progress & alerts on completion automatically!
+    if (user && hostStationEnabled && machineState.connected && !activeRemoteJobRef.current) {
+      void dispatchRemoteCutJob({
+        targetStationId: instanceId,
+        targetStationName: instanceLabel,
+        senderInstanceLabel: `${instanceLabel} (Local)`,
+        projectName,
+        materialName: material.name,
+        machineName: machine.name,
+        gcodeLines: linesToRun,
+        estimatedSeconds: gcodeProgram.estimatedSeconds || costMetrics.estimatedSeconds,
+      }).catch(() => {
+        void grblController.startJob(linesToRun);
+      });
+    } else {
+      void grblController.startJob(linesToRun);
+    }
+    void logUserActivity({
+      category: 'machine',
+      action: 'machine.start_cut',
+      summary: `Corte iniciado em ${machine.name} (${machine.laserPowerWatts}W) · ${linesToRun.length} linhas`,
+      instanceId,
+    });
+  };
+
+  const handleConfirmMachineSetup = (result: {
+    machine: MachineProfile;
+    presetMode: LaserPresetMode;
+    detectedHardware: DetectedHardwareInfo | null;
+  }) => {
+    const nextMachine = result.machine;
+    setMachine(nextMachine);
+    setMachines((prev) => {
+      const exists = prev.some((m) => m.id === nextMachine.id);
+      return exists
+        ? prev.map((m) => (m.id === nextMachine.id ? nextMachine : m))
+        : [nextMachine, ...prev];
+    });
+    if (result.detectedHardware) {
+      setDetectedHardware(result.detectedHardware);
+    }
+    setLaserPresetMode(result.presetMode);
+
+    const rec = computeLaserRecommendation({
+      machine: nextMachine,
+      material,
+      mode: result.presetMode,
+      context: laserJobContext,
+    });
+    const nextLayers =
+      result.presetMode === 'manual' ? layers : applyRecommendationToLayers(layers, rec);
+    setLayers(nextLayers);
+
+    setMachineSetupConfirmed(true);
+    try {
+      localStorage.setItem(MACHINE_SETUP_STORAGE_KEY, 'true');
+    } catch {
+      // ignore storage failure
+    }
+    setFirstCutModalOpen(false);
+
+    void logUserActivity({
+      category: 'machine',
+      action: 'machine.setup_confirmed',
+      summary: `Máquina configurada: ${nextMachine.name} (${nextMachine.laserPowerWatts}W · ${result.presetMode})`,
+      details: result.detectedHardware?.summary,
+      instanceId,
+    });
+
+    if (pendingStartCutAfterSetup) {
+      setPendingStartCutAfterSetup(false);
+      const freshProgram = generateGCodeProgram(activeSheetPanelsForGCode, nextLayers, nextMachine, {
+        startFrom,
+        jobOrigin,
+      });
+      void grblController.startJob(freshProgram.lines);
+      notify(`Máquina confirmada (${nextMachine.laserPowerWatts}W) — iniciando gravação seguida de corte!`);
+    } else {
+      notify(`Máquina salva: ${nextMachine.name} (${nextMachine.laserPowerWatts}W) · ${rec.shortLabel}.`);
+    }
+  };
+
+  const handleGenerateCalibration = (calSpec: CalibrationSpec) => {
+    const generated = generateCalibrationPanels(calSpec, material, machine, sheetConfig);
+    setPanels(generated);
+    setSourceType('calibration-test');
+    setProjectName(
+      calSpec.kind === 'kerf-comb'
+        ? `Pente Kerf · ${material.name}`
+        : `Grade Teste ${machine.laserPowerWatts}W · ${material.name}`
+    );
+    setAiAudit(null);
+    setActiveSheetIndex(0);
+    setViewportMode('2d');
+    notify('Gabarito de calibração gerado na chapa.');
+  };
+
+  const handleApplyVectorPanel = (panel: CadPanel, name: string) => {
+    const packed = packPanelsIntoSheets([panel], sheetConfig);
+    setPanels(packed);
+    setSourceType('vectorized-image');
+    setProjectName(name);
+    setRawSvgSource(exportToSvg(packed, layers));
+    setAiAudit(null);
+    setActiveSheetIndex(0);
+    setViewportMode('2d');
+    notify(`Vetor "${name}" carregado na chapa.`);
+  };
+
+  const handleImportPanels = (imported: CadPanel[], name: string, rawSvg?: string) => {
+    pushHistory();
+    const packed = packPanelsIntoSheets(imported, sheetConfig);
+    setPanels(packed);
+    setLastFixDetails([]);
+    setSourceType('imported-cad');
+    setProjectName(name);
+    setRawSvgSource(rawSvg ?? exportToSvg(packed, layers));
+    setAiAudit(null);
+    setFocusedIssueId(null);
+    setActiveSheetIndex(0);
+    const total = getTotalSheetCount(packed, textElements);
+    notify(`Projeto "${name}" importado em ${total} chapa(s) — varredura de regras concluída.`);
+  };
+
+  const handleImportLacProject = (res: LacImportResult) => {
+    pushHistory();
+    const targetSheet = res.sheetConfig ?? sheetConfig;
+    if (res.sheetConfig) setSheetConfig(res.sheetConfig);
+    if (res.material) setMaterial(res.material);
+    if (res.machine) setMachine(res.machine);
+    if (res.layers && res.layers.length > 0) setLayers(res.layers);
+    if (res.patternConfig) setPatternConfig(res.patternConfig);
+    if (res.textElements) setTextElements(res.textElements);
+    if (res.artworkElements) setArtworkElements(res.artworkElements);
+    if (res.boxSpec) {
+      setBoxSpec(res.boxSpec);
+      setSourceType('parametric-box');
+    } else {
+      setSourceType('imported-cad');
+    }
+
+    const nextPanels =
+      res.sourceFormat === 'cutandgrave-lac'
+        ? res.panels
+        : packPanelsIntoSheets(res.panels, targetSheet);
+
+    setPanels(nextPanels);
+    setLastFixDetails([]);
+    setProjectName(res.name);
+    setRawSvgSource(res.rawSvg ?? exportToSvg(nextPanels, res.layers ?? layers));
+    setAiAudit(null);
+    setFocusedIssueId(null);
+    setActiveSheetIndex(0);
+    setViewportMode('2d');
+    notify(res.summary);
+    void logUserActivity({
+      category: 'project',
+      action: 'project.import_lac',
+      summary: `Arquivo .LAC "${res.name}" importado (${nextPanels.length} peça(s))`,
+      instanceId,
+    });
+  };
+
+  const handleCreateStandalonePatternPanel = (
+    preset: StandalonePanelPreset,
+    widthMm: number,
+    heightMm: number,
+    suggestedPatternId?: string
+  ) => {
+    const newPanel = createStandalonePatternPanel(preset, widthMm, heightMm);
+    const chosenPatternId = suggestedPatternId ?? patternConfig.patternId;
+    const patDef = PATTERN_CATALOG.find((p) => p.id === chosenPatternId);
+    setSourceType('imported-cad');
+    setProjectName(newPanel.label);
+    setRawSvgSource(undefined);
+    setPanels([newPanel]);
+    setSelectedPanelId(newPanel.id);
+    setActiveSheetIndex(0);
+    setPatternConfig((prev) => ({
+      ...prev,
+      enabled: true,
+      patternId: chosenPatternId,
+      targetPanelIds: [newPanel.id],
+      role: patDef?.styleKind === 'lines' ? 'cut' : prev.role,
+      marginMm: Math.min(prev.marginMm, 10),
+    }));
+    setViewportMode('2d');
+    notify(`Peça livre "${newPanel.label}" criada com padrão "${patDef?.name ?? chosenPatternId}".`);
+    void logUserActivity({
+      category: 'pattern',
+      action: 'pattern.create_standalone',
+      summary: `Peça livre "${newPanel.label}" criada com padrão ${patDef?.name ?? chosenPatternId}`,
+      instanceId,
+    });
+  };
+
+  const handleBatchCatalogReviewed = (reports: BatchReviewedItemReport[]) => {
+    let latestLocal = localProjects;
+    let added = 0;
+    for (const r of reports) {
+      if (r.status === 'erro' || !r.correctedSvgContent) continue;
+      const snap: SavedLaserProject = {
+        id: `rev-drive-${r.driveFileId.slice(0, 16)}`,
+        name: r.fileName.replace(/\.(svg|dxf|lasercraft\.json|json)$/i, ''),
+        sourceType: 'imported-cad',
+        updatedAt: new Date().toISOString(),
+        storage: 'local',
+        materialId: material.id,
+        materialName: material.name,
+        thicknessMm: material.thicknessMm,
+        kerfMm: material.kerfMm,
+        layers,
+        sheetConfig,
+        sheetCount: Math.max(1, r.sheetCount),
+        svgSource: r.correctedSvgContent,
+        catalogStatus: 'reviewed',
+        category: 'Decoração & Luminárias',
+        tags: ['Drive Lote', r.status === 'corrigido' ? 'Corrigido Auto' : 'Aprovado'],
+        reviewNotes: r.summary,
+      };
+      latestLocal = saveLocalProject(snap);
+      added++;
+    }
+    if (added > 0) {
+      setLocalProjects(latestLocal);
+    }
+  };
+
+  const handleAutoFix = () => {
+    const { panels: fixed, fixedCount, fixDetails } = autoFixPanels(
+      panels,
+      machine,
+      sheetConfig,
+      material
+    );
+    if (fixedCount > 0) {
+      pushHistory();
+      setPanels(fixed);
+      setLastFixDetails(fixDetails);
+      notify(
+        fixDetails.length > 0
+          ? `Auto-Corrigir: ${fixDetails.join(' · ')}.`
+          : `Auto-correção aplicou ${fixedCount} ajuste(s) geométrico(s).`
+      );
+      void logUserActivity({
+        category: 'validator',
+        action: 'validator.auto_fix',
+        summary: `Auto-correção aplicou ${fixedCount} ajuste(s) em "${projectName}"`,
+        details: fixDetails.join('; '),
+        instanceId,
+      });
+    } else {
+      notify('Nenhuma correção automática pendente.');
+    }
+  };
+
+  const handleLassoWeld = (lassoPolygonMm: Point2D[]) => {
+    const res = weldOpenVectorsInLasso(panels, activeSheetIndex, lassoPolygonMm);
+    if (res.weldedConnections > 0) {
+      pushHistory();
+      setPanels(res.panels);
+      setLastFixDetails([res.summary]);
+      void logUserActivity({
+        category: 'validator',
+        action: 'validator.lasso_weld',
+        summary: `Laço manual uniu ${res.weldedConnections} vetor(es) aberto(s) em "${projectName}"`,
+        instanceId,
+      });
+    }
+    notify(res.summary);
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) {
+      notify('Nada para desfazer.');
+      return;
+    }
+    const previous = undoStack[undoStack.length - 1];
+    const current = captureWorkspaceSnapshot();
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev.slice(-39), current]);
+    restoreWorkspaceSnapshot(previous);
+    notify('Alteração desfeita.');
+  };
+
+  const handleRedo = () => {
+    if (redoStack.length === 0) {
+      notify('Nada para refazer.');
+      return;
+    }
+    const next = redoStack[redoStack.length - 1];
+    const current = captureWorkspaceSnapshot();
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev.slice(-39), current]);
+    restoreWorkspaceSnapshot(next);
+    notify('Alteração refeita.');
+  };
+
+  const handleDuplicateSelected = () => {
+    if (selectedTextId) {
+      handleDuplicateText(selectedTextId);
+      notify('Texto duplicado na chapa.');
+      return;
+    }
+    if (selectedPanelId) {
+      const src = panels.find((p) => p.id === selectedPanelId);
+      if (!src) return;
+      pushHistory();
+      const copyId = `${src.id}-copy-${Date.now().toString(36).slice(-4)}`;
+      const clone: CadPanel = {
+        ...src,
+        id: copyId,
+        label: `${src.label} (Cópia)`,
+        nestedX: Number((src.nestedX + 12).toFixed(1)),
+        nestedY: Number((src.nestedY + 12).toFixed(1)),
+        paths: src.paths.map((pt, idx) => ({ ...pt, id: `${copyId}-p${idx}` })),
+        transform3D: undefined,
+      };
+      setPanels((prev) => [...prev, clone]);
+      setSelectedPanelId(copyId);
+      notify(`Peça "${src.label}" duplicada na chapa.`);
+      return;
+    }
+    notify('Selecione uma peça ou texto no Canvas 2D para duplicar.');
+  };
+
+  const handleDeleteSelected = () => {
+    if (selectedTextId) {
+      handleDeleteText(selectedTextId);
+      notify('Texto removido.');
+      return;
+    }
+    if (selectedArtworkId) {
+      handleDeleteArtwork(selectedArtworkId);
+      notify('Arte removida.');
+      return;
+    }
+    if (selectedPanelId) {
+      if (panels.length <= 1) {
+        notify('Não é possível remover a última peça do projeto.');
+        return;
+      }
+      pushHistory();
+      setPanels((prev) => prev.filter((p) => p.id !== selectedPanelId));
+      setSelectedPanelId(null);
+      notify('Peça removida (pressione Ctrl+Z para desfazer).');
+      return;
+    }
+    notify('Selecione um elemento para excluir.');
+  };
+
+  const handleUpdateShortcutMap = (next: ShortcutMap) => {
+    setShortcutMap(next);
+    saveShortcutMap(next);
+  };
+
+  const executeShortcutAction = (actionId: ShortcutActionId) => {
+    switch (actionId) {
+      case 'undo':
+        handleUndo();
+        break;
+      case 'redo':
+        handleRedo();
+        break;
+      case 'duplicate':
+        handleDuplicateSelected();
+        break;
+      case 'deleteSelected':
+        handleDeleteSelected();
+        break;
+      case 'autoFix':
+        handleAutoFix();
+        break;
+      case 'repackSheets':
+        handleRepackSheets();
+        break;
+      case 'zoomIn':
+        if (viewportMode === '2d' || viewportMode === 'split') canvas2DRef.current?.zoomIn();
+        if (viewportMode === '3d' || viewportMode === 'split') viewport3DRef.current?.zoomIn();
+        if (viewportMode === 'gcode') gcodeSimRef.current?.zoomIn();
+        break;
+      case 'zoomOut':
+        if (viewportMode === '2d' || viewportMode === 'split') canvas2DRef.current?.zoomOut();
+        if (viewportMode === '3d' || viewportMode === 'split') viewport3DRef.current?.zoomOut();
+        if (viewportMode === 'gcode') gcodeSimRef.current?.zoomOut();
+        break;
+      case 'zoomFit':
+        if (viewportMode === '2d' || viewportMode === 'split') canvas2DRef.current?.fitToContent();
+        if (viewportMode === '3d' || viewportMode === 'split') viewport3DRef.current?.resetView();
+        if (viewportMode === 'gcode') gcodeSimRef.current?.resetZoom();
+        break;
+      case 'view2d':
+        setViewportMode('2d');
+        break;
+      case 'view3d':
+        setViewportMode('3d');
+        break;
+      case 'viewGcode':
+        setViewportMode('gcode');
+        break;
+      case 'viewSplit':
+        setViewportMode('split');
+        break;
+      case 'toggleLayers':
+        setShowLayersBar((v) => !v);
+        break;
+      case 'toolEdit':
+        if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+        window.setTimeout(() => canvas2DRef.current?.setToolMode('edit'), 20);
+        break;
+      case 'toolPan':
+        if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+        window.setTimeout(() => canvas2DRef.current?.setToolMode('pan'), 20);
+        break;
+      case 'toolLasso':
+        if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+        window.setTimeout(() => canvas2DRef.current?.activateLassoMode(), 20);
+        break;
+      case 'toolRect':
+        if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+        window.setTimeout(() => canvas2DRef.current?.setToolMode('rect'), 20);
+        break;
+      case 'toolEllipse':
+        if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+        window.setTimeout(() => canvas2DRef.current?.setToolMode('ellipse'), 20);
+        break;
+      case 'toolArc3pt':
+        if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+        window.setTimeout(() => canvas2DRef.current?.setToolMode('arc-3pt'), 20);
+        break;
+      case 'toolArcCenter':
+        if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+        window.setTimeout(() => canvas2DRef.current?.setToolMode('arc-center'), 20);
+        break;
+      case 'toolPen':
+        if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+        window.setTimeout(() => canvas2DRef.current?.setToolMode('pen'), 20);
+        break;
+      case 'toolPencil':
+        if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+        window.setTimeout(() => canvas2DRef.current?.setToolMode('pencil'), 20);
+        break;
+      case 'groupSelected':
+        handleGroupSelected();
+        break;
+      case 'ungroupSelected':
+        handleUngroupSelected();
+        break;
+      case 'addText':
+        setActiveTab('studio');
+        handleAddText();
+        break;
+      case 'openQrCode':
+        setQrModalOpen(true);
+        break;
+      case 'openCalibration':
+        setCalibrationModalOpen(true);
+        break;
+      case 'openProjectInfo':
+        handleOpenProjectInfoModal();
+        break;
+      case 'toggleLid3d':
+        if (viewportMode === '2d' || viewportMode === 'gcode') {
+          setViewportMode('split');
+          window.setTimeout(() => viewport3DRef.current?.toggleLidOpen(), 80);
+        } else {
+          viewport3DRef.current?.toggleLidOpen();
+        }
+        break;
+      case 'toggleExplode3d':
+        if (viewportMode === '2d' || viewportMode === 'gcode') {
+          setViewportMode('split');
+          window.setTimeout(() => viewport3DRef.current?.toggleExplode(), 80);
+        } else {
+          viewport3DRef.current?.toggleExplode();
+        }
+        break;
+      case 'saveProject':
+        handleSaveLocal();
+        break;
+      case 'openExport':
+        setExportOpen(true);
+        break;
+      case 'openLibrary':
+        setLibraryOpen(true);
+        break;
+      case 'openShortcuts':
+        setShortcutsOpen(true);
+        break;
+    }
+  };
+
+  const shortcutDispatchRef = useRef<{
+    execute: (id: ShortcutActionId) => void;
+    shortcutMap: ShortcutMap;
+    shortcutsOpen: boolean;
+    anyModalOpen: boolean;
+    closeModals: () => void;
+    nudgeSelected: (dx: number, dy: number) => void;
+  }>({
+    execute: executeShortcutAction,
+    shortcutMap,
+    shortcutsOpen,
+    anyModalOpen: false,
+    closeModals: () => {},
+    nudgeSelected: () => {},
+  });
+
+  shortcutDispatchRef.current = {
+    execute: executeShortcutAction,
+    shortcutMap,
+    shortcutsOpen,
+    anyModalOpen:
+      shortcutsOpen ||
+      exportOpen ||
+      libraryOpen ||
+      patternPickerOpen ||
+      firstCutModalOpen ||
+      accountOpen ||
+      qrModalOpen ||
+      calibrationModalOpen ||
+      projectInfoOpen,
+    closeModals: () => {
+      if (shortcutsOpen) setShortcutsOpen(false);
+      else if (qrModalOpen) setQrModalOpen(false);
+      else if (calibrationModalOpen) setCalibrationModalOpen(false);
+      else if (projectInfoOpen) setProjectInfoOpen(false);
+      else if (patternPickerOpen) setPatternPickerOpen(false);
+      else if (firstCutModalOpen) setFirstCutModalOpen(false);
+      else if (exportOpen) setExportOpen(false);
+      else if (libraryOpen) setLibraryOpen(false);
+      else if (accountOpen) setAccountOpen(false);
+      else {
+        setSelectedPanelId(null);
+        setSelectedPanelIds([]);
+        setSelectedTextId(null);
+      }
+    },
+    nudgeSelected: (dx, dy) => {
+      if (selectedTextId) {
+        const txt = textElements.find((t) => t.id === selectedTextId);
+        if (!txt) return;
+        pushHistory();
+        handleUpdateText(selectedTextId, {
+          x: Number((txt.x + dx).toFixed(1)),
+          y: Number((txt.y + dy).toFixed(1)),
+        });
+      } else if (selectedPanelId) {
+        const pnl = panels.find((p) => p.id === selectedPanelId);
+        if (!pnl) return;
+        pushHistory();
+        handleMovePanel(
+          selectedPanelId,
+          Number((pnl.nestedX + dx).toFixed(1)),
+          Number((pnl.nestedY + dy).toFixed(1))
+        );
+      }
+    },
+  };
+
+  // Global Keyboard Shortcuts & Precision Arrow Nudge Listener
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const ctx = shortcutDispatchRef.current;
+
+      // While the ShortcutsModal is recording a new binding, let the modal capture keystrokes exclusively
+      if (ctx.shortcutsOpen) {
+        if (e.key === 'Escape') {
+          ctx.closeModals();
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (ctx.anyModalOpen) {
+          e.preventDefault();
+          ctx.closeModals();
+        }
+        return;
+      }
+
+      const editingText = isEditableTarget(e.target);
+
+      // Precision arrow nudge (1 mm, or 5 mm with Shift) when a panel or text is selected
+      if (
+        !editingText &&
+        !ctx.anyModalOpen &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+      ) {
+        const step = e.shiftKey ? 5 : 1;
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+        e.preventDefault();
+        ctx.nudgeSelected(dx, dy);
+        return;
+      }
+
+      const matched = matchShortcutAction(e, ctx.shortcutMap);
+      if (!matched) return;
+
+      // Never hijack typing inside text fields, except Ctrl+S (save) and Ctrl+K (command panel)
+      if (editingText && matched !== 'saveProject' && matched !== 'openShortcuts') {
+        return;
+      }
+
+      e.preventDefault();
+      ctx.execute(matched);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleOpenLassoAtIssue = (issue: ValidationIssue) => {
+    setFocusedIssueId(issue.id);
+    if (issue.sheetIndex !== undefined) setActiveSheetIndex(issue.sheetIndex);
+    if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+    window.setTimeout(() => {
+      canvas2DRef.current?.activateLassoMode(issue.locationMm);
+    }, 60);
+    notify('Modo Laço ativado — contorne as pontas abertas no canvas para unir.');
+  };
+
+  const handleRunAiAudit = async () => {
+    const pngBase64 = canvas2DRef.current?.capturePngBase64() ?? undefined;
+    const resp = await fetch('/api/ai/validate-audit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projectSummary: {
+          name: projectName,
+          sourceType,
+          sheetConfig,
+          sheetCount,
+          panelCount: effectivePanelsFull.length,
+          panels: effectivePanelsFull.map((p) => ({
+            label: p.label,
+            widthMm: p.widthMm,
+            heightMm: p.heightMm,
+            sheetIndex: p.sheetIndex ?? 0,
+            pathCount: p.paths.length,
+          })),
+          metrics: costMetrics,
+          boxSpec: sourceType === 'parametric-box' ? boxSpec : undefined,
+        },
+        deterministicIssues: validationIssues,
+        material,
+        machine: {
+          name: machine.name,
+          bed: `${machine.bedWidthMm}x${machine.bedHeightMm}x${machine.zTravelMm}mm`,
+          laserWatts: machine.laserPowerWatts,
+          spotSizeMm: machine.spotSizeMm,
+          focalLengthMm: machine.focalLengthMm,
+        },
+        canvasImageBase64: pngBase64,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.error || 'Erro ao executar auditoria IA.');
+    }
+    setAiAudit(data);
+    notify('Auditoria mecânica por IA concluída.');
+    void logUserActivity({
+      category: 'validator',
+      action: 'validator.ai_audit',
+      summary: `Auditoria IA executada em "${projectName}"`,
+      instanceId,
+    });
+  };
+
+  const handleApplyCalibrationNumbers = (
+    kerf?: number,
+    speed?: number,
+    power?: number,
+    passes?: number,
+    zStep?: number
+  ) => {
+    const nextMat: MaterialPreset = {
+      ...material,
+      kerfMm: kerf ?? material.kerfMm,
+      cutSpeedMmMin: speed ?? material.cutSpeedMmMin,
+      cutPowerPct: power ?? material.cutPowerPct,
+      cutPasses: passes ?? material.cutPasses,
+      zStepMm: zStep ?? material.zStepMm,
+    };
+    setMaterial(nextMat);
+    setLayers((prev) =>
+      prev.map((l) =>
+        l.role === 'cut'
+          ? {
+              ...l,
+              kerfOffsetMm: nextMat.kerfMm,
+              speedMmMin: nextMat.cutSpeedMmMin,
+              powerPct: nextMat.cutPowerPct,
+              passes: nextMat.cutPasses,
+              zStepMm: nextMat.zStepMm,
+            }
+          : l
+      )
+    );
+    if (sourceType === 'parametric-box') {
+      setPanels(generateParametricBoxPanels(boxSpec, nextMat, machine, sheetConfig));
+    }
+    notify('Parâmetros recomendados aplicados ao material e camada de corte.');
+  };
+
+  const buildCurrentSavedSnapshot = (
+    storage: 'local' | 'cloud',
+    reviewMeta?: {
+      catalogStatus: 'draft' | 'reviewed';
+      category?: CatalogCategory;
+      tags?: string[];
+      reviewNotes?: string;
+    }
+  ): SavedLaserProject => ({
+    id: reviewMeta?.catalogStatus === 'reviewed' ? `rev-${Date.now()}` : projectId,
+    name: projectName,
+    sourceType,
+    updatedAt: new Date().toISOString(),
+    storage,
+    materialId: material.id,
+    materialName: material.name,
+    thicknessMm: material.thicknessMm,
+    kerfMm: material.kerfMm,
+    parametricSpec: sourceType === 'parametric-box' ? boxSpec : undefined,
+    layers,
+    sheetConfig,
+    sheetCount,
+    patternConfig,
+    textElements,
+    artworkElements,
+    svgSource: sourceType !== 'parametric-box' ? rawSvgSource ?? exportToSvg(effectivePanelsFull, layers) : undefined,
+    catalogStatus: reviewMeta?.catalogStatus ?? 'draft',
+    category: reviewMeta?.category,
+    tags: reviewMeta?.tags,
+    reviewNotes: reviewMeta?.reviewNotes,
+  });
+
+  const handleSaveLocal = () => {
+    const snap = buildCurrentSavedSnapshot('local');
+    setLocalProjects(saveLocalProject(snap));
+    notify(`"${snap.name}" salvo localmente.`);
+    void logUserActivity({
+      category: 'project',
+      action: 'project.save_local',
+      summary: `Projeto "${snap.name}" salvo localmente (${sheetCount} chapa(s))`,
+      instanceId,
+    });
+  };
+
+  const handleSaveCloud = async () => {
+    setCloudError(null);
+    const snap = buildCurrentSavedSnapshot('cloud');
+    try {
+      const saved = await saveCloudProject(snap);
+      setProjectId(saved.id);
+      const updated = await listCloudProjects();
+      setCloudProjects(updated);
+      notify(`"${saved.name}" sincronizado na nuvem Firebase.`);
+      void logUserActivity({
+        category: 'project',
+        action: 'project.save_cloud',
+        summary: `Projeto "${saved.name}" salvo na nuvem Firebase (${sheetCount} chapa(s))`,
+        instanceId,
+      });
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Erro ao salvar na nuvem.');
+    }
+  };
+
+  const handleCatalogReviewed = async (meta: {
+    category: CatalogCategory;
+    tags: string[];
+    reviewNotes: string;
+    storage: 'local' | 'cloud';
+  }) => {
+    const snap = buildCurrentSavedSnapshot(meta.storage, {
+      catalogStatus: 'reviewed',
+      category: meta.category,
+      tags: meta.tags,
+      reviewNotes: meta.reviewNotes,
+    });
+    if (meta.storage === 'local') {
+      setLocalProjects(saveLocalProject(snap));
+      notify(`"${snap.name}" catalogado na Biblioteca Revisada local.`);
+    } else {
+      setCloudError(null);
+      try {
+        await saveCloudProject(snap);
+        const updated = await listCloudProjects();
+        setCloudProjects(updated);
+        notify(`"${snap.name}" catalogado na Biblioteca Revisada Firebase.`);
+      } catch (err) {
+        setCloudError(err instanceof Error ? err.message : 'Erro ao catalogar na nuvem.');
+      }
+    }
+  };
+
+  const handleUploadReviewedToDrive = async (meta: {
+    category: CatalogCategory;
+    tags: string[];
+    reviewNotes: string;
+  }) => {
+    if (!driveAccessToken) {
+      throw new Error('Conecte o Google Drive primeiro.');
+    }
+    const safeBase =
+      (projectName || 'projeto')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'projeto';
+
+    const svgFiles =
+      sheetCount > 1
+        ? Array.from({ length: sheetCount }).map((_, idx) => ({
+            filename: `${safeBase}_revisado_chapa${idx + 1}.svg`,
+            content: exportToSvg(filterPanelsBySheet(effectivePanelsFull, idx), layers),
+          }))
+        : [
+            {
+              filename: `${safeBase}_revisado.svg`,
+              content: exportToSvg(effectivePanelsFull, layers),
+            },
+          ];
+
+    const jsonContent = buildEditableProjectJson({
+      name: projectName,
+      material,
+      machine,
+      layers,
+      boxSpec: sourceType === 'parametric-box' ? boxSpec : undefined,
+      sheetConfig,
+      patternConfig,
+      textElements,
+      artworkElements,
+      panels: effectivePanelsFull,
+    });
+
+    const desc = [
+      `Categoria: ${meta.category}`,
+      `Material: ${material.name} (${material.thicknessMm}mm, Kerf ${material.kerfMm}mm)`,
+      `Chapas: ${sheetCount} (${sheetConfig.widthMm}x${sheetConfig.heightMm}mm)`,
+      meta.tags.length > 0 ? `Tags: ${meta.tags.join(', ')}` : '',
+      meta.reviewNotes ? `Revisão: ${meta.reviewNotes}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+
+    try {
+      const res = await uploadReviewedProjectToDrive(driveAccessToken, {
+        baseFileName: safeBase,
+        category: meta.category,
+        materialFolder: `${material.name} (${material.thicknessMm}mm)`,
+        description: desc,
+        svgFiles,
+        projectJsonFilename: `${safeBase}_revisado.lasercraft.json`,
+        projectJsonContent: jsonContent,
+      });
+      // Also index in local reviewed library for quick lookup
+      const snap = buildCurrentSavedSnapshot(user ? 'cloud' : 'local', {
+        catalogStatus: 'reviewed',
+        category: meta.category,
+        tags: meta.tags,
+        reviewNotes: `${meta.reviewNotes ? `${meta.reviewNotes} · ` : ''}Drive: ${res.folderPath}`,
+      });
+      if (user) {
+        await saveCloudProject(snap);
+        setCloudProjects(await listCloudProjects());
+      } else {
+        setLocalProjects(saveLocalProject(snap));
+      }
+      notify(`${res.uploadedCount} arquivo(s) salvos em "${res.folderPath}" no Google Drive.`);
+      void logUserActivity({
+        category: 'drive',
+        action: 'drive.upload_reviewed',
+        summary: `Projeto "${projectName}" catalogado no Google Drive (${res.folderPath})`,
+        instanceId,
+      });
+    } catch (err) {
+      if (err instanceof DriveAuthExpiredError) {
+        clearDriveAccessToken();
+        setDriveAccessToken(null);
+      }
+      throw err;
+    }
+  };
+
+  const handleOpenDriveFile = (file: {
+    fileName: string;
+    fileExt: 'svg' | 'dxf' | 'json';
+    content: string;
+    driveFileId: string;
+  }) => {
+    const cleanTitle = file.fileName.replace(/\.(svg|dxf|lasercraft\.json|json)$/i, '');
+    void logUserActivity({
+      category: 'drive',
+      action: 'drive.open_file',
+      summary: `Arquivo "${file.fileName}" aberto do Google Drive para validação`,
+      instanceId,
+    });
+    if (file.fileExt === 'json') {
+      handleImportEditableJson(file.content);
+      setActiveTab('validator');
+      return;
+    }
+    const parsed =
+      file.fileExt === 'dxf'
+        ? parseDxfToPanels(file.content, cleanTitle)
+        : parseSvgToPanels(file.content, cleanTitle);
+
+    if (parsed.length === 0) {
+      notify(`Não foram encontrados vetores válidos em "${file.fileName}".`);
+      return;
+    }
+    handleImportPanels(parsed, cleanTitle, file.fileExt === 'svg' ? file.content : undefined);
+    setActiveTab('validator');
+    setViewportMode('2d');
+  };
+
+  const handleLoadProject = (proj: SavedLaserProject) => {
+    setProjectId(proj.id);
+    setProjectName(proj.name);
+    setSourceType(proj.sourceType);
+    const nextSheet = proj.sheetConfig ?? DEFAULT_SHEET_CONFIG;
+    setSheetConfig(nextSheet);
+    setPatternConfig(proj.patternConfig ?? DEFAULT_PATTERN_CONFIG);
+    setTextElements(proj.textElements ?? []);
+    setArtworkElements(proj.artworkElements ?? []);
+    const matchedMat =
+      materials.find((m) => m.name === proj.materialName) || {
+        ...material,
+        name: proj.materialName,
+        thicknessMm: proj.thicknessMm,
+        kerfMm: proj.kerfMm,
+      };
+    setMaterial(matchedMat);
+    if (proj.layers && proj.layers.length > 0) {
+      setLayers(proj.layers);
+    }
+    if (proj.parametricSpec) {
+      setBoxSpec(proj.parametricSpec);
+      setPanels(generateParametricBoxPanels(proj.parametricSpec, matchedMat, machine, nextSheet));
+    } else if (proj.svgSource) {
+      const parsed = parseSvgToPanels(proj.svgSource, proj.name);
+      if (parsed.length > 0) setPanels(packPanelsIntoSheets(parsed, nextSheet));
+      setRawSvgSource(proj.svgSource);
+    }
+    setActiveSheetIndex(0);
+    notify(`Projeto "${proj.name}" carregado.`);
+  };
+
+  const handleDeleteProject = async (proj: SavedLaserProject) => {
+    if (proj.storage === 'local') {
+      setLocalProjects(deleteLocalProject(proj.id));
+      notify('Projeto removido do armazenamento local.');
+    } else {
+      await deleteCloudProject(proj.id);
+      setCloudProjects((prev) => prev.filter((p) => p.id !== proj.id));
+      notify('Projeto removido da nuvem Firebase.');
+    }
+  };
+
+  const handleImportEditableJson = (rawJson: string) => {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed.material) setMaterial(parsed.material);
+      if (parsed.machine) setMachine(parsed.machine);
+      if (Array.isArray(parsed.layers)) setLayers(parsed.layers);
+      if (parsed.sheetConfig) setSheetConfig(parsed.sheetConfig);
+      if (parsed.patternConfig) setPatternConfig(parsed.patternConfig);
+      if (Array.isArray(parsed.textElements)) setTextElements(parsed.textElements);
+      if (Array.isArray(parsed.artworkElements)) setArtworkElements(parsed.artworkElements);
+      if (parsed.boxSpec) {
+        setBoxSpec(parsed.boxSpec);
+        setSourceType('parametric-box');
+      }
+      if (Array.isArray(parsed.panels)) {
+        setPanels(parsed.panels);
+      }
+      setProjectName(parsed.name || 'Projeto Importado');
+      setActiveSheetIndex(0);
+      notify('Arquivo .lasercraft.json carregado com sucesso.');
+    } catch {
+      notify('Arquivo JSON inválido.');
+    }
+  };
+
+  const handleChangePostProcessor = (pp: PostProcessorId) => {
+    const updated = { ...machine, postProcessor: pp };
+    setMachine(updated);
+    setMachines((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+  };
+
+  const criticalIssuesCount = validationIssues.filter((i) => i.severity === 'critical').length;
+  const isAdmin = userProfile?.role === 'admin';
+  const activePlan =
+    saasPlans.find((p) => p.id === (userProfile?.planId ?? 'free')) ?? saasPlans[0];
+  const broadcastShareUrl = broadcastInfo
+    ? `${window.location.origin}/?monitor=${encodeURIComponent(
+        broadcastInfo.sessionId
+      )}&k=${encodeURIComponent(broadcastInfo.shareToken)}`
+    : null;
+
+  const navTabs: Array<[WorkspaceTab, string]> = [
+    ['boxes', 'Caixas'],
+    ['studio', 'Padrões, Foto & Texto'],
+    ['vectorizer', 'Vetorizador'],
+    ['validator', 'Validador'],
+    ['copilot', 'Co-Piloto IA'],
+    ['machine', 'Máquina'],
+    ['camera', 'Câmera'],
+    ...(isAdmin ? ([['admin', 'Admin']] as Array<[WorkspaceTab, string]>) : []),
+  ];
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden surface-app">
+      {/* Hidden media elements powering 2D bed camera overlay & remote live broadcast */}
+      <video ref={webcamVideoRef} autoPlay playsInline muted className="hidden" />
+      {cameraOverlay.sourceType === 'url' && cameraOverlay.streamUrl && (
+        <img
+          ref={cameraUrlImgRef}
+          src={cameraOverlay.streamUrl}
+          alt=""
+          className="hidden"
+          crossOrigin="anonymous"
+        />
+      )}
+
+      {/* Strict 3-Zone Top Bar Contract */}
+      <header className="h-13 shrink-0 flex items-center justify-between gap-6 px-5 border-b border-hairline surface-panel">
+        {/* Zone 1: Brand Wordmark */}
+        <div className="font-display font-bold text-base tracking-tight whitespace-nowrap shrink-0">
+          Cut And Grave
+        </div>
+
+        {/* Zone 2: Single-Line Navigation Links */}
+        <nav className="flex items-center gap-5 text-sm font-medium overflow-x-auto">
+          {navTabs.map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveTab(id)}
+              className={`py-3.5 border-b-2 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                activeTab === id
+                  ? 'border-[var(--accent)] text-[var(--text-primary)]'
+                  : 'border-transparent text-muted hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {id === 'admin' && <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" />}
+              {label}
+              {id === 'validator' && criticalIssuesCount > 0 ? ` (${criticalIssuesCount})` : ''}
+              {id === 'camera' && broadcastInfo && (
+                <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+              )}
+            </button>
+          ))}
+        </nav>
+
+        {/* Zone 3: Strategic Machine Status Green LED, Sound Alert Toggle, App iPhone / PWA Install & Primary CTA */}
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Strategic Machine Connection Green LED Indicator */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('machine')}
+            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
+              machineState.connected
+                ? machineState.status === 'Alarm'
+                  ? 'border-red-500/50 bg-red-500/15 text-red-200'
+                  : machineState.status === 'Hold'
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
+                    : 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+            }`}
+            title={
+              machineState.connected
+                ? `Máquina conectada (${machineState.portLabel}) — clique para abrir o controle`
+                : 'Nenhuma máquina conectada — clique para conectar na aba Máquina'
+            }
+          >
+            <span className="relative flex h-2.5 w-2.5 shrink-0">
+              {machineState.connected && machineState.status !== 'Alarm' && (
+                <span
+                  className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${
+                    machineState.status === 'Hold'
+                      ? 'bg-amber-400 animate-ping'
+                      : 'bg-emerald-400 animate-ping'
+                  }`}
+                />
+              )}
+              <span
+                className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                  machineState.connected
+                    ? machineState.status === 'Alarm'
+                      ? 'bg-red-500 shadow-[0_0_10px_#ef4444]'
+                      : machineState.status === 'Hold'
+                        ? 'bg-amber-400 shadow-[0_0_10px_#fbbf24]'
+                        : 'bg-emerald-400 shadow-[0_0_10px_#34d399]'
+                    : 'bg-slate-600'
+                }`}
+              />
+            </span>
+            <span className="font-mono text-[11px] font-semibold">
+              {machineState.connected
+                ? machineState.jobRunning && machineState.jobLineTotal > 0
+                  ? `Cortando ${Math.round((machineState.jobLineCurrent / machineState.jobLineTotal) * 100)}%`
+                  : machineState.status === 'Alarm'
+                    ? 'Alarme'
+                    : machineState.status === 'Hold'
+                      ? 'Pausada'
+                      : 'Online'
+                : 'Offline'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleSoundMuted}
+            className="p-1.5 rounded-lg border border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] transition-colors shrink-0"
+            title={soundMuted ? 'Ativar sinais sonoros de conexão/desconexão' : 'Silenciar sinais sonoros'}
+          >
+            {soundMuted ? (
+              <VolumeX className="w-3.5 h-3.5 text-slate-500" />
+            ) : (
+              <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+            )}
+          </button>
+
+          <PWAInstallButton onOpenIphoneGuide={() => setIphoneModalOpen(true)} />
+
+          <button
+            type="button"
+            onClick={() => setExportOpen(true)}
+            className="px-4 py-1.5 rounded-lg btn-accent text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Exportar
+          </button>
+        </div>
+      </header>
+
+      {/* Secondary Workspace Toolbar */}
+      <div className="h-10 shrink-0 flex items-center justify-between gap-3 px-4 border-b border-hairline surface-elevated text-xs overflow-x-auto">
+        {/* Viewport Switcher */}
+        <div className="flex items-center gap-1 p-0.5 rounded-md surface-panel border border-hairline shrink-0">
+          {(
+            [
+              ['2d', '2D CAD'],
+              ['3d', '3D Montagem'],
+              ['gcode', 'Simulador G-Code'],
+              ['split', 'Dividido 2D+3D'],
+            ] as Array<[ViewportMode, string]>
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setViewportMode(mode)}
+              className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap ${
+                viewportMode === mode ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {/* Active Material & Sheet Size Readout */}
+        <div className="flex items-center gap-2 shrink-0">
+          <select
+            value={material.id}
+            onChange={(e) => {
+              const found = materials.find((m) => m.id === e.target.value);
+              if (found) handleSelectMaterial(found);
+            }}
+            className="px-2 py-1 rounded border border-hairline surface-panel text-xs font-medium"
+            title="Material ativo e calibração de kerf"
+          >
+            {materials.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name} · {m.thicknessMm}mm (Kerf {m.kerfMm}mm)
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => handleOpenMachineSetupModal(false)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 font-mono text-[11px] text-cyan-200 whitespace-nowrap transition-colors"
+            title="Detectar máquina USB automaticamente ou ajustar potência do laser"
+          >
+            <Cpu className="w-3 h-3 text-cyan-400" />
+            {machine.laserPowerWatts}W · {detectedHardware?.status === 'detected' ? 'USB OK' : 'Detectar Laser'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('studio')}
+            className="hidden lg:inline-flex items-center gap-1 px-2 py-1 rounded border border-hairline surface-panel font-mono text-[11px] text-muted hover:text-[var(--text-primary)] whitespace-nowrap"
+            title="Alterar tamanho da chapa do projeto (padrão 40×40 cm)"
+          >
+            Chapa {sheetConfig.widthMm / 10}×{sheetConfig.heightMm / 10}cm ({sheetCount})
+          </button>
+        </div>
+
+        {/* Utility Controls */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Global Undo / Redo */}
+          <div className="flex items-center gap-0.5 p-0.5 rounded-md border border-hairline surface-panel">
+            <button
+              type="button"
+              disabled={undoStack.length === 0}
+              onClick={handleUndo}
+              className="p-1 rounded text-muted hover:text-[var(--text-primary)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+              title="Desfazer (Ctrl+Z)"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={redoStack.length === 0}
+              onClick={handleRedo}
+              className="p-1 rounded text-muted hover:text-[var(--text-primary)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+              title="Refazer (Ctrl+Y)"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShortcutsOpen(true)}
+            className="px-2 py-1 rounded border border-hairline surface-panel hover:border-[var(--accent)] text-[11px] text-muted hover:text-[var(--text-primary)] flex items-center gap-1 whitespace-nowrap transition-colors"
+            title="Painel de Comandos e Customização de Atalhos (Ctrl+K)"
+          >
+            <Keyboard className="w-3.5 h-3.5 text-[var(--accent)]" />
+            Atalhos
+          </button>
+
+          <div className="flex items-center gap-1 border border-hairline rounded-md px-1.5 py-0.5 surface-panel">
+            <Palette className="w-3.5 h-3.5 text-muted" />
+            <select
+              aria-label="Tema visual"
+              value={theme}
+              onChange={(e) => setTheme(e.target.value as ThemeId)}
+              className="bg-transparent text-[11px] focus:outline-none cursor-pointer"
+            >
+              <option value="cad-dark" className="bg-[#131924] text-white">
+                Estúdio CAD Escuro
+              </option>
+              <option value="drafting-light" className="bg-white text-slate-900">
+                Prancheta Clara
+              </option>
+              <option value="minimal-dark" className="bg-[#141414] text-zinc-100">
+                Minimalista Canvas
+              </option>
+            </select>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setLightweightMode((v) => !v)}
+            className={`px-2 py-1 rounded border text-[11px] flex items-center gap-1 whitespace-nowrap ${
+              lightweightMode
+                ? 'border-[var(--accent)] text-[var(--accent)] bg-[var(--accent-soft)]'
+                : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+            }`}
+            title="Modo Leve: simplifica renderização para arquivos densos"
+          >
+            <Gauge className="w-3.5 h-3.5" />
+            Modo Leve
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowLayersBar((v) => !v)}
+            className={`px-2 py-1 rounded border text-[11px] flex items-center gap-1 whitespace-nowrap ${
+              showLayersBar
+                ? 'border-[var(--accent)] text-[var(--accent)] bg-[var(--accent-soft)]'
+                : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+            }`}
+            title="Mostrar/ocultar tabela Cuts & Layers (Alt+C)"
+          >
+            <Layers className="w-3.5 h-3.5" />
+            Camadas
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setLibraryOpen(true)}
+            className="px-2.5 py-1 rounded border border-hairline surface-panel hover:border-[var(--accent)] text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <FolderKanban className="w-3.5 h-3.5 text-[var(--accent)]" />
+            Biblioteca {user ? '· Nuvem' : '· Local'}
+          </button>
+
+          {broadcastInfo && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('camera')}
+              className="px-2 py-1 rounded border border-red-500/40 bg-red-500/15 text-red-300 text-[11px] font-mono flex items-center gap-1 whitespace-nowrap"
+              title="Transmissão remota de câmera ativa"
+            >
+              <Radio className="w-3 h-3 animate-pulse" />
+              Ao Vivo ({broadcastViewers})
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setAccountOpen(true)}
+            className="px-2.5 py-1 rounded border border-hairline surface-panel hover:border-[var(--accent)] text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap"
+            title="Conta SaaS, login/senha e plano de assinatura"
+          >
+            <UserIcon className="w-3.5 h-3.5 text-[var(--accent)]" />
+            {user
+              ? `${(userProfile?.displayName || user.displayName || 'Conta').split(' ')[0]} · ${(activePlan?.id || 'free').toUpperCase()}`
+              : 'Entrar'}
+          </button>
+        </div>
+      </div>
+
+      {userProfile?.accountStatus === 'suspended' && (
+        <div className="px-4 py-2 bg-red-500/15 border-b border-red-500/30 text-red-200 text-xs flex items-center justify-between">
+          <span>
+            Sua conta está temporariamente suspensa pelo administrador. O modo local continua disponível.
+          </span>
+          <button
+            type="button"
+            onClick={() => setAccountOpen(true)}
+            className="underline font-semibold"
+          >
+            Ver detalhes
+          </button>
+        </div>
+      )}
+
+      {/* Main Workspace: Full-Width Admin Dashboard OR Split CAD Workspace */}
+      {activeTab === 'admin' && isAdmin && user ? (
+        <AdminDashboardView
+          currentAdminUid={user.uid}
+          instanceId={instanceId}
+          plans={saasPlans}
+          onPlansUpdated={setSaasPlans}
+          onNotify={notify}
+        />
+      ) : (
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {/* Left Inspector Sidebar */}
+        <aside className="w-[320px] shrink-0 border-r border-hairline surface-panel flex flex-col min-h-0">
+          {activeTab === 'boxes' && (
+            <BoxGeneratorPanel
+              spec={boxSpec}
+              material={material}
+              machine={machine}
+              onChangeSpec={handleBoxSpecChange}
+              onGenerateCalibration={handleGenerateCalibration}
+            />
+          )}
+          {activeTab === 'studio' && (
+            <DesignStudioPanel
+              panels={panels}
+              selectedPanelId={selectedPanelId}
+              onSelectPanel={(id) => {
+                setSelectedPanelId(id);
+                if (id) {
+                  const found = panels.find((p) => p.id === id);
+                  if (found) setActiveSheetIndex(found.sheetIndex ?? 0);
+                }
+              }}
+              patternConfig={patternConfig}
+              onChangePatternConfig={setPatternConfig}
+              onOpenPatternPicker={() => setPatternPickerOpen(true)}
+              textElements={textElements}
+              selectedTextId={selectedTextId}
+              onSelectText={(id) => {
+                setSelectedTextId(id);
+                if (id) {
+                  const found = textElements.find((t) => t.id === id);
+                  if (found) setActiveSheetIndex(found.sheetIndex);
+                }
+              }}
+              onAddText={handleAddText}
+              onUpdateText={handleUpdateText}
+              onDeleteText={handleDeleteText}
+              onDuplicateText={handleDuplicateText}
+              onCenterTextOnSelectedPanel={handleCenterTextOnSelectedPanel}
+              sheetConfig={sheetConfig}
+              activeSheetIndex={activeSheetIndex}
+              sheetCount={sheetCount}
+              machine={machine}
+              onChangeSheetConfig={handleChangeSheetConfig}
+              onRepackSheets={handleRepackSheets}
+              onMovePanelToSheet={handleMovePanelToSheet}
+              onChangePanelGroupRole={handleChangePanelGroupRole}
+              onCreateStandalonePatternPanel={handleCreateStandalonePatternPanel}
+              artworkElements={artworkElements}
+              selectedArtworkId={selectedArtworkId}
+              onSelectArtwork={(id) => {
+                setSelectedArtworkId(id);
+                if (id) {
+                  const found = artworkElements.find((a) => a.id === id);
+                  if (found) setActiveSheetIndex(found.sheetIndex);
+                }
+              }}
+              onAddArtwork={handleAddArtwork}
+              onUpdateArtwork={handleUpdateArtwork}
+              onDeleteArtwork={handleDeleteArtwork}
+              onCenterArtworkOnSelectedPanel={handleCenterArtworkOnSelectedPanel}
+            />
+          )}
+          {activeTab === 'vectorizer' && (
+            <VectorizerPanel onApplyVectorPanel={handleApplyVectorPanel} />
+          )}
+          {activeTab === 'validator' && (
+            <ValidatorPanel
+              panels={effectivePanelsFull}
+              issues={validationIssues}
+              focusedIssueId={focusedIssueId}
+              material={material}
+              machine={machine}
+              metrics={costMetrics}
+              aiAudit={aiAudit}
+              lastFixDetails={lastFixDetails}
+              onFocusIssue={(id) => {
+                setFocusedIssueId(id);
+                const found = validationIssues.find((i) => i.id === id);
+                if (found?.sheetIndex !== undefined) setActiveSheetIndex(found.sheetIndex);
+                if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+              }}
+              onAutoFix={handleAutoFix}
+              onImportPanels={handleImportPanels}
+              onImportLacProject={handleImportLacProject}
+              onOpenLassoAtIssue={handleOpenLassoAtIssue}
+              onRunAiAudit={handleRunAiAudit}
+              onApplyAiParams={(k, s, p) => handleApplyCalibrationNumbers(k, s, p)}
+            />
+          )}
+          {activeTab === 'copilot' && (
+            <CopilotPanel
+              material={material}
+              machine={machine}
+              boxSpec={boxSpec}
+              onApplyBoxSpec={(partial) => {
+                const merged: ParametricBoxSpec = { ...boxSpec, ...partial };
+                handleBoxSpecChange(merged);
+                setActiveTab('boxes');
+                setViewportMode('split');
+                notify('Especificações da IA aplicadas à caixa paramétrica.');
+              }}
+              onApplySvgPanels={(nextPanels, name, svg) => {
+                handleImportPanels(nextPanels, name, svg);
+                setViewportMode('2d');
+              }}
+              onApplyRecommendedParams={(p) =>
+                handleApplyCalibrationNumbers(p.kerfMm, p.cutSpeedMmMin, p.cutPowerPct, p.cutPasses, p.zStepMm)
+              }
+            />
+          )}
+          {activeTab === 'machine' && (
+            <MachineControlPanel
+              machine={machine}
+              machines={machines}
+              material={material}
+              onSelectMachine={handleSelectMachine}
+              machineState={machineState}
+              consoleLogs={consoleLogs}
+              gcodeProgram={gcodeProgram}
+              startFrom={startFrom}
+              jobOrigin={jobOrigin}
+              onChangeStartFrom={setStartFrom}
+              onChangeJobOrigin={setJobOrigin}
+              laserPresetMode={laserPresetMode}
+              recommendation={laserRecommendation}
+              onSelectPresetMode={handleSelectLaserPresetMode}
+              detectedHardware={detectedHardware}
+              machineSetupConfirmed={machineSetupConfirmed}
+              onOpenMachineSetup={() => handleOpenMachineSetupModal(false)}
+              onRequestStartCut={handleRequestStartCut}
+              isSignedIn={Boolean(user)}
+              onOpenAccountModal={() => setAccountOpen(true)}
+              onOpenIphoneModal={() => setIphoneModalOpen(true)}
+              stationId={instanceId}
+              stationName={instanceLabel}
+              onChangeStationName={(next) => setInstanceLabelState(setInstanceLabel(next))}
+              hostStationEnabled={hostStationEnabled}
+              onToggleHostStation={handleToggleHostStation}
+              remoteStations={remoteStations}
+              remoteJobs={remoteJobs}
+              onDispatchRemoteJob={handleDispatchRemoteJob}
+              onSendRemoteJobCommand={handleSendRemoteJobCommand}
+            />
+          )}
+          {activeTab === 'camera' && (
+            <CameraMonitorPanel
+              cameraOverlay={cameraOverlay}
+              onChangeCameraOverlay={(patch) =>
+                setCameraOverlay((prev) => ({ ...prev, ...patch }))
+              }
+              onResetCameraCalibration={() =>
+                setCameraOverlay((prev) => ({
+                  ...prev,
+                  opacity: 0.65,
+                  scale: 1,
+                  offsetXMm: 0,
+                  offsetYMm: 0,
+                  rotationDeg: 0,
+                  flipX: false,
+                  flipY: false,
+                  fitToSheet: true,
+                }))
+              }
+              webcamActive={webcamActive}
+              webcamError={webcamError}
+              availableCameras={availableCameras}
+              onRefreshCameras={() => void handleRefreshCameras()}
+              onStartWebcam={(devId) => void handleStartWebcam(devId)}
+              onStopWebcam={handleStopWebcam}
+              onCaptureBedSnapshot={handleCaptureBedSnapshot}
+              isBroadcasting={Boolean(broadcastInfo)}
+              broadcastError={broadcastError}
+              broadcastShareUrl={broadcastShareUrl}
+              broadcastViewers={broadcastViewers}
+              onStartBroadcast={() => void handleStartBroadcast()}
+              onStopBroadcast={() => void handleStopBroadcast()}
+              instanceId={instanceId}
+              instanceLabel={instanceLabel}
+              onChangeInstanceLabel={(next) => setInstanceLabelState(setInstanceLabel(next))}
+              isSignedIn={Boolean(user)}
+              myActiveSessions={myActiveSessions}
+              onRefreshMySessions={() => {
+                listMyActiveMonitorSessions().then(setMyActiveSessions).catch(() => {});
+              }}
+              watchingSessionId={watchingSession?.id ?? null}
+              onWatchSession={(sess) => setWatchingSession(sess)}
+              onStopWatchingSession={() => setWatchingSession(null)}
+              sheetConfig={sheetConfig}
+              activeSheetIndex={activeSheetIndex}
+              webcamVideoElement={webcamVideoRef.current}
+              onApplyPrintCutPanels={(detectedPanels, snapshotUrl) => {
+                setPanels(detectedPanels);
+                setSourceType('imported-cad');
+                setProjectName(`Print & Cut (${detectedPanels.length} adesivos)`);
+                setRawSvgSource(exportToSvg(detectedPanels, layers));
+                setAiAudit(null);
+                setFocusedIssueId(null);
+                setCameraOverlay((prev) => ({
+                  ...prev,
+                  enabled: true,
+                  sourceType: 'snapshot',
+                  snapshotDataUrl: snapshotUrl,
+                  fitToSheet: true,
+                  opacity: 0.72,
+                  scale: 1,
+                  offsetXMm: 0,
+                  offsetYMm: 0,
+                  rotationDeg: 0,
+                }));
+                setStartFrom('absolute');
+                setViewportMode('2d');
+                notify(
+                  `Print & Cut pronto: ${detectedPanels.length} contorno(s) de corte gerados exatamente sobre a folha!`
+                );
+                void logUserActivity({
+                  category: 'camera',
+                  action: 'camera.print_and_cut',
+                  summary: `Print & Cut detectou ${detectedPanels.length} contorno(s) de adesivos via câmera`,
+                  instanceId,
+                });
+              }}
+            />
+          )}
+        </aside>
+
+        {/* Central Studio Area: Contextual Transform Bar + Left Tool Rail + Viewports + Objects/Booleans Panel + Cuts/Layers */}
+        <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
+          <input
+            ref={quickImportInputRef}
+            type="file"
+            accept=".svg,.dxf,.3mf,.lac,.json,image/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleQuickImportFile(f);
+              e.target.value = '';
+            }}
+          />
+
+          <ContextualTransformBar
+            selectedPanels={activeSelectedPanels}
+            onMirror={handleMirrorSelected}
+            onAlign={handleAlignSelected}
+            onDistribute={handleDistributeSelected}
+            onZOrder={handleZOrderSelected}
+            onCreateGridArray={handleCreateGridArrayAction}
+            onCreateCircularArray={handleCreateCircularArrayAction}
+            onCreateOutline={handleCreateOutlineAction}
+            onSimplifyPaths={handleSimplifySelectedPaths}
+            onResizeSelectedNumeric={handleResizeSelectedNumeric}
+            onMoveSelectedNumeric={handleMoveSelectedNumeric}
+            onRotateSelected={handleRotateSelectedAction}
+            onApplyCornerRadius={handleApplyCornerRadiusAction}
+            onOpenProjectInfo={handleOpenProjectInfoModal}
+            showObjectsPanel={showObjectsPanel}
+            onToggleObjectsPanel={() => setShowObjectsPanel((v) => !v)}
+          />
+
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            {(viewportMode === '2d' || viewportMode === 'split') && (
+              <LeftToolRail
+                activeTool={activeDrawTool}
+                drawRole={drawRole}
+                onChangeDrawRole={setDrawRole}
+                onSelectTool={(tool) => {
+                  setActiveDrawTool(tool);
+                  canvas2DRef.current?.setToolMode(tool);
+                }}
+                onTriggerImport={() => quickImportInputRef.current?.click()}
+                onInsertShape={handleInsertShapePreset}
+                onAddText={() => {
+                  setActiveTab('studio');
+                  handleAddText();
+                }}
+                onOpenQrModal={() => setQrModalOpen(true)}
+                onOpenCalibrationModal={() => setCalibrationModalOpen(true)}
+              />
+            )}
+
+            <div className="flex-1 min-w-0 flex overflow-hidden">
+              {(viewportMode === '2d' || viewportMode === 'split') && (
+                <div
+                  className={
+                    viewportMode === 'split'
+                      ? 'w-1/2 h-full border-r border-hairline min-w-0'
+                      : 'w-full h-full min-w-0'
+                  }
+                >
+                  <Canvas2DViewport
+                    ref={canvas2DRef}
+                    panels={activeSheetPanelsFor2D}
+                    allPanelsCountBySheet={allPanelsCountBySheet}
+                    textElements={textElements}
+                    layers={layers}
+                    machine={machine}
+                    sheetConfig={sheetConfig}
+                    activeSheetIndex={activeSheetIndex}
+                    sheetCount={sheetCount}
+                    onSelectSheet={setActiveSheetIndex}
+                    onAddSheet={handleAddSheet}
+                    onRepackSheets={handleRepackSheets}
+                    issues={validationIssues}
+                    focusedIssueId={focusedIssueId}
+                    lightweightMode={lightweightMode}
+                    theme={theme}
+                    machineState={machineState}
+                    selectedPanelId={selectedPanelId}
+                    selectedPanelIds={activeSelectedIds}
+                    selectedTextId={selectedTextId}
+                    onSelectPanel={handleSelectPanelMulti}
+                    onSelectText={(id) => {
+                      setSelectedTextId(id);
+                      if (id && activeTab !== 'studio') setActiveTab('studio');
+                    }}
+                    onMovePanel={handleMovePanel}
+                    onMovePanelsMulti={handleMovePanelsMulti}
+                    onResizePanel={handleResizePanel}
+                    onUpdateText={handleUpdateText}
+                    cameraOverlay={cameraOverlay}
+                    cameraVideoElement={webcamVideoRef.current}
+                    cameraUrlImageElement={cameraUrlImgRef.current}
+                    onLassoWeld={handleLassoWeld}
+                    canUndo={undoStack.length > 0}
+                    onUndo={handleUndo}
+                    canRedo={redoStack.length > 0}
+                    onRedo={handleRedo}
+                    onBeginTransform={pushHistory}
+                    drawRole={drawRole}
+                    onToolModeChange={setActiveDrawTool}
+                    onAddDrawnPanel={(p) => handleInsertStudioPanel(p)}
+                  />
+                </div>
+              )}
+
+              {(viewportMode === '3d' || viewportMode === 'split') && (
+                <div className={viewportMode === 'split' ? 'w-1/2 h-full min-w-0' : 'w-full h-full min-w-0'}>
+                  <Viewport3D
+                    ref={viewport3DRef}
+                    panels={effectivePanelsFor3D}
+                    material={material}
+                    fitMode={boxSpec.fitMode}
+                    kerfCompensation={boxSpec.kerfCompensation}
+                    theme={theme}
+                    boxDims={
+                      sourceType === 'parametric-box'
+                        ? { widthMm: boxSpec.widthMm, depthMm: boxSpec.depthMm, heightMm: boxSpec.heightMm }
+                        : undefined
+                    }
+                  />
+                </div>
+              )}
+
+              {viewportMode === 'gcode' && (
+                <div className="w-full h-full min-w-0">
+                  <GCodeSimulatorViewport
+                    ref={gcodeSimRef}
+                    program={gcodeProgram}
+                    machine={machine}
+                    theme={theme}
+                  />
+                </div>
+              )}
+            </div>
+
+            {showObjectsPanel && (viewportMode === '2d' || viewportMode === 'split') && (
+              <ObjectsBooleansPanel
+                panels={panels.filter((p) => (p.sheetIndex ?? 0) === activeSheetIndex)}
+                textElements={textElements.filter((t) => t.sheetIndex === activeSheetIndex && t.enabled)}
+                selectedPanelIds={activeSelectedIds}
+                selectedTextId={selectedTextId}
+                onSelectPanel={(id, additive) => handleSelectPanelMulti(id, additive)}
+                onSelectText={(id) => {
+                  setSelectedTextId(id);
+                  if (id && activeTab !== 'studio') setActiveTab('studio');
+                }}
+                onToggleHidden={handleTogglePanelHidden}
+                onToggleLocked={handleTogglePanelLocked}
+                onChangePanelRole={handleChangeSinglePanelRole}
+                onDeletePanel={handleDeletePanelById}
+                onGroupSelected={handleGroupSelected}
+                onUngroupSelected={handleUngroupSelected}
+                onBooleanOp={handleBooleanOperationAction}
+              />
+            )}
+          </div>
+
+          {showLayersBar && (
+            <CutsLayersBar
+              layers={layers}
+              machine={machine}
+              material={material}
+              laserPresetMode={laserPresetMode}
+              recommendation={laserRecommendation}
+              onSelectPresetMode={handleSelectLaserPresetMode}
+              onOpenMachineSetup={() => handleOpenMachineSetupModal(false)}
+              onUpdateLayer={handleUpdateLayer}
+            />
+          )}
+        </main>
+      </div>
+      )}
+
+      {/* Modals */}
+      <PatternPickerModal
+        open={patternPickerOpen}
+        selectedPatternId={patternConfig.patternId}
+        onSelect={(patId) => {
+          pushHistory();
+          const defaultTargets =
+            patternConfig.targetPanelIds.length > 0
+              ? patternConfig.targetPanelIds
+              : panels.some((p) => p.id === 'panel-lid')
+              ? ['panel-lid']
+              : panels[0]
+              ? [panels[0].id]
+              : [];
+          setPatternConfig((prev) => ({
+            ...prev,
+            enabled: true,
+            patternId: patId,
+            targetPanelIds: defaultTargets,
+          }));
+          const patDef = PATTERN_CATALOG.find((p) => p.id === patId);
+          notify(`Padrão "${patDef?.name ?? patId}" aplicado às peças selecionadas.`);
+          void logUserActivity({
+            category: 'pattern',
+            action: 'pattern.apply',
+            summary: `Padrão "${patDef?.name ?? patId}" aplicado em "${projectName}"`,
+            instanceId,
+          });
+        }}
+        onClose={() => setPatternPickerOpen(false)}
+      />
+
+      <ShortcutsModal
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        shortcutMap={shortcutMap}
+        onUpdateShortcutMap={handleUpdateShortcutMap}
+        onExecuteAction={executeShortcutAction}
+      />
+
+      <CodeGeneratorModal
+        open={qrModalOpen}
+        onClose={() => setQrModalOpen(false)}
+        activeSheetIndex={activeSheetIndex}
+        defaultX={Math.max(12, Math.min(sheetConfig.widthMm - 60, 24 + (panels.length % 5) * 10))}
+        defaultY={Math.max(12, Math.min(sheetConfig.heightMm - 60, 24 + (panels.length % 5) * 10))}
+        onInsertPanel={(pnl) => handleInsertStudioPanel(pnl, `${pnl.label} adicionado na chapa.`)}
+      />
+
+      <MaterialCalibrationModal
+        open={calibrationModalOpen}
+        onClose={() => setCalibrationModalOpen(false)}
+        activeMaterial={material}
+        materials={materials}
+        activeSheetIndex={activeSheetIndex}
+        defaultX={14}
+        defaultY={14}
+        onGenerateMatrix={(pnl) => {
+          handleInsertStudioPanel(
+            pnl,
+            `Matriz "${pnl.label}" gerada com potência e velocidade individuais no G-Code!`
+          );
+        }}
+      />
+
+      <ProjectInfoModal
+        open={projectInfoOpen}
+        onClose={() => setProjectInfoOpen(false)}
+        projectName={projectName}
+        onChangeProjectName={setProjectName}
+        info={projectInfoMeta}
+        onChangeInfo={setProjectInfoMeta}
+        material={material}
+        machine={machine}
+        sheetConfig={sheetConfig}
+        metrics={costMetrics}
+        panelLabels={panels.map((p) => p.label)}
+        previewDataUrl={projectInfoPreview}
+      />
+
+      <FirstCutSetupModal
+        open={firstCutModalOpen}
+        isFirstCutTrigger={firstCutTriggerMode}
+        currentMachine={machine}
+        currentMaterial={material}
+        currentPresetMode={laserPresetMode}
+        jobContext={laserJobContext}
+        initialDetectedHardware={detectedHardware}
+        onClose={() => {
+          setFirstCutModalOpen(false);
+          setPendingStartCutAfterSetup(false);
+        }}
+        onConfirm={handleConfirmMachineSetup}
+      />
+
+      <ExportModal
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        projectName={projectName}
+        panels={effectivePanelsFull}
+        layers={layers}
+        material={material}
+        machine={machine}
+        boxSpec={sourceType === 'parametric-box' ? boxSpec : undefined}
+        sheetConfig={sheetConfig}
+        sheetCount={sheetCount}
+        activeSheetIndex={activeSheetIndex}
+        patternConfig={patternConfig}
+        textElements={textElements}
+        artworkElements={artworkElements}
+        metrics={costMetrics}
+        startFrom={startFrom}
+        jobOrigin={jobOrigin}
+        onChangePostProcessor={handleChangePostProcessor}
+      />
+
+      <LibraryModal
+        open={libraryOpen}
+        onClose={() => setLibraryOpen(false)}
+        user={user}
+        driveAccessToken={driveAccessToken}
+        projectName={projectName}
+        sheetCount={sheetCount}
+        localProjects={localProjects}
+        cloudProjects={cloudProjects}
+        cloudLoading={cloudLoading}
+        cloudError={cloudError}
+        materials={materials}
+        activeMaterial={material}
+        activeMachine={machine}
+        layers={layers}
+        sheetConfig={sheetConfig}
+        criticalIssuesCount={criticalIssuesCount}
+        onSignIn={async () => {
+          setCloudError(null);
+          try {
+            const res = await signInWithGoogle();
+            setDriveAccessToken(res.accessToken);
+            notify(
+              res.accessToken
+                ? 'Google Drive e nuvem Firebase conectados com sucesso.'
+                : 'Login Google concluído — nuvem Firebase pronta.'
+            );
+          } catch (err) {
+            setCloudError(err instanceof Error ? err.message : 'Falha no login Google.');
+            throw err;
+          }
+        }}
+        onSignOut={async () => {
+          await signOutGoogle();
+          setDriveAccessToken(null);
+          notify('Sessão Google encerrada (modo local mantido).');
+        }}
+        onDriveTokenExpired={() => {
+          clearDriveAccessToken();
+          setDriveAccessToken(null);
+        }}
+        onSaveLocal={handleSaveLocal}
+        onSaveCloud={handleSaveCloud}
+        onCatalogReviewed={handleCatalogReviewed}
+        onUploadReviewedToDrive={handleUploadReviewedToDrive}
+        onOpenDriveFile={handleOpenDriveFile}
+        onBatchCatalogReviewed={handleBatchCatalogReviewed}
+        onLogDriveActivity={(action, summary, details) => {
+          void logUserActivity({
+            category: 'drive',
+            action,
+            summary,
+            details,
+            instanceId,
+          });
+        }}
+        onLoadProject={handleLoadProject}
+        onDeleteProject={handleDeleteProject}
+        onImportEditableJson={handleImportEditableJson}
+        onImportLacFile={async (buf, fileName) => {
+          try {
+            const res = await parseLacToProject(buf, fileName);
+            handleImportLacProject(res);
+          } catch (err) {
+            notify(err instanceof Error ? err.message : 'Erro ao abrir arquivo .LAC.');
+          }
+        }}
+        onSaveCustomMaterial={(newMat) => {
+          const updatedCustom = saveCustomMaterial(newMat);
+          setMaterials([...updatedCustom, ...DEFAULT_MATERIALS]);
+          handleSelectMaterial(newMat);
+        }}
+      />
+
+      <AccountAuthModal
+        open={accountOpen}
+        onClose={() => setAccountOpen(false)}
+        user={user}
+        userProfile={userProfile}
+        plans={saasPlans}
+        cloudProjectsCount={cloudProjects.length}
+        instanceLabel={instanceLabel}
+        instanceId={instanceId}
+        onAuthSuccess={notify}
+        onSignOut={async () => {
+          await signOutGoogle();
+          setDriveAccessToken(null);
+          notify('Sessão encerrada.');
+        }}
+        onOpenAdminPanel={() => setActiveTab('admin')}
+      />
+
+      <IphonePairModal
+        open={iphoneModalOpen}
+        onClose={() => setIphoneModalOpen(false)}
+        onOpenIphonePreviewHere={() => {
+          setIphoneModalOpen(false);
+          onEnterIphoneMode();
+        }}
+      />
+
+      {/* Floating PiP monitor when watching another computer on the same account */}
+      {watchingSession && (
+        <FloatingMonitorPip
+          session={watchingSession}
+          onClose={() => setWatchingSession(null)}
+        />
+      )}
+
+      {/* Quiet completion toast */}
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-lg border border-[var(--accent)] surface-panel shadow-lg text-xs flex items-center gap-2">
+          <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--accent)]" />
+          <span>{toast}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  const [remoteMonitorParams, setRemoteMonitorParams] = useState<{
+    sessionId: string;
+    shareToken: string;
+  } | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const monitor = params.get('monitor');
+    const k = params.get('k');
+    if (monitor && k) {
+      return { sessionId: monitor, shareToken: k };
+    }
+    return null;
+  });
+
+  const [iphoneMode, setIphoneMode] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('iphone') === '1' || params.get('mobile') === '1') {
+      return true;
+    }
+    // Auto-launch the iPhone Companion View when opened as an installed PWA on a phone viewport
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+    if (isStandalone && window.innerWidth < 768) {
+      return true;
+    }
+    return false;
+  });
+
+  if (remoteMonitorParams) {
+    return (
+      <ErrorBoundary>
+        <RemoteMonitorStandaloneView
+          sessionId={remoteMonitorParams.sessionId}
+          shareToken={remoteMonitorParams.shareToken}
+          onExitMonitor={() => {
+            window.history.replaceState({}, '', window.location.pathname);
+            setRemoteMonitorParams(null);
+          }}
+        />
+        <OfflineIndicator />
+      </ErrorBoundary>
+    );
+  }
+
+  if (iphoneMode) {
+    return (
+      <ErrorBoundary>
+        <IphoneCompanionView
+          onOpenDesktopStudio={() => {
+            window.history.replaceState({}, '', window.location.pathname);
+            setIphoneMode(false);
+          }}
+        />
+        <OfflineIndicator />
+      </ErrorBoundary>
+    );
+  }
+
+  return (
+    <ErrorBoundary>
+      <CutAndGraveWorkspace
+        onEnterIphoneMode={() => {
+          window.history.replaceState({}, '', `${window.location.pathname}?iphone=1`);
+          setIphoneMode(true);
+        }}
+      />
+      <OfflineIndicator />
+    </ErrorBoundary>
+  );
+}

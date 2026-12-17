@@ -1,0 +1,589 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Strict RBAC Admin check: requires verified email for bootstrap owner OR persisted admin role
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'kakatdb@gmail.com'
+        || (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+        )
+      );
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'sourceType', 'materialName',
+          'thicknessMm', 'kerfMm', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'sourceType', 'materialName',
+          'thicknessMm', 'kerfMm', 'parametricSpec', 'layers',
+          'svgSource', 'sheetConfig', 'sheetCount', 'patternConfig',
+          'textElements', 'catalogStatus', 'category', 'tags',
+          'reviewNotes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && (data.ownerId == request.auth.uid || isAdmin())
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.sourceType in ['parametric-box', 'calibration-test', 'vectorized-image', 'imported-cad', 'ai-generated']
+        && data.materialName is string && data.materialName.size() >= 1 && data.materialName.size() <= 80
+        && data.thicknessMm is number && data.thicknessMm >= 0.1 && data.thicknessMm <= 50
+        && data.kerfMm is number && data.kerfMm >= 0 && data.kerfMm <= 2
+        && (!('parametricSpec' in data) || data.parametricSpec is map)
+        && (!('layers' in data) || (data.layers is list && data.layers.size() <= 12 && (data.layers.size() == 0 || data.layers[0] is map)))
+        && (!('svgSource' in data) || (data.svgSource is string && data.svgSource.size() <= 200000))
+        && (!('sheetConfig' in data) || data.sheetConfig is map)
+        && (!('sheetCount' in data) || (data.sheetCount is number && data.sheetCount >= 1 && data.sheetCount <= 50))
+        && (!('patternConfig' in data) || data.patternConfig is map)
+        && (!('textElements' in data) || (data.textElements is list && data.textElements.size() <= 40 && (data.textElements.size() == 0 || data.textElements[0] is map)))
+        && (!('catalogStatus' in data) || data.catalogStatus in ['draft', 'reviewed'])
+        && (!('category' in data) || (data.category is string && data.category.size() <= 60))
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 12 && (data.tags.size() == 0 || data.tags[0] is string)))
+        && (!('reviewNotes' in data) || (data.reviewNotes is string && data.reviewNotes.size() <= 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMaterial(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'category', 'thicknessMm', 'kerfMm',
+          'cutSpeedMmMin', 'cutPowerPct', 'cutPasses', 'zStepMm',
+          'engraveSpeedMmMin', 'engravePowerPct', 'sheetCostPerM2',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'category', 'thicknessMm', 'kerfMm',
+          'cutSpeedMmMin', 'cutPowerPct', 'cutPasses', 'zStepMm',
+          'engraveSpeedMmMin', 'engravePowerPct', 'sheetCostPerM2',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && (data.ownerId == request.auth.uid || isAdmin())
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.category in ['mdf', 'plywood', 'acrylic', 'leather', 'cardboard', 'metal-mark', 'custom']
+        && data.thicknessMm is number && data.thicknessMm >= 0.1 && data.thicknessMm <= 50
+        && data.kerfMm is number && data.kerfMm >= 0 && data.kerfMm <= 2
+        && data.cutSpeedMmMin is number && data.cutSpeedMmMin >= 10 && data.cutSpeedMmMin <= 30000
+        && data.cutPowerPct is number && data.cutPowerPct >= 0 && data.cutPowerPct <= 100
+        && data.cutPasses is number && data.cutPasses >= 1 && data.cutPasses <= 20
+        && data.zStepMm is number && data.zStepMm >= -20 && data.zStepMm <= 20
+        && data.engraveSpeedMmMin is number && data.engraveSpeedMmMin >= 10 && data.engraveSpeedMmMin <= 30000
+        && data.engravePowerPct is number && data.engravePowerPct >= 0 && data.engravePowerPct <= 100
+        && data.sheetCostPerM2 is number && data.sheetCostPerM2 >= 0 && data.sheetCostPerM2 <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMachine(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'bedWidthMm', 'bedHeightMm', 'zTravelMm',
+          'baudRate', 'postProcessor', 'sMax', 'laserPowerWatts',
+          'spotSizeMm', 'focalLengthMm', 'airAssist', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'bedWidthMm', 'bedHeightMm', 'zTravelMm',
+          'baudRate', 'postProcessor', 'sMax', 'laserPowerWatts',
+          'spotSizeMm', 'focalLengthMm', 'airAssist', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && (data.ownerId == request.auth.uid || isAdmin())
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.bedWidthMm is number && data.bedWidthMm >= 50 && data.bedWidthMm <= 5000
+        && data.bedHeightMm is number && data.bedHeightMm >= 50 && data.bedHeightMm <= 5000
+        && data.zTravelMm is number && data.zTravelMm >= 0 && data.zTravelMm <= 500
+        && data.baudRate is number && data.baudRate >= 9600 && data.baudRate <= 1000000
+        && data.postProcessor in ['grbl-laser', 'grblhal', 'fluidnc', 'marlin']
+        && data.sMax is number && data.sMax >= 100 && data.sMax <= 100000
+        && data.laserPowerWatts is number && data.laserPowerWatts >= 0.5 && data.laserPowerWatts <= 500
+        && data.spotSizeMm is number && data.spotSizeMm >= 0.01 && data.spotSizeMm <= 2
+        && data.focalLengthMm is number && data.focalLengthMm >= 0 && data.focalLengthMm <= 200
+        && data.airAssist is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserAccount(data, targetUid) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'role', 'planId',
+          'accountStatus', 'createdAt', 'updatedAt', 'lastSeenAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'role', 'planId',
+          'accountStatus', 'customMaxCloudProjects', 'customMaxCameras',
+          'adminNotes', 'createdAt', 'updatedAt', 'lastSeenAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == targetUid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role in ['user', 'admin']
+        && data.planId in ['free', 'pro', 'studio']
+        && data.accountStatus in ['active', 'trial', 'suspended']
+        && (!('customMaxCloudProjects' in data) || (data.customMaxCloudProjects is number && data.customMaxCloudProjects >= 0 && data.customMaxCloudProjects <= 10000))
+        && (!('customMaxCameras' in data) || (data.customMaxCameras is number && data.customMaxCameras >= 0 && data.customMaxCameras <= 100))
+        && (!('adminNotes' in data) || (data.adminNotes is string && data.adminNotes.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.lastSeenAt is timestamp;
+    }
+
+    function isValidSaasPlan(data, planId) {
+      return data.keys().hasAll([
+          'id', 'name', 'tagline', 'priceMonthlyBRL', 'maxCloudProjects',
+          'maxRemoteCameras', 'aiAuditsPerMonth', 'driveSyncEnabled',
+          'multiSheetEnabled', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'tagline', 'priceMonthlyBRL', 'maxCloudProjects',
+          'maxRemoteCameras', 'aiAuditsPerMonth', 'driveSyncEnabled',
+          'multiSheetEnabled', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && data.id == planId
+        && data.id in ['free', 'pro', 'studio']
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.tagline is string && data.tagline.size() >= 1 && data.tagline.size() <= 160
+        && data.priceMonthlyBRL is number && data.priceMonthlyBRL >= 0 && data.priceMonthlyBRL <= 100000
+        && data.maxCloudProjects is number && data.maxCloudProjects >= 1 && data.maxCloudProjects <= 10000
+        && data.maxRemoteCameras is number && data.maxRemoteCameras >= 0 && data.maxRemoteCameras <= 100
+        && data.aiAuditsPerMonth is number && data.aiAuditsPerMonth >= 0 && data.aiAuditsPerMonth <= 10000
+        && data.driveSyncEnabled is bool
+        && data.multiSheetEnabled is bool
+        && data.isPublic is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonitorSession(data) {
+      return data.keys().hasAll([
+          'ownerId', 'ownerEmail', 'instanceId', 'instanceLabel',
+          'machineName', 'projectName', 'sheetLabel', 'status',
+          'shareToken', 'isLive', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'ownerEmail', 'instanceId', 'instanceLabel',
+          'machineName', 'projectName', 'sheetLabel', 'status',
+          'shareToken', 'isLive', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && (data.ownerId == request.auth.uid || isAdmin())
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 160
+        && data.instanceId is string && data.instanceId.size() >= 4 && data.instanceId.size() <= 80
+        && data.instanceLabel is string && data.instanceLabel.size() >= 1 && data.instanceLabel.size() <= 60
+        && data.machineName is string && data.machineName.size() >= 1 && data.machineName.size() <= 100
+        && data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 120
+        && data.sheetLabel is string && data.sheetLabel.size() >= 1 && data.sheetLabel.size() <= 60
+        && data.status in ['Idle', 'Run', 'Hold', 'Home', 'Alarm', 'Check', 'Offline']
+        && data.shareToken is string && data.shareToken.size() >= 16 && data.shareToken.size() <= 96
+        && data.isLive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'userId', 'userEmail', 'userName', 'category',
+          'action', 'summary', 'instanceId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'userEmail', 'userName', 'category',
+          'action', 'summary', 'details', 'instanceId', 'createdAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 160
+        && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100
+        && data.category in ['auth', 'project', 'pattern', 'drive', 'validator', 'camera', 'machine', 'admin']
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 64
+        && data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 240
+        && (!('details' in data) || (data.details is string && data.details.size() <= 600))
+        && data.instanceId is string && data.instanceId.size() >= 4 && data.instanceId.size() <= 80
+        && data.createdAt is timestamp;
+    }
+
+    function isValidRemoteCutStation(data) {
+      return data.keys().hasAll([
+          'ownerId', 'stationName', 'machineName', 'portLabel',
+          'laserPowerWatts', 'connected', 'acceptingRemoteJobs',
+          'machineStatus', 'progressPct', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'stationName', 'machineName', 'portLabel',
+          'laserPowerWatts', 'connected', 'acceptingRemoteJobs',
+          'machineStatus', 'activeJobId', 'activeProjectName',
+          'progressPct', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.stationName is string && data.stationName.size() >= 1 && data.stationName.size() <= 80
+        && data.machineName is string && data.machineName.size() >= 1 && data.machineName.size() <= 100
+        && data.portLabel is string && data.portLabel.size() >= 1 && data.portLabel.size() <= 100
+        && data.laserPowerWatts is number && data.laserPowerWatts >= 0 && data.laserPowerWatts <= 1000
+        && data.connected is bool
+        && data.acceptingRemoteJobs is bool
+        && data.machineStatus in ['Idle', 'Run', 'Hold', 'Home', 'Alarm', 'Check', 'Offline']
+        && (!('activeJobId' in data) || isValidId(data.activeJobId))
+        && (!('activeProjectName' in data) || (data.activeProjectName is string && data.activeProjectName.size() <= 120))
+        && data.progressPct is number && data.progressPct >= 0 && data.progressPct <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRemoteCutJob(data) {
+      return data.keys().hasAll([
+          'ownerId', 'targetStationId', 'targetStationName', 'senderInstanceLabel',
+          'projectName', 'materialName', 'machineName', 'gcodeText',
+          'totalLines', 'currentLine', 'progressPct', 'estimatedSeconds',
+          'status', 'controlCommand', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'targetStationId', 'targetStationName', 'senderInstanceLabel',
+          'projectName', 'materialName', 'machineName', 'gcodeText',
+          'totalLines', 'currentLine', 'progressPct', 'estimatedSeconds',
+          'status', 'controlCommand', 'errorMessage',
+          'createdAt', 'updatedAt', 'finishedAt'
+        ])
+        && isValidId(data.ownerId)
+        && isValidId(data.targetStationId)
+        && data.targetStationName is string && data.targetStationName.size() >= 1 && data.targetStationName.size() <= 80
+        && data.senderInstanceLabel is string && data.senderInstanceLabel.size() >= 1 && data.senderInstanceLabel.size() <= 80
+        && data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 120
+        && data.materialName is string && data.materialName.size() >= 1 && data.materialName.size() <= 80
+        && data.machineName is string && data.machineName.size() >= 1 && data.machineName.size() <= 100
+        && data.gcodeText is string && data.gcodeText.size() >= 1 && data.gcodeText.size() <= 400000
+        && data.totalLines is number && data.totalLines >= 1 && data.totalLines <= 200000
+        && data.currentLine is number && data.currentLine >= 0 && data.currentLine <= 200000
+        && data.progressPct is number && data.progressPct >= 0 && data.progressPct <= 100
+        && data.estimatedSeconds is number && data.estimatedSeconds >= 0 && data.estimatedSeconds <= 864000
+        && data.status in ['queued', 'running', 'paused', 'completed', 'failed', 'cancelled']
+        && data.controlCommand in ['none', 'pause', 'resume', 'cancel']
+        && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('finishedAt' in data) || data.finishedAt is timestamp);
+    }
+
+    match /projects/{projectId} {
+      allow get: if isValidId(projectId) && ((isVerified() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow list: if (isVerified() && resource.data.ownerId == request.auth.uid) || isAdmin();
+      allow create: if isVerified()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && (
+          isAdmin()
+          || (
+            existing().ownerId == request.auth.uid
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'sourceType', 'materialName', 'thicknessMm', 'kerfMm',
+              'parametricSpec', 'layers', 'svgSource', 'sheetConfig', 'sheetCount',
+              'patternConfig', 'textElements', 'catalogStatus', 'category', 'tags',
+              'reviewNotes', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(projectId) && ((isVerified() && existing().ownerId == request.auth.uid) || isAdmin());
+    }
+
+    match /materials/{materialId} {
+      allow get: if isValidId(materialId) && ((isVerified() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow list: if (isVerified() && resource.data.ownerId == request.auth.uid) || isAdmin();
+      allow create: if isVerified()
+        && isValidId(materialId)
+        && isValidMaterial(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(materialId)
+        && isValidMaterial(incoming())
+        && (
+          isAdmin()
+          || (
+            existing().ownerId == request.auth.uid
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'category', 'thicknessMm', 'kerfMm',
+              'cutSpeedMmMin', 'cutPowerPct', 'cutPasses', 'zStepMm',
+              'engraveSpeedMmMin', 'engravePowerPct', 'sheetCostPerM2', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(materialId) && ((isVerified() && existing().ownerId == request.auth.uid) || isAdmin());
+    }
+
+    match /machines/{machineId} {
+      allow get: if isValidId(machineId) && ((isVerified() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow list: if (isVerified() && resource.data.ownerId == request.auth.uid) || isAdmin();
+      allow create: if isVerified()
+        && isValidId(machineId)
+        && isValidMachine(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(machineId)
+        && isValidMachine(incoming())
+        && (
+          isAdmin()
+          || (
+            existing().ownerId == request.auth.uid
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'bedWidthMm', 'bedHeightMm', 'zTravelMm',
+              'baudRate', 'postProcessor', 'sMax', 'laserPowerWatts',
+              'spotSizeMm', 'focalLengthMm', 'airAssist', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(machineId) && ((isVerified() && existing().ownerId == request.auth.uid) || isAdmin());
+    }
+
+    // PII-protected SaaS User Accounts
+    match /users/{userId} {
+      allow get: if isValidId(userId) && ((isSignedIn() && request.auth.uid == userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().lastSeenAt == request.time
+        && (
+          (
+            request.auth.uid == userId
+            && incoming().role == 'user'
+            && incoming().planId == 'free'
+            && incoming().accountStatus == 'active'
+            && !('customMaxCloudProjects' in incoming())
+            && !('customMaxCameras' in incoming())
+            && !('adminNotes' in incoming())
+          )
+          || (
+            isVerified()
+            && request.auth.uid == userId
+            && request.auth.token.email == 'kakatdb@gmail.com'
+            && incoming().role == 'admin'
+            && incoming().planId == 'studio'
+            && incoming().accountStatus == 'active'
+          )
+          || isAdmin()
+        );
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'role', 'planId', 'accountStatus',
+              'customMaxCloudProjects', 'customMaxCameras', 'adminNotes',
+              'lastSeenAt', 'updatedAt'
+            ])
+          )
+          || (
+            request.auth.uid == userId
+            && incoming().role == existing().role
+            && incoming().planId == existing().planId
+            && incoming().accountStatus == existing().accountStatus
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'lastSeenAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // SaaS Subscription Plans
+    match /plans/{planId} {
+      allow get: if isValidId(planId) && (isSignedIn() && (existing().isPublic == true || isAdmin()));
+      allow list: if isSignedIn() && (resource.data.isPublic == true || isAdmin());
+      allow create: if isAdmin()
+        && isValidId(planId)
+        && isValidSaasPlan(incoming(), planId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(planId)
+        && isValidSaasPlan(incoming(), planId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'tagline', 'priceMonthlyBRL', 'maxCloudProjects',
+          'maxRemoteCameras', 'aiAuditsPerMonth', 'driveSyncEnabled',
+          'multiSheetEnabled', 'isPublic', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(planId);
+    }
+
+    // Active Remote Cut Monitoring Metadata
+    match /monitorSessions/{sessionId} {
+      allow get: if isValidId(sessionId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow list: if (isSignedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(sessionId)
+        && isValidMonitorSession(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(sessionId)
+        && isValidMonitorSession(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().ownerId == request.auth.uid
+            && incoming().shareToken == existing().shareToken
+            && incoming().instanceId == existing().instanceId
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'machineName', 'projectName', 'sheetLabel', 'status', 'isLive', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(sessionId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+    }
+
+    // Immutable Append-Only User Activity Audit Log (Admin-only read, zero tampering)
+    match /auditLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Remote Cutting Machine Stations (Host PCs registered to receive remote jobs)
+    match /remoteStations/{stationId} {
+      allow get: if isValidId(stationId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow list: if (isSignedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(stationId)
+        && isValidRemoteCutStation(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(stationId)
+        && isValidRemoteCutStation(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stationName', 'machineName', 'portLabel', 'laserPowerWatts',
+              'connected', 'acceptingRemoteJobs', 'machineStatus',
+              'activeJobId', 'activeProjectName', 'progressPct', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(stationId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+    }
+
+    // Remote Cutting Jobs (Fire-and-forget dispatch + live iPhone/desktop monitoring)
+    match /remoteJobs/{jobId} {
+      allow get: if isValidId(jobId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow list: if (isSignedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(jobId)
+        && isValidRemoteCutJob(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().status == 'queued'
+        && incoming().controlCommand == 'none'
+        && incoming().currentLine == 0
+        && incoming().progressPct == 0
+        && !('finishedAt' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/remoteStations/$(incoming().targetStationId))
+        && get(/databases/$(database)/documents/remoteStations/$(incoming().targetStationId)).data.ownerId == request.auth.uid;
+      allow update: if isSignedIn()
+        && isValidId(jobId)
+        && isValidRemoteCutJob(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().targetStationId == existing().targetStationId
+        && incoming().targetStationName == existing().targetStationName
+        && incoming().senderInstanceLabel == existing().senderInstanceLabel
+        && incoming().projectName == existing().projectName
+        && incoming().materialName == existing().materialName
+        && incoming().machineName == existing().machineName
+        && incoming().gcodeText == existing().gcodeText
+        && incoming().totalLines == existing().totalLines
+        && incoming().estimatedSeconds == existing().estimatedSeconds
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().ownerId == request.auth.uid
+            && existing().status in ['queued', 'running', 'paused']
+            && (
+              // Action 1: Host station updates cutting execution progress or terminal outcome
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'currentLine', 'progressPct', 'controlCommand',
+                  'errorMessage', 'finishedAt', 'updatedAt'
+                ])
+                && (!('finishedAt' in incoming()) || incoming().finishedAt == request.time)
+              )
+              ||
+              // Action 2: Remote desktop or iPhone sends pause/resume/cancel command
+              incoming().diff(existing()).affectedKeys().hasOnly(['controlCommand', 'updatedAt'])
+            )
+          )
+        );
+      allow delete: if isValidId(jobId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+    }
+  }
+}

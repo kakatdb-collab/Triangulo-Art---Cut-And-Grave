@@ -1,0 +1,515 @@
+{
+  "entities": {
+    "Project": {
+      "title": "Project",
+      "description": "Saved laser cutting CAD/CAM project belonging to a user",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the project owner"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Human-readable project name"
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": [
+            "parametric-box",
+            "calibration-test",
+            "vectorized-image",
+            "imported-cad",
+            "ai-generated"
+          ],
+          "description": "Origin module of the project"
+        },
+        "materialName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Material name used for the project"
+        },
+        "thicknessMm": {
+          "type": "number",
+          "description": "Material thickness in millimeters"
+        },
+        "kerfMm": {
+          "type": "number",
+          "description": "Laser beam kerf compensation in millimeters"
+        },
+        "parametricSpec": {
+          "type": "object",
+          "description": "Optional parametric box or calibration spec map"
+        },
+        "layers": {
+          "type": "array",
+          "description": "Bounded list of Cuts/Layers configurations (max 12)"
+        },
+        "svgSource": {
+          "type": "string",
+          "maxLength": 200000,
+          "description": "Optional raw SVG vector geometry source"
+        },
+        "sheetConfig": {
+          "type": "object",
+          "description": "Sheet size and packing configuration"
+        },
+        "sheetCount": {
+          "type": "number",
+          "description": "Number of cutting sheets used"
+        },
+        "patternConfig": {
+          "type": "object",
+          "description": "Procedural pattern overlay configuration"
+        },
+        "textElements": {
+          "type": "array",
+          "description": "Bounded list of manual CAD text elements (max 40)"
+        },
+        "catalogStatus": {
+          "type": "string",
+          "enum": ["draft", "reviewed"],
+          "description": "Library review status"
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Catalog category"
+        },
+        "tags": {
+          "type": "array",
+          "description": "Bounded list of project tags (max 12)"
+        },
+        "reviewNotes": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Revision notes"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "sourceType",
+        "materialName",
+        "thicknessMm",
+        "kerfMm",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MaterialPreset": {
+      "title": "MaterialPreset",
+      "description": "Custom laser cutting material and kerf calibration preset",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "category": {
+          "type": "string",
+          "enum": ["mdf", "plywood", "acrylic", "leather", "cardboard", "metal-mark", "custom"]
+        },
+        "thicknessMm": { "type": "number" },
+        "kerfMm": { "type": "number" },
+        "cutSpeedMmMin": { "type": "number" },
+        "cutPowerPct": { "type": "number" },
+        "cutPasses": { "type": "number" },
+        "zStepMm": { "type": "number" },
+        "engraveSpeedMmMin": { "type": "number" },
+        "engravePowerPct": { "type": "number" },
+        "sheetCostPerM2": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "category",
+        "thicknessMm",
+        "kerfMm",
+        "cutSpeedMmMin",
+        "cutPowerPct",
+        "cutPasses",
+        "zStepMm",
+        "engraveSpeedMmMin",
+        "engravePowerPct",
+        "sheetCostPerM2",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MachinePreset": {
+      "title": "MachinePreset",
+      "description": "Custom CNC/Laser machine hardware and firmware profile",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "bedWidthMm": { "type": "number" },
+        "bedHeightMm": { "type": "number" },
+        "zTravelMm": { "type": "number" },
+        "baudRate": { "type": "number" },
+        "postProcessor": {
+          "type": "string",
+          "enum": ["grbl-laser", "grblhal", "fluidnc", "marlin"]
+        },
+        "sMax": { "type": "number" },
+        "laserPowerWatts": { "type": "number" },
+        "spotSizeMm": { "type": "number" },
+        "focalLengthMm": { "type": "number" },
+        "airAssist": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "bedWidthMm",
+        "bedHeightMm",
+        "zTravelMm",
+        "baudRate",
+        "postProcessor",
+        "sMax",
+        "laserPowerWatts",
+        "spotSizeMm",
+        "focalLengthMm",
+        "airAssist",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Multi-tenant SaaS user account profile, role, subscription tier, and quota overrides",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"]
+        },
+        "planId": {
+          "type": "string",
+          "enum": ["free", "pro", "studio"]
+        },
+        "accountStatus": {
+          "type": "string",
+          "enum": ["active", "trial", "suspended"]
+        },
+        "customMaxCloudProjects": {
+          "type": "number"
+        },
+        "customMaxCameras": {
+          "type": "number"
+        },
+        "adminNotes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastSeenAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "role",
+        "planId",
+        "accountStatus",
+        "createdAt",
+        "updatedAt",
+        "lastSeenAt"
+      ]
+    },
+    "SaasPlan": {
+      "title": "SaasPlan",
+      "description": "Configurable SaaS subscription plan definition managed by admins",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": ["free", "pro", "studio"]
+        },
+        "name": { "type": "string", "maxLength": 60 },
+        "tagline": { "type": "string", "maxLength": 160 },
+        "priceMonthlyBRL": { "type": "number" },
+        "maxCloudProjects": { "type": "number" },
+        "maxRemoteCameras": { "type": "number" },
+        "aiAuditsPerMonth": { "type": "number" },
+        "driveSyncEnabled": { "type": "boolean" },
+        "multiSheetEnabled": { "type": "boolean" },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "name",
+        "tagline",
+        "priceMonthlyBRL",
+        "maxCloudProjects",
+        "maxRemoteCameras",
+        "aiAuditsPerMonth",
+        "driveSyncEnabled",
+        "multiSheetEnabled",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MonitorSession": {
+      "title": "MonitorSession",
+      "description": "Lightweight metadata for an active live remote cut monitoring stream (no video frames stored in Firestore)",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": { "type": "string", "maxLength": 160 },
+        "instanceId": { "type": "string", "maxLength": 80 },
+        "instanceLabel": { "type": "string", "maxLength": 60 },
+        "machineName": { "type": "string", "maxLength": 100 },
+        "projectName": { "type": "string", "maxLength": 120 },
+        "sheetLabel": { "type": "string", "maxLength": 60 },
+        "status": {
+          "type": "string",
+          "enum": ["Idle", "Run", "Hold", "Home", "Alarm", "Check", "Offline"]
+        },
+        "shareToken": { "type": "string", "maxLength": 96 },
+        "isLive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "ownerEmail",
+        "instanceId",
+        "instanceLabel",
+        "machineName",
+        "projectName",
+        "sheetLabel",
+        "status",
+        "shareToken",
+        "isLive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable append-only activity log of user and admin actions for SaaS auditing",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "userName": { "type": "string", "maxLength": 100 },
+        "category": {
+          "type": "string",
+          "enum": ["auth", "project", "pattern", "drive", "validator", "camera", "machine", "admin"]
+        },
+        "action": { "type": "string", "maxLength": 64 },
+        "summary": { "type": "string", "maxLength": 240 },
+        "details": { "type": "string", "maxLength": 600 },
+        "instanceId": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "userEmail",
+        "userName",
+        "category",
+        "action",
+        "summary",
+        "instanceId",
+        "createdAt"
+      ]
+    },
+    "RemoteCutStation": {
+      "title": "RemoteCutStation",
+      "description": "Computer connected to a laser/CNC machine registered to accept remote cutting jobs from other computers and report status to the iPhone companion app",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "machineName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "portLabel": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "laserPowerWatts": { "type": "number" },
+        "connected": { "type": "boolean" },
+        "acceptingRemoteJobs": { "type": "boolean" },
+        "machineStatus": {
+          "type": "string",
+          "enum": ["Idle", "Run", "Hold", "Home", "Alarm", "Check", "Offline"]
+        },
+        "activeJobId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "activeProjectName": { "type": "string", "maxLength": 120 },
+        "progressPct": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "stationName",
+        "machineName",
+        "portLabel",
+        "laserPowerWatts",
+        "connected",
+        "acceptingRemoteJobs",
+        "machineStatus",
+        "progressPct",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RemoteCutJob": {
+      "title": "RemoteCutJob",
+      "description": "Queued or running laser cutting G-Code job dispatched remotely to a host machine station and monitored in real time from other devices or iPhone",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "targetStationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "targetStationName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "senderInstanceLabel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "projectName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "materialName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "machineName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "gcodeText": { "type": "string", "minLength": 1, "maxLength": 400000 },
+        "totalLines": { "type": "number" },
+        "currentLine": { "type": "number" },
+        "progressPct": { "type": "number" },
+        "estimatedSeconds": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "running", "paused", "completed", "failed", "cancelled"]
+        },
+        "controlCommand": {
+          "type": "string",
+          "enum": ["none", "pause", "resume", "cancel"]
+        },
+        "errorMessage": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "finishedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "targetStationId",
+        "targetStationName",
+        "senderInstanceLabel",
+        "projectName",
+        "materialName",
+        "machineName",
+        "gcodeText",
+        "totalLines",
+        "currentLine",
+        "progressPct",
+        "estimatedSeconds",
+        "status",
+        "controlCommand",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "User-owned laser cutting CAD/CAM projects"
+    },
+    "/materials/{materialId}": {
+      "schema": { "$ref": "#/entities/MaterialPreset" },
+      "description": "User-owned material and kerf calibration profiles"
+    },
+    "/machines/{machineId}": {
+      "schema": { "$ref": "#/entities/MachinePreset" },
+      "description": "User-owned laser/CNC hardware profiles"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "SaaS user accounts, roles, subscription plans, and admin notes"
+    },
+    "/plans/{planId}": {
+      "schema": { "$ref": "#/entities/SaasPlan" },
+      "description": "SaaS subscription plan tiers editable by admins"
+    },
+    "/monitorSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/MonitorSession" },
+      "description": "Active remote camera monitoring session metadata for multi-instance discovery and admin oversight"
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable append-only activity log of user actions readable only by admins"
+    },
+    "/remoteStations/{stationId}": {
+      "schema": { "$ref": "#/entities/RemoteCutStation" },
+      "description": "User-owned cutting machine stations listening for remote fire-and-forget jobs"
+    },
+    "/remoteJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/RemoteCutJob" },
+      "description": "User-owned remote G-Code cutting jobs with live progress and completion alerts"
+    }
+  }
+}

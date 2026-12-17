@@ -1,0 +1,597 @@
+export type ThemeId = 'cad-dark' | 'drafting-light' | 'minimal-dark';
+
+export type WorkspaceTab =
+  | 'boxes'
+  | 'studio'
+  | 'vectorizer'
+  | 'validator'
+  | 'copilot'
+  | 'machine'
+  | 'camera'
+  | 'admin';
+
+export type ViewportMode = '2d' | '3d' | 'gcode' | 'split';
+
+export type LayerRole = 'cut' | 'engrave' | 'score';
+
+export type FitMode = 'press' | 'slip' | 'glue';
+
+export type LidType = 'open' | 'finger' | 'sliding' | 'hinged';
+
+export type PostProcessorId = 'grbl-laser' | 'grblhal' | 'fluidnc' | 'marlin';
+
+export type JobOriginAnchor =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'middle-left'
+  | 'center'
+  | 'middle-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right';
+
+export type StartFromMode = 'absolute' | 'current-position' | 'user-origin';
+
+export interface Point2D {
+  x: number;
+  y: number;
+}
+
+export interface VectorPath {
+  id: string;
+  layerId: string;
+  role: LayerRole;
+  points: Point2D[];
+  closed: boolean;
+  isHole?: boolean;
+  label?: string;
+  source?: 'geometry' | 'pattern' | 'text' | 'artwork' | 'calibration' | 'qrcode' | 'shape' | 'draw';
+  ignored?: boolean;
+  powerPctOverride?: number;
+  speedMmMinOverride?: number;
+  passesOverride?: number;
+}
+
+export interface PanelLidAnimation3D {
+  kind: 'hinged' | 'sliding' | 'lift';
+  pivotWorld?: [number, number, number]; // World-space hinge axis point (mm)
+  openAngleRad?: number; // Rotation around X axis in radians (negative opens backward)
+  openSlideVec?: [number, number, number]; // World translation when opened (mm)
+}
+
+export interface PanelTransform3D {
+  position: [number, number, number]; // x, y, z in mm (center of panel)
+  rotation: [number, number, number]; // Euler XYZ in radians
+  explodeVector: [number, number, number]; // Direction to explode outward
+  lidAnimation?: PanelLidAnimation3D;
+}
+
+export interface CadPanel {
+  id: string;
+  label: string;
+  widthMm: number;
+  heightMm: number;
+  nestedX: number; // Position on active sheet (mm)
+  nestedY: number;
+  sheetIndex?: number; // 0 = Chapa 1, 1 = Chapa 2, ...
+  paths: VectorPath[]; // Local coordinates (0..widthMm, 0..heightMm)
+  transform3D?: PanelTransform3D;
+  hidden?: boolean;
+  locked?: boolean;
+  groupId?: string;
+  rotationDeg?: number;
+  cornerRadiusMm?: number;
+  processTag?: string; // e.g. 'Imprimir e depois cortar', 'Calibração', 'QR Code'
+}
+
+export interface ProjectInfoMetadata {
+  author: string;
+  description: string;
+  accessories: string;
+  assemblyNotes: string;
+  coverDataUrl?: string;
+}
+
+export type DrawToolMode =
+  | 'edit'
+  | 'pan'
+  | 'lasso'
+  | 'rect'
+  | 'ellipse'
+  | 'arc-3pt'
+  | 'arc-center'
+  | 'pen'
+  | 'pencil';
+
+export interface SheetConfig {
+  widthMm: number; // Default 400mm (40cm)
+  heightMm: number; // Default 400mm (40cm)
+  marginMm: number;
+  spacingMm: number;
+}
+
+export type PatternCategory =
+  | 'Todos'
+  | 'Geométrico'
+  | 'Japonês & Chinês'
+  | 'Islâmico & Étnico'
+  | 'Hexágonos & Triângulos'
+  | 'Círculos & Pontos'
+  | 'Ondas & Escamas'
+  | 'Linhas & Têxtil'
+  | 'Dobradiças Flexíveis'
+  | 'Radial & Orgânico'
+  | 'Folhas, Flores & Estrelas'
+  | 'Datas & Especiais';
+
+export interface PatternDefinition {
+  id: string;
+  name: string;
+  category: Exclude<PatternCategory, 'Todos'>;
+  description: string;
+  defaultZoomPct: number;
+  defaultWebMm: number;
+  styleKind?: 'fill' | 'lines';
+}
+
+export interface PatternOverlayConfig {
+  enabled: boolean;
+  patternId: string;
+  targetPanelIds: string[]; // e.g. ['panel-lid'] or ['panel-front']
+  zoomPct: number; // 40..240
+  angleDeg: number; // 0..180
+  role: LayerRole; // 'cut' (vazado), 'engrave', 'score'
+  webMm: number; // 0.8..6.0 structural bridge thickness
+  marginMm: number; // 4..30 inset from panel edges
+}
+
+export type TextFontStyle = 'single-stroke' | 'block-outline' | 'stencil';
+
+export interface CadTextElement {
+  id: string;
+  text: string;
+  x: number; // mm on active sheet (top-left of text box)
+  y: number; // mm on active sheet
+  widthMm: number;
+  heightMm: number;
+  rotationDeg: number;
+  fontStyle: TextFontStyle;
+  role: LayerRole;
+  sheetIndex: number;
+  attachedPanelId?: string; // Optional link so text also renders on 3D panel face
+  enabled: boolean;
+}
+
+export type ArtworkImportMode = 'photo-scanline' | 'contour' | 'svg-vector';
+
+export interface NormalizedArtworkPath {
+  points: Point2D[]; // Normalized 0..1 coordinates
+  closed: boolean;
+  isHole?: boolean;
+}
+
+export interface CadArtworkElement {
+  id: string;
+  name: string;
+  sourceKind: 'image' | 'svg';
+  mode: ArtworkImportMode;
+  role: LayerRole;
+  x: number; // mm on active sheet (top-left)
+  y: number; // mm on active sheet (top-left)
+  widthMm: number;
+  heightMm: number;
+  aspectRatio: number; // width / height
+  rotationDeg: number;
+  sheetIndex: number;
+  attachedPanelId?: string;
+  enabled: boolean;
+  threshold: number; // 40..220
+  invert: boolean;
+  scanlineDensity: number; // 40..120 rows
+  previewDataUrl?: string;
+  sourceDataUrl?: string;
+  normalizedPaths: NormalizedArtworkPath[];
+}
+
+export type EquipmentType = 'diode' | 'co2' | 'cnc-spindle' | 'hybrid';
+
+export type LaserPresetMode = 'best-for-job' | 'longevity' | 'speed' | 'manual';
+
+export interface DetectedHardwareInfo {
+  status: 'detected' | 'partial' | 'unavailable' | 'not-found' | 'error';
+  detectedAt: string;
+  portLabel: string;
+  usbVendorId?: number;
+  usbProductId?: number;
+  usbChipName?: string;
+  firmwareName?: string;
+  firmwareVersion?: string;
+  buildInfoRaw?: string;
+  detectedModelName?: string;
+  matchedPresetId?: string;
+  equipmentType: EquipmentType;
+  laserModeEnabled?: boolean; // GRBL $32=1
+  sMax?: number; // GRBL $30
+  bedWidthMm?: number; // GRBL $130
+  bedHeightMm?: number; // GRBL $131
+  zTravelMm?: number; // GRBL $132
+  needsWattageConfirmation: boolean;
+  summary: string;
+  rawLines: string[];
+}
+
+export interface CutLayerConfig {
+  id: string;
+  name: string;
+  role: LayerRole;
+  color: string;
+  enabled: boolean;
+  visible: boolean;
+  speedMmMin: number;
+  powerPct: number;
+  minPowerPct: number;
+  passes: number;
+  zStepMm: number; // Negative value moves Z down per pass (TTC 450 Pro 80mm Z axis)
+  airAssist: boolean;
+  kerfOffsetMm: number;
+  order: number;
+}
+
+export interface MaterialPreset {
+  id: string;
+  name: string;
+  category: 'mdf' | 'plywood' | 'acrylic' | 'leather' | 'cardboard' | 'metal-mark' | 'custom';
+  thicknessMm: number;
+  kerfMm: number;
+  cutSpeedMmMin: number;
+  cutPowerPct: number;
+  cutPasses: number;
+  zStepMm: number;
+  engraveSpeedMmMin: number;
+  engravePowerPct: number;
+  sheetCostPerM2: number;
+  colorHex: string;
+  edgeBurnHex: string;
+  opacity?: number;
+  isCustom?: boolean;
+}
+
+export interface MachineProfile {
+  id: string;
+  name: string;
+  manufacturer: string;
+  moduleName: string;
+  bedWidthMm: number;
+  bedHeightMm: number;
+  zTravelMm: number;
+  baudRate: number;
+  postProcessor: PostProcessorId;
+  sMax: number; // GRBL $30
+  laserMode: boolean; // GRBL $32=1
+  accelMmS2: number; // GRBL $120/$121 for realistic time estimation
+  rapidSpeedMmMin: number;
+  laserPowerWatts: number;
+  spotSizeMm: number;
+  focalLengthMm: number;
+  airAssist: boolean;
+  frameMacroPowerPct: number;
+  equipmentType?: EquipmentType;
+  isCustom?: boolean;
+}
+
+export interface ParametricBoxSpec {
+  name: string;
+  widthMm: number;
+  depthMm: number;
+  heightMm: number;
+  lidType: LidType;
+  fingerWidthMm: number;
+  dividersX: number;
+  dividersY: number;
+  fitMode: FitMode;
+  engraveLabel: string;
+  kerfCompensation: boolean;
+  partSpacingMm: number;
+}
+
+export interface CalibrationSpec {
+  kind: 'kerf-comb' | 'power-speed-grid';
+  kerfStartMm: number;
+  kerfStepMm: number;
+  kerfSlots: number;
+  speedMin: number;
+  speedMax: number;
+  powerMin: number;
+  powerMax: number;
+  gridCols: number;
+  gridRows: number;
+}
+
+export interface ValidationIssue {
+  id: string;
+  ruleCode:
+    | 'OPEN_PATH'
+    | 'FLOATING_ISLAND'
+    | 'OVERLAPPING_CUTOUTS'
+    | 'DUPLICATE_SEGMENT'
+    | 'MICRO_SEGMENT'
+    | 'THIN_WALL'
+    | 'SLOT_KERF_MISMATCH'
+    | 'OUT_OF_BED'
+    | 'OUT_OF_SHEET'
+    | 'TINY_HOLE';
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  message: string;
+  locationMm?: Point2D;
+  panelId?: string;
+  sheetIndex?: number;
+  autoFixable: boolean;
+}
+
+export interface GCodeSegment {
+  lineIndex: number;
+  type: 'rapid' | 'cut' | 'engrave' | 'score';
+  from: Point2D;
+  to: Point2D;
+  z: number;
+  powerPct: number;
+  feedMmMin: number;
+  layerId?: string;
+}
+
+export interface GCodeLintIssue {
+  lineNumber: number;
+  severity: 'critical' | 'warning' | 'info';
+  code: string;
+  message: string;
+}
+
+export interface GCodeProgram {
+  lines: string[];
+  segments: GCodeSegment[];
+  boundsMm: { minX: number; minY: number; maxX: number; maxY: number };
+  cutLengthMm: number;
+  rapidLengthMm: number;
+  estimatedSeconds: number;
+  lintIssues: GCodeLintIssue[];
+}
+
+export interface CostAndTimeMetrics {
+  totalCutLengthMm: number;
+  totalEngraveLengthMm: number;
+  totalRapidLengthMm: number;
+  estimatedSeconds: number;
+  boundingWidthMm: number;
+  boundingHeightMm: number;
+  sheetAreaM2: number;
+  sheetUtilizationPct: number;
+  estimatedMaterialCostBRL: number;
+  estimatedMachineCostBRL: number;
+  totalCostBRL: number;
+  nodeCount: number;
+  panelCount: number;
+  sheetCount: number;
+}
+
+export interface AiAuditReport {
+  verdict: 'approved' | 'caution' | 'blocked';
+  summary: string;
+  fitAnalysis: string;
+  mechanicalRisks: Array<{
+    title: string;
+    severity: 'critical' | 'warning' | 'info';
+    detail: string;
+    fix: string;
+  }>;
+  recommendations: string[];
+  suggestedKerfMm?: number;
+  suggestedCutSpeedMmMin?: number;
+  suggestedCutPowerPct?: number;
+}
+
+export type CatalogCategory =
+  | 'Caixas & Embalagens'
+  | 'Decoração & Luminárias'
+  | 'Organizadores'
+  | 'Personalizados & Brindes'
+  | 'Peças Técnicas'
+  | 'Gabaritos & Calibração';
+
+export interface SavedLaserProject {
+  id: string;
+  name: string;
+  sourceType: 'parametric-box' | 'calibration-test' | 'vectorized-image' | 'imported-cad' | 'ai-generated';
+  updatedAt: string;
+  storage: 'local' | 'cloud';
+  materialId: string;
+  materialName: string;
+  thicknessMm: number;
+  kerfMm: number;
+  parametricSpec?: ParametricBoxSpec;
+  layers: CutLayerConfig[];
+  svgSource?: string;
+  sheetConfig?: SheetConfig;
+  sheetCount?: number;
+  patternConfig?: PatternOverlayConfig;
+  textElements?: CadTextElement[];
+  artworkElements?: CadArtworkElement[];
+  catalogStatus?: 'draft' | 'reviewed';
+  category?: CatalogCategory;
+  tags?: string[];
+  reviewNotes?: string;
+}
+
+export interface GrblMachineState {
+  connected: boolean;
+  mode: 'disconnected' | 'web-serial' | 'virtual';
+  portLabel: string;
+  status: 'Idle' | 'Run' | 'Hold' | 'Home' | 'Alarm' | 'Check' | 'Offline';
+  mpos: { x: number; y: number; z: number };
+  wpos: { x: number; y: number; z: number };
+  feedOverridePct: number;
+  powerOverridePct: number;
+  laserModeEnabled: boolean; // $32=1
+  sMax: number; // $30
+  jobRunning: boolean;
+  jobPaused: boolean;
+  jobLineCurrent: number;
+  jobLineTotal: number;
+  alarmCode: number | null;
+}
+
+export interface ConsoleLogEntry {
+  id: string;
+  timestamp: string;
+  direction: 'tx' | 'rx' | 'sys' | 'err';
+  text: string;
+  translation?: string;
+}
+
+export type CameraSourceType = 'webcam' | 'url' | 'snapshot';
+
+export interface CameraOverlayConfig {
+  enabled: boolean;
+  sourceType: CameraSourceType;
+  deviceId: string;
+  streamUrl: string;
+  snapshotDataUrl: string | null;
+  opacity: number; // 0.1..1.0
+  scale: number; // 0.3..2.5
+  offsetXMm: number; // -200..200
+  offsetYMm: number; // -200..200
+  rotationDeg: number; // -180..180
+  flipX: boolean;
+  flipY: boolean;
+  fitToSheet: boolean; // true = align to cutting sheet, false = align to full machine bed
+}
+
+export interface RemoteTelemetryPayload {
+  status: GrblMachineState['status'];
+  wpos: { x: number; y: number; z: number };
+  progressPct: number;
+  jobLineCurrent: number;
+  jobLineTotal: number;
+  machineName: string;
+  projectName: string;
+  sheetLabel: string;
+  instanceLabel: string;
+  updatedAt: string;
+}
+
+export interface RemoteMonitorSession {
+  id: string;
+  ownerId: string;
+  ownerEmail: string;
+  instanceId: string;
+  instanceLabel: string;
+  machineName: string;
+  projectName: string;
+  sheetLabel: string;
+  status: GrblMachineState['status'];
+  shareToken: string;
+  isLive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type UserRole = 'user' | 'admin';
+
+export type AccountStatus = 'active' | 'trial' | 'suspended';
+
+export type SaasPlanId = 'free' | 'pro' | 'studio';
+
+export interface SaasPlanConfig {
+  id: SaasPlanId;
+  name: string;
+  tagline: string;
+  priceMonthlyBRL: number;
+  maxCloudProjects: number;
+  maxRemoteCameras: number;
+  aiAuditsPerMonth: number;
+  driveSyncEnabled: boolean;
+  multiSheetEnabled: boolean;
+  isPublic: boolean;
+}
+
+export interface SaasUserProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  planId: SaasPlanId;
+  accountStatus: AccountStatus;
+  customMaxCloudProjects?: number;
+  customMaxCameras?: number;
+  adminNotes?: string;
+  createdAt: string;
+  updatedAt: string;
+  lastSeenAt: string;
+}
+
+export type AuditLogCategory =
+  | 'auth'
+  | 'project'
+  | 'pattern'
+  | 'drive'
+  | 'validator'
+  | 'camera'
+  | 'machine'
+  | 'admin';
+
+export interface AuditLogEntry {
+  id: string;
+  userId: string;
+  userEmail: string;
+  userName: string;
+  category: AuditLogCategory;
+  action: string;
+  summary: string;
+  details?: string;
+  instanceId: string;
+  createdAt: string;
+}
+
+export type RemoteJobStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+
+export type RemoteControlCommand = 'none' | 'pause' | 'resume' | 'cancel';
+
+export interface RemoteCutStation {
+  id: string;
+  ownerId: string;
+  stationName: string;
+  machineName: string;
+  portLabel: string;
+  laserPowerWatts: number;
+  connected: boolean;
+  acceptingRemoteJobs: boolean;
+  machineStatus: GrblMachineState['status'];
+  activeJobId?: string;
+  activeProjectName?: string;
+  progressPct: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RemoteCutJob {
+  id: string;
+  ownerId: string;
+  targetStationId: string;
+  targetStationName: string;
+  senderInstanceLabel: string;
+  projectName: string;
+  materialName: string;
+  machineName: string;
+  gcodeText: string;
+  totalLines: number;
+  currentLine: number;
+  progressPct: number;
+  estimatedSeconds: number;
+  status: RemoteJobStatus;
+  controlCommand: RemoteControlCommand;
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}

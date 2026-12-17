@@ -1,0 +1,162 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root,
+[data-theme="cad-dark"] {
+  --bg-app: #0b0f17;
+  --bg-panel: #131924;
+  --bg-elevated: #1a2232;
+  --bg-canvas: #080c13;
+  --border-hairline: #222b3b;
+  --border-strong: #324056;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --accent: #f97316;
+  --accent-hover: #ea580c;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(249, 115, 22, 0.14);
+  --grid-minor: rgba(148, 163, 184, 0.08);
+  --grid-major: rgba(148, 163, 184, 0.2);
+  --bed-fill: #0f1520;
+  --bed-border: #334155;
+  --danger: #ef4444;
+  --warning: #f59e0b;
+  --success: #16a34a;
+  --info: #3b82f6;
+}
+
+[data-theme="drafting-light"] {
+  --bg-app: #f8fafc;
+  --bg-panel: #ffffff;
+  --bg-elevated: #f1f5f9;
+  --bg-canvas: #f1f5f9;
+  --border-hairline: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(37, 99, 235, 0.11);
+  --grid-minor: rgba(15, 23, 42, 0.06);
+  --grid-major: rgba(15, 23, 42, 0.14);
+  --bed-fill: #ffffff;
+  --bed-border: #94a3b8;
+  --danger: #dc2626;
+  --warning: #d97706;
+  --success: #16a34a;
+  --info: #2563eb;
+}
+
+[data-theme="minimal-dark"] {
+  --bg-app: #0a0a0a;
+  --bg-panel: #141414;
+  --bg-elevated: #1c1c1c;
+  --bg-canvas: #070707;
+  --border-hairline: #242424;
+  --border-strong: #363636;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --accent: #06b6d4;
+  --accent-hover: #0891b2;
+  --accent-fg: #041216;
+  --accent-soft: rgba(6, 182, 212, 0.14);
+  --grid-minor: rgba(244, 244, 245, 0.05);
+  --grid-major: rgba(244, 244, 245, 0.13);
+  --bed-fill: #0f0f0f;
+  --bed-border: #2e2e2e;
+  --danger: #ef4444;
+  --warning: #f59e0b;
+  --success: #16a34a;
+  --info: #06b6d4;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-app);
+    color: var(--text-primary);
+    font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.surface-app {
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+}
+
+.surface-panel {
+  background-color: var(--bg-panel);
+  border-color: var(--border-hairline);
+}
+
+.surface-elevated {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-hairline);
+}
+
+.border-hairline {
+  border-color: var(--border-hairline);
+}
+
+.text-muted {
+  color: var(--text-secondary);
+}
+
+.text-subtle {
+  color: var(--text-muted);
+}
+
+.btn-accent {
+  background-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.btn-accent:hover {
+  background-color: var(--accent-hover);
+}
+
+/* Custom sleek scrollbars for CAD inspector panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}

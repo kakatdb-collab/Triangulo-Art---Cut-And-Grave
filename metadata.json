@@ -1,0 +1,6 @@
+{
+  "name": "Cut And Grave",
+  "description": "Suíte completa de CAD/CAM, validação mecânica 2D/3D, vetorização, assistência por IA e controle direto de máquinas laser (TwoTrees TTC 450 Pro + TC20 20W e GRBL/grblHAL).",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

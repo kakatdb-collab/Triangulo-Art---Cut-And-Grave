@@ -1,0 +1,1032 @@
+import React, { useState } from 'react';
+import {
+  AlertOctagon,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  CheckCircle2,
+  Crosshair,
+  Frame,
+  Gauge,
+  HeartPulse,
+  Home,
+  Lock,
+  Pause,
+  Play,
+  Plug,
+  Power,
+  Radio,
+  Send,
+  ShieldCheck,
+  Sliders,
+  Smartphone,
+  Sparkles,
+  Square,
+  Terminal,
+  Unplug,
+  UploadCloud,
+  Usb,
+} from 'lucide-react';
+import {
+  ConsoleLogEntry,
+  DetectedHardwareInfo,
+  GCodeProgram,
+  GrblMachineState,
+  JobOriginAnchor,
+  LaserPresetMode,
+  MachineProfile,
+  MaterialPreset,
+  RemoteControlCommand,
+  RemoteCutJob,
+  RemoteCutStation,
+  StartFromMode,
+} from '../types/cad';
+import { grblController } from '../engine/grblController';
+import { LaserRecommendation } from '../engine/laserAdvisor';
+
+interface MachineControlPanelProps {
+  machine: MachineProfile;
+  machines: MachineProfile[];
+  material: MaterialPreset;
+  onSelectMachine: (machine: MachineProfile) => void;
+  machineState: GrblMachineState;
+  consoleLogs: ConsoleLogEntry[];
+  gcodeProgram: GCodeProgram;
+  startFrom: StartFromMode;
+  jobOrigin: JobOriginAnchor;
+  onChangeStartFrom: (mode: StartFromMode) => void;
+  onChangeJobOrigin: (anchor: JobOriginAnchor) => void;
+  laserPresetMode: LaserPresetMode;
+  recommendation: LaserRecommendation;
+  onSelectPresetMode: (mode: LaserPresetMode) => void;
+  detectedHardware: DetectedHardwareInfo | null;
+  machineSetupConfirmed: boolean;
+  onOpenMachineSetup: () => void;
+  onRequestStartCut: (gcodeLines: string[]) => void;
+  // Remote Cutting Station & Fire-and-Forget Job Queue
+  isSignedIn: boolean;
+  onOpenAccountModal: () => void;
+  onOpenIphoneModal: () => void;
+  stationId: string;
+  stationName: string;
+  onChangeStationName: (name: string) => void;
+  hostStationEnabled: boolean;
+  onToggleHostStation: (enabled: boolean) => void;
+  remoteStations: RemoteCutStation[];
+  remoteJobs: RemoteCutJob[];
+  onDispatchRemoteJob: (station: RemoteCutStation) => Promise<void>;
+  onSendRemoteJobCommand: (jobId: string, command: RemoteControlCommand) => Promise<void>;
+}
+
+const ORIGIN_GRID: JobOriginAnchor[] = [
+  'top-left',
+  'top-center',
+  'top-right',
+  'middle-left',
+  'center',
+  'middle-right',
+  'bottom-left',
+  'bottom-center',
+  'bottom-right',
+];
+
+export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
+  machine,
+  machines,
+  material,
+  onSelectMachine,
+  machineState,
+  consoleLogs,
+  gcodeProgram,
+  startFrom,
+  jobOrigin,
+  onChangeStartFrom,
+  onChangeJobOrigin,
+  laserPresetMode,
+  recommendation,
+  onSelectPresetMode,
+  detectedHardware,
+  machineSetupConfirmed,
+  onOpenMachineSetup,
+  onRequestStartCut,
+  isSignedIn,
+  onOpenAccountModal,
+  onOpenIphoneModal,
+  stationId,
+  stationName,
+  onChangeStationName,
+  hostStationEnabled,
+  onToggleHostStation,
+  remoteStations,
+  remoteJobs,
+  onDispatchRemoteJob,
+  onSendRemoteJobCommand,
+}) => {
+  const [jogStep, setJogStep] = useState(10);
+  const [aimOn, setAimOn] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const [cmdInput, setCmdInput] = useState('');
+  const [dispatchingStationId, setDispatchingStationId] = useState<string | null>(null);
+  const [dispatchFeedback, setDispatchFeedback] = useState<string | null>(null);
+  const [safetyChecked, setSafetyChecked] = useState({
+    goggles: false,
+    focus8mm: false,
+    airAssist: false,
+  });
+
+  const allSafe = safetyChecked.goggles && safetyChecked.focus8mm && safetyChecked.airAssist;
+  const pctDone =
+    machineState.jobLineTotal > 0
+      ? Math.round((machineState.jobLineCurrent / machineState.jobLineTotal) * 100)
+      : 0;
+
+  const handleConnectUsb = async () => {
+    setConnectError(null);
+    const res = await grblController.connectWebSerial(machine);
+    if (!res.ok && res.error) {
+      setConnectError(res.error);
+    }
+  };
+
+  const handleSendManual = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cmdInput.trim()) return;
+    await grblController.sendCommand(cmdInput);
+    setCmdInput('');
+  };
+
+  return (
+    <div className="flex flex-col h-full overflow-y-auto p-3.5 space-y-4 text-xs">
+      {/* Hardware Selector */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between">
+          <span className="font-display font-semibold text-sm">Controle Laser (LightBurn)</span>
+          <span
+            className={`font-mono text-[11px] font-medium ${
+              machineState.status === 'Alarm'
+                ? 'text-[var(--danger)]'
+                : machineState.connected
+                ? 'text-[var(--success)]'
+                : 'text-muted'
+            }`}
+          >
+            {machineState.status}
+          </span>
+        </div>
+
+        <select
+          value={machine.id}
+          onChange={(e) => {
+            const found = machines.find((m) => m.id === e.target.value);
+            if (found) onSelectMachine(found);
+          }}
+          className="w-full px-2.5 py-1.5 rounded-md border border-hairline surface-elevated text-xs font-medium"
+        >
+          {machines.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name}
+            </option>
+          ))}
+        </select>
+
+        <div className="text-[11px] text-muted font-mono tabular-nums">
+          Mesa {machine.bedWidthMm}×{machine.bedHeightMm}×{machine.zTravelMm} mm · {machine.laserPowerWatts}W ·{' '}
+          {machine.equipmentType === 'cnc-spindle' ? 'CNC Spindle' : `Foco ${machine.focalLengthMm} mm`}
+        </div>
+
+        {/* Auto-Detect USB Machine & Laser Power Setup Trigger */}
+        <button
+          type="button"
+          onClick={onOpenMachineSetup}
+          className="w-full py-1.5 px-2.5 rounded-md border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 font-medium flex items-center justify-between gap-1.5 transition-colors"
+        >
+          <span className="flex items-center gap-1.5">
+            <Usb className="w-3.5 h-3.5 text-cyan-400" />
+            {detectedHardware?.status === 'detected'
+              ? 'Hardware USB Detectado · Configurar'
+              : 'Identificar Máquina USB / Laser'}
+          </span>
+          {machineSetupConfirmed && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+        </button>
+
+        {/* Smart Laser Configuration Advisor Box */}
+        <div className="p-2.5 rounded-lg border border-hairline surface-elevated space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+              Sugestão p/ {recommendation.badge} ({material.name})
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1">
+            {(
+              [
+                { id: 'best-for-job', label: 'Melhor p/ Opção', icon: Sparkles },
+                { id: 'longevity', label: 'Vida Útil Laser', icon: HeartPulse },
+                { id: 'speed', label: 'Velocidade', icon: Gauge },
+                { id: 'manual', label: 'Manual', icon: Sliders },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => onSelectPresetMode(id)}
+                className={`py-1 px-1.5 rounded border text-[10px] font-medium flex items-center justify-center gap-1 transition-colors ${
+                  laserPresetMode === id
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Icon className="w-3 h-3" />
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="text-[10px] text-muted leading-snug">{recommendation.summary}</div>
+          <div className="flex items-center gap-1.5 text-[10px] text-emerald-300 font-medium">
+            <Lock className="w-3 h-3 shrink-0" />
+            Sequência travada: 1º Gravação → 2º Risco → 3º Corte
+          </div>
+        </div>
+      </div>
+
+      {/* Connection Controls (Web Serial USB + Virtual GRBL Simulator) */}
+      <div className="space-y-2">
+        {!machineState.connected ? (
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleConnectUsb()}
+              className="py-2 px-2.5 rounded-md btn-accent font-medium flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <Plug className="w-3.5 h-3.5" />
+              USB Web Serial
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConnectError(null);
+                grblController.connectVirtual(machine);
+              }}
+              className="py-2 px-2.5 rounded-md border border-hairline hover:border-[var(--accent)] font-medium flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <Power className="w-3.5 h-3.5" />
+              GRBL Virtual
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between p-2 rounded-md border border-hairline surface-elevated">
+            <span className="font-mono text-[11px] truncate">{machineState.portLabel}</span>
+            <button
+              type="button"
+              onClick={() => void grblController.disconnect()}
+              className="px-2 py-1 rounded text-[11px] text-[var(--danger)] hover:bg-red-500/10 flex items-center gap-1 whitespace-nowrap"
+            >
+              <Unplug className="w-3 h-3" /> Desconectar
+            </button>
+          </div>
+        )}
+
+        {connectError && (
+          <div className="p-2.5 rounded-md border border-[var(--warning)] text-[11px] text-[var(--warning)] leading-snug">
+            {connectError}
+          </div>
+        )}
+
+        {machineState.connected && !machineState.laserModeEnabled && (
+          <button
+            type="button"
+            onClick={() => void grblController.sendCommand('$32=1')}
+            className="w-full py-1.5 px-2.5 rounded-md border border-[var(--warning)] text-[var(--warning)] font-medium text-[11px]"
+          >
+            $32=0 detectado (Modo CNC) — Clique para ativar Modo Laser ($32=1)
+          </button>
+        )}
+      </div>
+
+      {/* Live DRO (X / Y / Z) */}
+      <div className="grid grid-cols-3 gap-1.5 p-2.5 rounded-lg border border-hairline surface-elevated font-mono tabular-nums text-center">
+        <div>
+          <div className="text-[10px] text-subtle">X (mm)</div>
+          <div className="text-sm font-semibold">{machineState.wpos.x.toFixed(2)}</div>
+        </div>
+        <div>
+          <div className="text-[10px] text-subtle">Y (mm)</div>
+          <div className="text-sm font-semibold">{machineState.wpos.y.toFixed(2)}</div>
+        </div>
+        <div>
+          <div className="text-[10px] text-subtle">Z (mm)</div>
+          <div className="text-sm font-semibold">{machineState.wpos.z.toFixed(2)}</div>
+        </div>
+      </div>
+
+      {/* Move / Jog Pad (X, Y, Z) */}
+      <div className="space-y-2 pt-2 border-t border-hairline">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-medium text-muted">Movimentação (Jog X/Y/Z)</span>
+          <div className="flex gap-1">
+            {[0.1, 1, 10, 50].map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => setJogStep(s)}
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${
+                  jogStep === s ? 'btn-accent' : 'surface-elevated text-muted'
+                }`}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-4 gap-1.5">
+          <button
+            type="button"
+            disabled={!machineState.connected}
+            onClick={() => void grblController.home()}
+            className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
+            title="Homing ($H)"
+          >
+            <Home className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!machineState.connected}
+            onClick={() => void grblController.jog('Y', jogStep)}
+            className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
+            title={`Y +${jogStep} mm`}
+          >
+            <ArrowUp className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!machineState.connected}
+            onClick={() => void grblController.setWorkOrigin()}
+            className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center font-mono text-[10px] disabled:opacity-40"
+            title="Definir Origem (G92 X0 Y0 Z0)"
+          >
+            G92
+          </button>
+          <button
+            type="button"
+            disabled={!machineState.connected || machine.zTravelMm === 0}
+            onClick={() => void grblController.jog('Z', Math.min(10, jogStep), 600)}
+            className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] font-mono text-[10px] disabled:opacity-40"
+            title="Subir eixo Z"
+          >
+            Z+
+          </button>
+
+          <button
+            type="button"
+            disabled={!machineState.connected}
+            onClick={() => void grblController.jog('X', -jogStep)}
+            className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
+            title={`X -${jogStep} mm`}
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!machineState.connected}
+            onClick={() => void grblController.goToOrigin()}
+            className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
+            title="Ir para Origem (X0 Y0)"
+          >
+            <Crosshair className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!machineState.connected}
+            onClick={() => void grblController.jog('X', jogStep)}
+            className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
+            title={`X +${jogStep} mm`}
+          >
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!machineState.connected || machine.zTravelMm === 0}
+            onClick={() => void grblController.jog('Z', -Math.min(10, jogStep), 600)}
+            className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] font-mono text-[10px] disabled:opacity-40"
+            title="Descer eixo Z"
+          >
+            Z-
+          </button>
+
+          <div />
+          <button
+            type="button"
+            disabled={!machineState.connected}
+            onClick={() => void grblController.jog('Y', -jogStep)}
+            className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
+            title={`Y -${jogStep} mm`}
+          >
+            <ArrowDown className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!machineState.connected}
+            onClick={() => {
+              const next = !aimOn;
+              setAimOn(next);
+              void grblController.toggleFocusAim(next, machine);
+            }}
+            className={`col-span-2 p-1.5 rounded border text-[11px] font-medium disabled:opacity-40 ${
+              aimOn
+                ? 'border-[var(--warning)] bg-amber-500/15 text-[var(--warning)]'
+                : 'border-hairline surface-elevated text-muted'
+            }`}
+          >
+            {aimOn ? 'Desligar Mira (M5)' : `Mira ${machine.frameMacroPowerPct}% (M3)`}
+          </button>
+        </div>
+      </div>
+
+      {/* Start From + 9-Point Origin Grid + 1-Click Center Alignment (LightBurn style) */}
+      <div className="pt-2 border-t border-hairline space-y-2.5">
+        {/* 1-Click Center-of-Piece Alignment Mode */}
+        {(() => {
+          const isCenterMode = startFrom === 'current-position' && jobOrigin === 'center';
+          const bw = Math.max(0, gcodeProgram.boundsMm.maxX - gcodeProgram.boundsMm.minX);
+          const bh = Math.max(0, gcodeProgram.boundsMm.maxY - gcodeProgram.boundsMm.minY);
+          return (
+            <div
+              className={`p-2.5 rounded-lg border space-y-1.5 transition-colors ${
+                isCenterMode
+                  ? 'border-emerald-500/50 bg-emerald-500/10'
+                  : 'border-hairline surface-elevated'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  onChangeStartFrom('current-position');
+                  onChangeJobOrigin('center');
+                }}
+                className={`w-full py-1.5 px-2 rounded-md font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-colors ${
+                  isCenterMode
+                    ? 'bg-emerald-600 text-white'
+                    : 'border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/15'
+                }`}
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                {isCenterMode
+                  ? 'Alinhamento pelo Centro ATIVO (G92)'
+                  : 'Alinhar pelo Centro da Peça (Posição Atual)'}
+              </button>
+              <div className="text-[10px] text-muted leading-snug">
+                {isCenterMode ? (
+                  <>
+                    Posicione a mira do laser no <strong>centro físico da peça</strong>. O desenho (
+                    <span className="font-mono text-emerald-300">
+                      {bw.toFixed(1)}×{bh.toFixed(1)} mm
+                    </span>
+                    ) será gravado simetricamente de{' '}
+                    <span className="font-mono text-slate-200">
+                      X -{(bw / 2).toFixed(1)} a +{(bw / 2).toFixed(1)} mm
+                    </span>{' '}
+                    e{' '}
+                    <span className="font-mono text-slate-200">
+                      Y -{(bh / 2).toFixed(1)} a +{(bh / 2).toFixed(1)} mm
+                    </span>
+                    .
+                  </>
+                ) : (
+                  'Ideal para gravar nomes/logos centralizados: mire o laser no meio da peça e o software centraliza automaticamente.'
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex-1 space-y-1.5">
+            <span className="block text-[11px] font-medium text-muted">Iniciar De (Start From)</span>
+            <select
+              value={startFrom}
+              onChange={(e) => onChangeStartFrom(e.target.value as StartFromMode)}
+              className="w-full px-2 py-1.5 rounded border border-hairline surface-elevated text-xs"
+            >
+              <option value="absolute">Coordenadas Absolutas</option>
+              <option value="current-position">Posição Atual (G92)</option>
+              <option value="user-origin">Origem do Usuário</option>
+            </select>
+            <button
+              type="button"
+              disabled={!machineState.connected || machineState.jobRunning}
+              onClick={() =>
+                void grblController.runFrame(gcodeProgram.boundsMm, machine, aimOn, {
+                  startFrom,
+                  jobOrigin,
+                })
+              }
+              className="w-full py-1.5 px-2.5 rounded border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] font-medium flex items-center justify-center gap-1.5 disabled:opacity-40"
+            >
+              <Frame className="w-3.5 h-3.5" />
+              {startFrom === 'current-position' && jobOrigin === 'center'
+                ? 'Enquadrar pelo Centro (Frame)'
+                : 'Enquadrar (Frame)'}
+            </button>
+          </div>
+
+          <div className="shrink-0">
+            <span className="block text-[10px] text-subtle text-center mb-1">Âncora 3×3</span>
+            <div className="grid grid-cols-3 gap-1 p-1.5 rounded border border-hairline surface-elevated">
+              {ORIGIN_GRID.map((anchor) => (
+                <button
+                  key={anchor}
+                  type="button"
+                  onClick={() => onChangeJobOrigin(anchor)}
+                  title={anchor === 'center' ? 'Centro do desenho' : anchor}
+                  className={`w-4 h-4 rounded-sm border transition-colors ${
+                    jobOrigin === anchor
+                      ? 'bg-[var(--accent)] border-[var(--accent)]'
+                      : 'border-hairline hover:border-[var(--text-muted)]'
+                  }`}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Pre-flight Safety Interlock & Execution */}
+      <div className="pt-2 border-t border-hairline space-y-2">
+        <div className="text-[11px] font-medium text-muted flex items-center gap-1.5">
+          <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" />
+          Checklist Pré-Corte ({machine.moduleName})
+        </div>
+        <div className="space-y-1 text-[11px]">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={safetyChecked.goggles}
+              onChange={(e) => setSafetyChecked((s) => ({ ...s, goggles: e.target.checked }))}
+              className="accent-[var(--accent)]"
+            />
+            <span>Óculos proteção 450 nm e área livre</span>
+          </label>
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={safetyChecked.focus8mm}
+              onChange={(e) => setSafetyChecked((s) => ({ ...s, focus8mm: e.target.checked }))}
+              className="accent-[var(--accent)]"
+            />
+            <span>Foco calibrado ({machine.focalLengthMm} mm) sobre a chapa</span>
+          </label>
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={safetyChecked.airAssist}
+              onChange={(e) => setSafetyChecked((s) => ({ ...s, airAssist: e.target.checked }))}
+              className="accent-[var(--accent)]"
+            />
+            <span>Bomba de Air Assist e exaustão ligados</span>
+          </label>
+        </div>
+
+        {/* Job Action Buttons */}
+        <div className="grid grid-cols-2 gap-1.5 pt-1">
+          {!machineState.jobRunning ? (
+            <button
+              type="button"
+              disabled={!machineState.connected || !allSafe}
+              onClick={() => onRequestStartCut(gcodeProgram.lines)}
+              className="col-span-2 py-2 px-3 rounded-md btn-accent font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
+            >
+              <Play className="w-4 h-4" />
+              Iniciar Corte ({gcodeProgram.lines.length} linhas)
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  void (machineState.jobPaused ? grblController.resumeJob() : grblController.pauseJob())
+                }
+                className="py-2 px-3 rounded-md border border-[var(--warning)] text-[var(--warning)] font-medium flex items-center justify-center gap-1.5"
+              >
+                {machineState.jobPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                {machineState.jobPaused ? 'Retomar (~)' : 'Pausar (!)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void grblController.emergencyStop()}
+                className="py-2 px-3 rounded-md bg-[#dc2626] text-white font-semibold flex items-center justify-center gap-1.5"
+              >
+                <AlertOctagon className="w-3.5 h-3.5" />
+                EMERGÊNCIA
+              </button>
+            </>
+          )}
+        </div>
+
+        {/* Progress & Overrides */}
+        {machineState.jobRunning && (
+          <div className="space-y-1.5 pt-1">
+            <div className="flex justify-between font-mono text-[11px] tabular-nums">
+              <span>Progresso do Corte</span>
+              <span>
+                {pctDone}% ({machineState.jobLineCurrent}/{machineState.jobLineTotal})
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full surface-elevated overflow-hidden">
+              <div className="h-full bg-[var(--accent)] transition-all" style={{ width: `${pctDone}%` }} />
+            </div>
+            <div className="grid grid-cols-2 gap-2 pt-1 font-mono text-[10px]">
+              <div className="flex items-center justify-between p-1.5 rounded border border-hairline">
+                <span>Vel. {machineState.feedOverridePct}%</span>
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void grblController.adjustFeedOverride(-10)}
+                    className="px-1.5 rounded surface-elevated"
+                  >
+                    -
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void grblController.adjustFeedOverride(10)}
+                    className="px-1.5 rounded surface-elevated"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center justify-between p-1.5 rounded border border-hairline">
+                <span>Pot. {machineState.powerOverridePct}%</span>
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void grblController.adjustPowerOverride(-10)}
+                    className="px-1.5 rounded surface-elevated"
+                  >
+                    -
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void grblController.adjustPowerOverride(10)}
+                    className="px-1.5 rounded surface-elevated"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Remote Cutting Station & Fire-and-Forget Remote Job Queue */}
+      <div className="pt-2 border-t border-hairline space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold text-emerald-300 flex items-center gap-1.5">
+            <UploadCloud className="w-3.5 h-3.5" />
+            Corte Remoto & App iPhone
+          </span>
+          <button
+            type="button"
+            onClick={onOpenIphoneModal}
+            className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-[10px] font-medium text-emerald-200 flex items-center gap-1"
+          >
+            <Smartphone className="w-3 h-3" />
+            QR iPhone
+          </button>
+        </div>
+
+        {!isSignedIn ? (
+          <div className="p-2.5 rounded-lg border border-hairline surface-elevated space-y-2">
+            <p className="text-[11px] text-muted leading-snug">
+              Faça login na sua conta para transformar este PC em uma estação de corte remota, enviar projetos de
+              outro computador e acompanhar o progresso no iPhone.
+            </p>
+            <button
+              type="button"
+              onClick={onOpenAccountModal}
+              className="w-full py-1.5 rounded-md btn-accent font-semibold text-[11px]"
+            >
+              Entrar na Conta para Ativar Corte Remoto
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {/* Host Station Registration (This PC) */}
+            <div
+              className={`p-2.5 rounded-lg border space-y-2 ${
+                hostStationEnabled
+                  ? 'border-emerald-500/50 bg-emerald-500/10'
+                  : 'border-hairline surface-elevated'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                      hostStationEnabled && machineState.connected
+                        ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                        : hostStationEnabled
+                          ? 'bg-amber-400 animate-pulse'
+                          : 'bg-slate-600'
+                    }`}
+                  />
+                  <span className="font-semibold text-[11px] truncate">
+                    Modo Estação (Receber Cortes)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onToggleHostStation(!hostStationEnabled)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                    hostStationEnabled
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'border border-hairline text-muted hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {hostStationEnabled ? 'ATIVO' : 'ATIVAR'}
+                </button>
+              </div>
+
+              <input
+                type="text"
+                value={stationName}
+                onChange={(e) => onChangeStationName(e.target.value)}
+                placeholder="Nome desta estação (ex: PC Oficina Laser)"
+                className="w-full px-2 py-1 rounded border border-hairline surface-panel text-[11px]"
+              />
+
+              <div className="text-[10px] text-muted leading-snug">
+                {hostStationEnabled
+                  ? machineState.connected
+                    ? 'Online! Este PC executará automaticamente arquivos enviados de outros computadores, mesmo depois que você fechar o outro PC.'
+                    : 'Conecte a máquina (USB ou GRBL Virtual) para executar cortes recebidos remotamente.'
+                  : 'Ative no computador ligado à máquina laser para receber trabalhos de qualquer outro PC da sua conta.'}
+              </div>
+            </div>
+
+            {/* Online Stations List & Send Remote Cut */}
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted flex items-center justify-between">
+                <span>Estações na Sua Conta ({remoteStations.length})</span>
+              </div>
+
+              {remoteStations.length === 0 ? (
+                <div className="p-2 rounded border border-hairline surface-elevated text-[10px] text-muted">
+                  Nenhuma estação ativa encontrada. Ative o Modo Estação no PC conectado à máquina.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {remoteStations.map((st) => {
+                    const isFresh = Date.now() - new Date(st.updatedAt).getTime() < 90_000;
+                    const isReady = st.connected && st.acceptingRemoteJobs && isFresh;
+                    const isThisPc = st.id === stationId;
+                    return (
+                      <div
+                        key={st.id}
+                        className="p-2 rounded-lg border border-hairline surface-elevated space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                isReady
+                                  ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                                  : st.connected && isFresh
+                                    ? 'bg-amber-400'
+                                    : 'bg-slate-600'
+                              }`}
+                            />
+                            <span className="font-semibold text-[11px] truncate">
+                              {st.stationName}
+                              {isThisPc ? ' (Este PC)' : ''}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[10px] text-muted shrink-0">
+                            {isReady ? st.machineStatus : 'Offline'}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-muted truncate">
+                          {st.machineName} · {st.laserPowerWatts}W
+                          {st.activeProjectName ? ` · Cortando: ${st.activeProjectName} (${st.progressPct}%)` : ''}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!isReady || dispatchingStationId === st.id || gcodeProgram.lines.length === 0}
+                          onClick={async () => {
+                            setDispatchFeedback(null);
+                            setDispatchingStationId(st.id);
+                            try {
+                              await onDispatchRemoteJob(st);
+                              setDispatchFeedback(
+                                `Corte enviado para "${st.stationName}"! Você já pode sair deste PC — o corte continuará na estação e seu iPhone será avisado ao concluir.`
+                              );
+                            } catch (err) {
+                              setDispatchFeedback(
+                                err instanceof Error ? err.message : 'Erro ao enviar corte remoto.'
+                              );
+                            } finally {
+                              setDispatchingStationId(null);
+                            }
+                          }}
+                          className="w-full py-1.5 px-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
+                        >
+                          <Radio className="w-3 h-3" />
+                          {dispatchingStationId === st.id
+                            ? 'Enviando G-Code...'
+                            : `Enviar Projeto p/ ${st.stationName}`}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {dispatchFeedback && (
+                <div className="p-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-200 leading-snug">
+                  {dispatchFeedback}
+                </div>
+              )}
+            </div>
+
+            {/* Active / Recent Remote Queue */}
+            {remoteJobs.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+                  Fila Remota Recente
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                  {remoteJobs.slice(0, 6).map((job) => {
+                    const isActive =
+                      job.status === 'queued' || job.status === 'running' || job.status === 'paused';
+                    return (
+                      <div
+                        key={job.id}
+                        className="p-2 rounded border border-hairline surface-panel space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="font-medium text-[11px] truncate">{job.projectName}</span>
+                          <span
+                            className={`text-[10px] font-mono font-semibold shrink-0 ${
+                              job.status === 'completed'
+                                ? 'text-emerald-400'
+                                : job.status === 'running'
+                                  ? 'text-cyan-300'
+                                  : job.status === 'paused'
+                                    ? 'text-amber-300'
+                                    : job.status === 'failed'
+                                      ? 'text-red-400'
+                                      : 'text-muted'
+                            }`}
+                          >
+                            {job.status === 'running'
+                              ? `${job.progressPct}%`
+                              : job.status === 'queued'
+                                ? 'Na fila'
+                                : job.status === 'paused'
+                                  ? `Pausado ${job.progressPct}%`
+                                  : job.status === 'completed'
+                                    ? 'Concluído'
+                                    : job.status === 'failed'
+                                      ? 'Erro'
+                                      : 'Cancelado'}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-muted truncate">
+                          Destino: {job.targetStationName} · {job.currentLine}/{job.totalLines} lin
+                        </div>
+                        {isActive && (
+                          <div className="space-y-1 pt-0.5">
+                            <div className="w-full h-1 rounded-full surface-elevated overflow-hidden">
+                              <div
+                                className="h-full bg-emerald-400 transition-all"
+                                style={{ width: `${job.progressPct}%` }}
+                              />
+                            </div>
+                            <div className="flex gap-1">
+                              {job.status !== 'queued' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void onSendRemoteJobCommand(
+                                      job.id,
+                                      job.status === 'paused' ? 'resume' : 'pause'
+                                    )
+                                  }
+                                  className="flex-1 py-0.5 rounded border border-amber-500/40 text-amber-300 text-[10px] font-medium flex items-center justify-center gap-1"
+                                >
+                                  {job.status === 'paused' ? (
+                                    <>
+                                      <Play className="w-2.5 h-2.5" /> Retomar
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Pause className="w-2.5 h-2.5" /> Pausar
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void onSendRemoteJobCommand(job.id, 'cancel')}
+                                className="flex-1 py-0.5 rounded border border-red-500/40 text-red-300 text-[10px] font-medium flex items-center justify-center gap-1"
+                              >
+                                <Square className="w-2.5 h-2.5" /> Cancelar
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* GRBL Console + Portuguese Alarm Translator */}
+      <div className="pt-2 border-t border-hairline space-y-1.5">
+        <div className="flex items-center justify-between text-[11px] text-muted">
+          <span className="flex items-center gap-1.5 font-medium">
+            <Terminal className="w-3.5 h-3.5" /> Console GRBL
+          </span>
+          <div className="flex gap-1.5 font-mono text-[10px]">
+            <button
+              type="button"
+              disabled={!machineState.connected}
+              onClick={() => void grblController.sendCommand('$$')}
+              className="hover:text-[var(--accent)] disabled:opacity-40"
+            >
+              $$
+            </button>
+            <button
+              type="button"
+              disabled={!machineState.connected}
+              onClick={() => void grblController.sendCommand('$X')}
+              className="hover:text-[var(--accent)] disabled:opacity-40"
+            >
+              $X
+            </button>
+            <button
+              type="button"
+              disabled={!machineState.connected}
+              onClick={() => void grblController.sendCommand('$32=1')}
+              className="hover:text-[var(--accent)] disabled:opacity-40"
+            >
+              $32=1
+            </button>
+          </div>
+        </div>
+
+        <div className="h-32 overflow-y-auto p-2 rounded-md border border-hairline bg-[var(--bg-canvas)] font-mono text-[10px] space-y-1">
+          {consoleLogs.length === 0 ? (
+            <div className="text-subtle">Conecte via USB Web Serial ou GRBL Virtual para enviar comandos.</div>
+          ) : (
+            consoleLogs.slice(-40).map((log) => (
+              <div key={log.id} className="leading-snug">
+                <span className="text-subtle mr-1.5">{log.timestamp}</span>
+                <span
+                  className={
+                    log.direction === 'tx'
+                      ? 'text-[var(--accent)]'
+                      : log.direction === 'err'
+                      ? 'text-[var(--danger)]'
+                      : log.direction === 'sys'
+                      ? 'text-[var(--info)]'
+                      : 'text-[var(--text-primary)]'
+                  }
+                >
+                  {log.direction === 'tx' ? '> ' : ''}
+                  {log.text}
+                </span>
+                {log.translation && (
+                  <div className="text-[var(--warning)] pl-4">↳ {log.translation}</div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+
+        <form onSubmit={handleSendManual} className="flex gap-1.5">
+          <input
+            type="text"
+            value={cmdInput}
+            onChange={(e) => setCmdInput(e.target.value)}
+            disabled={!machineState.connected}
+            placeholder="Comando G-Code (ex: $$, G0 X10 Y10)"
+            className="flex-1 px-2 py-1 rounded border border-hairline surface-elevated font-mono text-[11px] disabled:opacity-40"
+          />
+          <button
+            type="submit"
+            disabled={!machineState.connected || !cmdInput.trim()}
+            className="px-2.5 py-1 rounded btn-accent disabled:opacity-40"
+          >
+            <Send className="w-3 h-3" />
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+};

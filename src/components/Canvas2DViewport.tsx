@@ -1,0 +1,1641 @@
+import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import {
+  Crosshair,
+  Hand,
+  Lasso,
+  LayoutGrid,
+  Maximize2,
+  MousePointer2,
+  Plus,
+  Redo2,
+  Undo2,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import {
+  CadPanel,
+  CadTextElement,
+  CameraOverlayConfig,
+  CutLayerConfig,
+  DrawToolMode,
+  GrblMachineState,
+  LayerRole,
+  MachineProfile,
+  Point2D,
+  SheetConfig,
+  ThemeId,
+  ValidationIssue,
+} from '../types/cad';
+import { buildTextElementPaths } from '../engine/vectorFont';
+import { listOpenCutEndpoints, pointInPolygon } from '../engine/vectorRepair';
+import {
+  buildCenterArcPoints,
+  buildThreePointArcPoints,
+  createDrawnPathPanel,
+  createEllipsePanel,
+  createRectanglePanel,
+} from '../engine/cadToolsEngine';
+
+export interface Canvas2DHandle {
+  fitToContent: () => void;
+  focusPoint: (pt: Point2D) => void;
+  zoomIn: () => void;
+  zoomOut: () => void;
+  setToolMode: (mode: DrawToolMode) => void;
+  activateLassoMode: (focusPt?: Point2D) => void;
+  capturePngBase64: () => string | null;
+  captureDataUrl: () => string | null;
+}
+
+type HandleCorner = 'nw' | 'ne' | 'sw' | 'se';
+
+interface Canvas2DViewportProps {
+  panels: CadPanel[];
+  allPanelsCountBySheet: number[];
+  textElements: CadTextElement[];
+  layers: CutLayerConfig[];
+  machine: MachineProfile;
+  sheetConfig: SheetConfig;
+  activeSheetIndex: number;
+  sheetCount: number;
+  onSelectSheet: (idx: number) => void;
+  onAddSheet: () => void;
+  onRepackSheets: () => void;
+  issues: ValidationIssue[];
+  focusedIssueId: string | null;
+  lightweightMode: boolean;
+  theme: ThemeId;
+  machineState: GrblMachineState;
+  showPanelLabels?: boolean;
+  selectedPanelId?: string | null;
+  selectedPanelIds?: string[];
+  selectedTextId?: string | null;
+  onSelectPanel?: (panelId: string | null, additive?: boolean) => void;
+  onSelectText?: (textId: string | null) => void;
+  onMovePanel?: (panelId: string, nextX: number, nextY: number) => void;
+  onMovePanelsMulti?: (moves: Array<{ id: string; nextX: number; nextY: number }>) => void;
+  onResizePanel?: (panelId: string, nextX: number, nextY: number, nextW: number, nextH: number) => void;
+  onUpdateText?: (textId: string, patch: Partial<CadTextElement>) => void;
+  cameraOverlay?: CameraOverlayConfig;
+  cameraVideoElement?: HTMLVideoElement | null;
+  cameraUrlImageElement?: HTMLImageElement | null;
+  onLassoWeld?: (lassoPolygonMm: Point2D[]) => void;
+  canUndo?: boolean;
+  onUndo?: () => void;
+  canRedo?: boolean;
+  onRedo?: () => void;
+  onBeginTransform?: () => void;
+  drawRole?: LayerRole;
+  onToolModeChange?: (mode: DrawToolMode) => void;
+  onAddDrawnPanel?: (panel: CadPanel) => void;
+}
+
+type DragAction =
+  | { kind: 'none' }
+  | { kind: 'pan'; sx: number; sy: number; ox: number; oy: number }
+  | { kind: 'move-text'; id: string; startMm: Point2D; origX: number; origY: number }
+  | {
+      kind: 'resize-text';
+      id: string;
+      corner: HandleCorner;
+      startMm: Point2D;
+      origX: number;
+      origY: number;
+      origW: number;
+      origH: number;
+    }
+  | { kind: 'move-panel'; id: string; startMm: Point2D; origX: number; origY: number }
+  | {
+      kind: 'move-panels-multi';
+      startMm: Point2D;
+      origins: Array<{ id: string; origX: number; origY: number }>;
+    }
+  | {
+      kind: 'resize-panel';
+      id: string;
+      corner: HandleCorner;
+      startMm: Point2D;
+      origX: number;
+      origY: number;
+      origW: number;
+      origH: number;
+    }
+  | { kind: 'lasso'; points: Point2D[] }
+  | { kind: 'draw-box'; shape: 'rect' | 'ellipse'; startMm: Point2D; endMm: Point2D }
+  | { kind: 'draw-pencil'; points: Point2D[] };
+
+export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps>(
+  function Canvas2DViewport(
+    {
+      panels,
+      allPanelsCountBySheet,
+      textElements,
+      layers,
+      machine,
+      sheetConfig,
+      activeSheetIndex,
+      sheetCount,
+      onSelectSheet,
+      onAddSheet,
+      onRepackSheets,
+      issues,
+      focusedIssueId,
+      lightweightMode,
+      theme,
+      machineState,
+      showPanelLabels = true,
+      selectedPanelId,
+      selectedPanelIds,
+      selectedTextId,
+      onSelectPanel,
+      onSelectText,
+      onMovePanel,
+      onMovePanelsMulti,
+      onResizePanel,
+      onUpdateText,
+      cameraOverlay,
+      cameraVideoElement,
+      cameraUrlImageElement,
+      onLassoWeld,
+      canUndo,
+      onUndo,
+      canRedo,
+      onRedo,
+      onBeginTransform,
+      drawRole = 'cut',
+      onToolModeChange,
+      onAddDrawnPanel,
+    },
+    ref
+  ) {
+    const containerRef = useRef<HTMLDivElement>(null);
+    const canvasRef = useRef<HTMLCanvasElement>(null);
+    const snapshotImgRef = useRef<HTMLImageElement | null>(null);
+    const [snapshotTick, setSnapshotTick] = useState(0);
+
+    const [toolMode, setToolModeState] = useState<DrawToolMode>('edit');
+    const setToolMode = (next: DrawToolMode) => {
+      setToolModeState(next);
+      onToolModeChange?.(next);
+      if (next !== 'lasso') setLassoPreviewPts([]);
+      if (next !== 'pen' && next !== 'arc-3pt' && next !== 'arc-center') {
+        setDraftPoints([]);
+      }
+      setDraftBox(null);
+      setPencilPreviewPts([]);
+    };
+
+    const [spacePanActive, setSpacePanActive] = useState(false);
+    const [lassoPreviewPts, setLassoPreviewPts] = useState<Point2D[]>([]);
+    const [draftBox, setDraftBox] = useState<{ shape: 'rect' | 'ellipse'; start: Point2D; end: Point2D } | null>(null);
+    const [draftPoints, setDraftPoints] = useState<Point2D[]>([]);
+    const [pencilPreviewPts, setPencilPreviewPts] = useState<Point2D[]>([]);
+    const [view, setView] = useState({ scale: 1.25, offsetX: 50, offsetY: 42 });
+    const [cursorMm, setCursorMm] = useState<Point2D | null>(null);
+    const dragRef = useRef<DragAction>({ kind: 'none' });
+
+    const effectiveSelectedIds = useMemo(() => {
+      if (selectedPanelIds && selectedPanelIds.length > 0) return selectedPanelIds;
+      return selectedPanelId ? [selectedPanelId] : [];
+    }, [selectedPanelIds, selectedPanelId]);
+    const selectedIdSet = useMemo(() => new Set(effectiveSelectedIds), [effectiveSelectedIds]);
+
+    const openEndpoints = useMemo(() => listOpenCutEndpoints(panels), [panels]);
+
+    const finishPenPath = (closed = false) => {
+      if (draftPoints.length >= 2) {
+        const panel = createDrawnPathPanel(
+          draftPoints,
+          closed,
+          closed ? 'Polígono Caneta' : 'Caminho Caneta',
+          activeSheetIndex,
+          drawRole
+        );
+        if (panel) onAddDrawnPanel?.(panel);
+      }
+      setDraftPoints([]);
+      setToolMode('edit');
+    };
+
+    useEffect(() => {
+      const isEditable = (el: EventTarget | null) => {
+        if (!(el instanceof HTMLElement)) return false;
+        const tag = el.tagName;
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+      };
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape' && toolMode !== 'edit') {
+          setToolMode('edit');
+          dragRef.current = { kind: 'none' };
+        } else if (ev.key === 'Enter' && toolMode === 'pen' && draftPoints.length >= 2) {
+          ev.preventDefault();
+          finishPenPath(false);
+        } else if (ev.code === 'Space' && !ev.repeat && !isEditable(ev.target)) {
+          setSpacePanActive(true);
+        }
+      };
+      const onKeyUp = (ev: KeyboardEvent) => {
+        if (ev.code === 'Space') {
+          setSpacePanActive(false);
+        }
+      };
+      const onBlur = () => setSpacePanActive(false);
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onKeyUp);
+      window.addEventListener('blur', onBlur);
+      return () => {
+        window.removeEventListener('keydown', onKeyDown);
+        window.removeEventListener('keyup', onKeyUp);
+        window.removeEventListener('blur', onBlur);
+      };
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [toolMode, draftPoints, drawRole, activeSheetIndex]);
+
+    useEffect(() => {
+      const dataUrl = cameraOverlay?.snapshotDataUrl;
+      if (!dataUrl) {
+        snapshotImgRef.current = null;
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        snapshotImgRef.current = img;
+        setSnapshotTick((t) => t + 1);
+      };
+      img.src = dataUrl;
+    }, [cameraOverlay?.snapshotDataUrl]);
+
+    const activeTexts = textElements.filter((t) => t.sheetIndex === activeSheetIndex && t.enabled);
+
+    const fitToContent = () => {
+      const container = containerRef.current;
+      if (!container) return;
+      const cw = container.clientWidth;
+      const ch = container.clientHeight;
+      if (cw < 40 || ch < 40) return;
+
+      const targetW = Math.max(sheetConfig.widthMm, 120);
+      const targetH = Math.max(sheetConfig.heightMm, 120);
+
+      const usableW = cw - 78;
+      const usableH = ch - 82;
+      const scale = Math.max(0.25, Math.min(6, Math.min(usableW / targetW, usableH / targetH)));
+      const offsetX = 44 + Math.max(0, (usableW - targetW * scale) * 0.3);
+      const offsetY = 38 + Math.max(0, (usableH - targetH * scale) * 0.3);
+      setView({ scale, offsetX, offsetY });
+    };
+
+    const focusPoint = (pt: Point2D) => {
+      const container = containerRef.current;
+      if (!container) return;
+      const cw = container.clientWidth;
+      const ch = container.clientHeight;
+      const targetScale = Math.max(view.scale, 3.0);
+      setView({
+        scale: targetScale,
+        offsetX: cw / 2 - pt.x * targetScale,
+        offsetY: ch / 2 - pt.y * targetScale,
+      });
+    };
+
+    const zoomByFactor = (factor: number, anchorX?: number, anchorY?: number) => {
+      const container = containerRef.current;
+      const cx = anchorX ?? (container ? container.clientWidth / 2 : 300);
+      const cy = anchorY ?? (container ? container.clientHeight / 2 : 220);
+      setView((prev) => {
+        const nextScale = Math.max(0.2, Math.min(16, prev.scale * factor));
+        const ratio = nextScale / prev.scale;
+        return {
+          scale: nextScale,
+          offsetX: cx - (cx - prev.offsetX) * ratio,
+          offsetY: cy - (cy - prev.offsetY) * ratio,
+        };
+      });
+    };
+
+    // Native non-passive wheel listener on canvas so scroll-zoom never gets blocked or scrolls the page
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const onNativeWheel = (e: WheelEvent) => {
+        e.preventDefault();
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const factor = e.deltaY < 0 ? 1.14 : 1 / 1.14;
+        zoomByFactor(factor, mx, my);
+      };
+      canvas.addEventListener('wheel', onNativeWheel, { passive: false });
+      return () => canvas.removeEventListener('wheel', onNativeWheel);
+    }, []);
+
+    useImperativeHandle(ref, () => ({
+      fitToContent,
+      focusPoint,
+      zoomIn: () => zoomByFactor(1.22),
+      zoomOut: () => zoomByFactor(1 / 1.22),
+      setToolMode: (mode) => {
+        setToolMode(mode);
+      },
+      activateLassoMode: (pt?: Point2D) => {
+        setToolMode('lasso');
+        if (pt) focusPoint(pt);
+      },
+      capturePngBase64: () => {
+        const canvas = canvasRef.current;
+        if (!canvas) return null;
+        try {
+          const url = canvas.toDataURL('image/png');
+          return url.split(',')[1] ?? null;
+        } catch {
+          return null;
+        }
+      },
+      captureDataUrl: () => {
+        const canvas = canvasRef.current;
+        if (!canvas) return null;
+        try {
+          return canvas.toDataURL('image/png');
+        } catch {
+          return null;
+        }
+      },
+    }));
+
+    useEffect(() => {
+      fitToContent();
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [sheetConfig.widthMm, sheetConfig.heightMm, activeSheetIndex]);
+
+    useEffect(() => {
+      if (!focusedIssueId) return;
+      const found = issues.find((i) => i.id === focusedIssueId);
+      if (found?.locationMm) {
+        focusPoint(found.locationMm);
+      }
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [focusedIssueId]);
+
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      const container = containerRef.current;
+      if (!canvas || !container) return;
+
+      const draw = () => {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = container.clientWidth;
+        const h = container.clientHeight;
+        if (w <= 0 || h <= 0) return;
+
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        const styles = getComputedStyle(document.documentElement);
+        const bgCanvas = styles.getPropertyValue('--bg-canvas').trim() || '#080c13';
+        const bedFill = styles.getPropertyValue('--bed-fill').trim() || '#0f1520';
+        const bedBorder = styles.getPropertyValue('--bed-border').trim() || '#334155';
+        const gridMinor = styles.getPropertyValue('--grid-minor').trim() || 'rgba(148,163,184,0.08)';
+        const gridMajor = styles.getPropertyValue('--grid-major').trim() || 'rgba(148,163,184,0.2)';
+        const textMuted = styles.getPropertyValue('--text-muted').trim() || '#64748b';
+        const accent = styles.getPropertyValue('--accent').trim() || '#f97316';
+
+        ctx.fillStyle = bgCanvas;
+        ctx.fillRect(0, 0, w, h);
+
+        const toScreenX = (mm: number) => view.offsetX + mm * view.scale;
+        const toScreenY = (mm: number) => view.offsetY + mm * view.scale;
+
+        const bx = toScreenX(0);
+        const by = toScreenY(0);
+
+        // 1. Physical Machine Bed area (e.g. 460 x 460 mm)
+        const bedW = machine.bedWidthMm * view.scale;
+        const bedH = machine.bedHeightMm * view.scale;
+        ctx.fillStyle = bedFill;
+        ctx.fillRect(bx, by, bedW, bedH);
+
+        // 2. Active Cutting Sheet boundary (e.g. 400 x 400 mm default)
+        const sw = sheetConfig.widthMm * view.scale;
+        const sh = sheetConfig.heightMm * view.scale;
+        ctx.fillStyle = theme === 'drafting-light' ? 'rgba(249, 115, 22, 0.04)' : 'rgba(249, 115, 22, 0.045)';
+        ctx.fillRect(bx, by, sw, sh);
+
+        // 2b. Calibrated Live Webcam / Snapshot Bed Overlay underneath grid & vector paths
+        if (cameraOverlay?.enabled) {
+          let sourceEl: HTMLVideoElement | HTMLImageElement | null = null;
+          let natW = 0;
+          let natH = 0;
+
+          if (
+            cameraOverlay.sourceType === 'snapshot' &&
+            snapshotImgRef.current &&
+            snapshotImgRef.current.complete &&
+            snapshotImgRef.current.naturalWidth > 0
+          ) {
+            sourceEl = snapshotImgRef.current;
+            natW = snapshotImgRef.current.naturalWidth;
+            natH = snapshotImgRef.current.naturalHeight;
+          } else if (
+            cameraOverlay.sourceType === 'webcam' &&
+            cameraVideoElement &&
+            cameraVideoElement.readyState >= 2 &&
+            cameraVideoElement.videoWidth > 0
+          ) {
+            sourceEl = cameraVideoElement;
+            natW = cameraVideoElement.videoWidth;
+            natH = cameraVideoElement.videoHeight;
+          } else if (
+            cameraOverlay.sourceType === 'url' &&
+            cameraUrlImageElement &&
+            cameraUrlImageElement.complete &&
+            cameraUrlImageElement.naturalWidth > 0
+          ) {
+            sourceEl = cameraUrlImageElement;
+            natW = cameraUrlImageElement.naturalWidth;
+            natH = cameraUrlImageElement.naturalHeight;
+          }
+
+          if (sourceEl && natW > 0 && natH > 0) {
+            const targetW = cameraOverlay.fitToSheet ? sw : bedW;
+            const targetH = cameraOverlay.fitToSheet ? sh : bedH;
+            const cx = bx + targetW / 2 + cameraOverlay.offsetXMm * view.scale;
+            const cy = by + targetH / 2 + cameraOverlay.offsetYMm * view.scale;
+
+            const aspect = natW / natH;
+            let drawW = targetW;
+            let drawH = targetW / aspect;
+            if (drawH < targetH) {
+              drawH = targetH;
+              drawW = targetH * aspect;
+            }
+            drawW *= cameraOverlay.scale;
+            drawH *= cameraOverlay.scale;
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(bx, by, Math.max(sw, bedW), Math.max(sh, bedH));
+            ctx.clip();
+            ctx.globalAlpha = Math.max(0.08, Math.min(1, cameraOverlay.opacity));
+            ctx.translate(cx, cy);
+            ctx.rotate((cameraOverlay.rotationDeg * Math.PI) / 180);
+            ctx.scale(cameraOverlay.flipX ? -1 : 1, cameraOverlay.flipY ? -1 : 1);
+            try {
+              ctx.drawImage(sourceEl, -drawW / 2, -drawH / 2, drawW, drawH);
+            } catch {
+              // ignore transient video frame decode issues
+            }
+            ctx.restore();
+          }
+        }
+
+        // Millimeter Grid
+        const gridMaxW = Math.max(machine.bedWidthMm, sheetConfig.widthMm);
+        const gridMaxH = Math.max(machine.bedHeightMm, sheetConfig.heightMm);
+        const minorStep = view.scale > 2.2 ? 5 : 10;
+        const majorStep = 50;
+
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = gridMinor;
+        ctx.beginPath();
+        for (let x = 0; x <= gridMaxW; x += minorStep) {
+          const sx = Math.round(toScreenX(x)) + 0.5;
+          ctx.moveTo(sx, by);
+          ctx.lineTo(sx, by + gridMaxH * view.scale);
+        }
+        for (let y = 0; y <= gridMaxH; y += minorStep) {
+          const sy = Math.round(toScreenY(y)) + 0.5;
+          ctx.moveTo(bx, sy);
+          ctx.lineTo(bx + gridMaxW * view.scale, sy);
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = gridMajor;
+        ctx.beginPath();
+        for (let x = 0; x <= gridMaxW; x += majorStep) {
+          const sx = Math.round(toScreenX(x)) + 0.5;
+          ctx.moveTo(sx, by);
+          ctx.lineTo(sx, by + gridMaxH * view.scale);
+        }
+        for (let y = 0; y <= gridMaxH; y += majorStep) {
+          const sy = Math.round(toScreenY(y)) + 0.5;
+          ctx.moveTo(bx, sy);
+          ctx.lineTo(bx + gridMaxW * view.scale, sy);
+        }
+        ctx.stroke();
+
+        // Physical Machine Bed outer dashed border
+        ctx.strokeStyle = bedBorder;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(bx, by, bedW, bedH);
+        ctx.setLineDash([]);
+
+        // Active Material Sheet solid highlighted border
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.6;
+        ctx.strokeRect(bx, by, sw, sh);
+
+        ctx.fillStyle = accent;
+        ctx.font = '10px "JetBrains Mono", monospace';
+        ctx.fillText(
+          `Chapa ${activeSheetIndex + 1}: ${sheetConfig.widthMm}×${sheetConfig.heightMm} mm`,
+          bx + 6,
+          by + sh - 6
+        );
+
+        ctx.fillStyle = textMuted;
+        ctx.font = '10px "JetBrains Mono", monospace';
+        ctx.fillText(
+          `Mesa ${machine.name}: ${machine.bedWidthMm}×${machine.bedHeightMm} mm`,
+          bx + 6,
+          by + bedH + 14
+        );
+
+        // Layer lookup
+        const layerMap = new Map(layers.map((l) => [l.id, l]));
+
+        const drawHandles = (rx: number, ry: number, rw: number, rh: number, color: string) => {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([4, 3]);
+          ctx.strokeRect(rx, ry, rw, rh);
+          ctx.setLineDash([]);
+          const size = 7;
+          const corners = [
+            [rx, ry],
+            [rx + rw, ry],
+            [rx, ry + rh],
+            [rx + rw, ry + rh],
+          ];
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.5;
+          for (const [cx, cy] of corners) {
+            ctx.fillRect(cx - size / 2, cy - size / 2, size, size);
+            ctx.strokeRect(cx - size / 2, cy - size / 2, size, size);
+          }
+        };
+
+        // 3. Render Panels and Vector Paths on active sheet
+        for (const panel of panels) {
+          if (panel.hidden) continue;
+          const isSelected = selectedIdSet.has(panel.id);
+          const px = toScreenX(panel.nestedX);
+          const py = toScreenY(panel.nestedY);
+          const pw = panel.widthMm * view.scale;
+          const ph = panel.heightMm * view.scale;
+
+          if (isSelected) {
+            ctx.fillStyle = 'rgba(249, 115, 22, 0.07)';
+            ctx.fillRect(px, py, pw, ph);
+          }
+
+          for (const path of panel.paths) {
+            if (path.ignored) continue;
+            const layer = layerMap.get(path.layerId);
+            if (layer && !layer.visible) continue;
+            const pts = path.points;
+            if (pts.length < 2) continue;
+
+            const stride = lightweightMode && pts.length > 60 ? Math.ceil(pts.length / 45) : 1;
+            ctx.beginPath();
+            for (let i = 0; i < pts.length; i += stride) {
+              const sx = toScreenX(panel.nestedX + pts[i].x);
+              const sy = toScreenY(panel.nestedY + pts[i].y);
+              if (i === 0) ctx.moveTo(sx, sy);
+              else ctx.lineTo(sx, sy);
+            }
+            if (stride > 1) {
+              const last = pts[pts.length - 1];
+              ctx.lineTo(toScreenX(panel.nestedX + last.x), toScreenY(panel.nestedY + last.y));
+            }
+            if (path.closed) ctx.closePath();
+
+            const strokeColor =
+              layer?.color ||
+              (path.role === 'cut' ? '#ef4444' : path.role === 'engrave' ? '#3b82f6' : '#10b981');
+            ctx.strokeStyle = layer && !layer.enabled ? textMuted : strokeColor;
+            ctx.lineWidth = path.role === 'cut' ? 1.5 : 1.15;
+            if (path.role === 'score') ctx.setLineDash([4, 3]);
+            else ctx.setLineDash([]);
+            ctx.stroke();
+          }
+
+          ctx.setLineDash([]);
+          if (showPanelLabels && view.scale >= 0.65 && pw >= 26) {
+            ctx.fillStyle = isSelected ? accent : textMuted;
+            ctx.font = '10px "JetBrains Mono", monospace';
+            const fullText = `${panel.label} (${panel.widthMm.toFixed(0)}×${panel.heightMm.toFixed(0)})`;
+            const maxLabelW = Math.max(20, pw - 4);
+            let displayText = fullText;
+            if (ctx.measureText(displayText).width > maxLabelW) {
+              displayText = panel.label;
+            }
+            while (displayText.length > 3 && ctx.measureText(displayText + '…').width > maxLabelW) {
+              displayText = displayText.slice(0, -1);
+            }
+            if (displayText !== fullText && displayText !== panel.label) {
+              displayText = `${displayText}…`;
+            }
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(px, py - 15, pw, 15);
+            ctx.clip();
+            ctx.fillText(displayText, px + 2, py - 4);
+            ctx.restore();
+          }
+
+          if (isSelected && toolMode === 'edit' && effectiveSelectedIds.length === 1) {
+            drawHandles(px, py, pw, ph, panel.locked ? '#94a3b8' : accent);
+          } else if (isSelected && toolMode === 'edit') {
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1.2;
+            ctx.strokeRect(px, py, pw, ph);
+          }
+        }
+
+        // 3b. Multi-selection dashed blue bounding box (matches video)
+        if (effectiveSelectedIds.length > 1 && toolMode === 'edit') {
+          const selList = panels.filter((p) => !p.hidden && selectedIdSet.has(p.id));
+          if (selList.length > 1) {
+            const minX = Math.min(...selList.map((p) => p.nestedX));
+            const minY = Math.min(...selList.map((p) => p.nestedY));
+            const maxX = Math.max(...selList.map((p) => p.nestedX + p.widthMm));
+            const maxY = Math.max(...selList.map((p) => p.nestedY + p.heightMm));
+            ctx.save();
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([6, 4]);
+            ctx.strokeRect(
+              toScreenX(minX) - 3,
+              toScreenY(minY) - 3,
+              (maxX - minX) * view.scale + 6,
+              (maxY - minY) * view.scale + 6
+            );
+            ctx.restore();
+          }
+        }
+
+        // 4. Render Manual Text Elements (vector paths + interactive bounding box)
+        for (const txt of activeTexts) {
+          const tPaths = buildTextElementPaths(txt);
+          const strokeColor =
+            txt.role === 'cut' ? '#ef4444' : txt.role === 'engrave' ? '#3b82f6' : '#10b981';
+
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = txt.role === 'cut' ? 1.6 : 1.3;
+          ctx.setLineDash(txt.role === 'score' ? [3, 2] : []);
+
+          for (const tp of tPaths) {
+            if (tp.points.length < 2) continue;
+            ctx.beginPath();
+            tp.points.forEach((pt, idx) => {
+              const sx = toScreenX(pt.x);
+              const sy = toScreenY(pt.y);
+              if (idx === 0) ctx.moveTo(sx, sy);
+              else ctx.lineTo(sx, sy);
+            });
+            if (tp.closed) ctx.closePath();
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+
+          if (selectedTextId === txt.id && toolMode === 'edit') {
+            const tx = toScreenX(txt.x);
+            const ty = toScreenY(txt.y);
+            const tw = txt.widthMm * view.scale;
+            const th = txt.heightMm * view.scale;
+            ctx.fillStyle = 'rgba(59, 130, 246, 0.08)';
+            ctx.fillRect(tx, ty, tw, th);
+            drawHandles(tx, ty, tw, th, '#3b82f6');
+          }
+        }
+
+        // 5. Validation Issue Markers (only for active sheet)
+        for (const issue of issues) {
+          if (!issue.locationMm) continue;
+          if (issue.sheetIndex !== undefined && issue.sheetIndex !== activeSheetIndex) continue;
+          const ix = toScreenX(issue.locationMm.x);
+          const iy = toScreenY(issue.locationMm.y);
+          const isFocused = focusedIssueId === issue.id;
+          const color = issue.severity === 'critical' ? '#ef4444' : '#f59e0b';
+
+          ctx.strokeStyle = color;
+          ctx.lineWidth = isFocused ? 2.5 : 1.5;
+          const r = isFocused ? 11 : 7;
+          ctx.beginPath();
+          ctx.arc(ix, iy, r, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(ix - r - 3, iy);
+          ctx.lineTo(ix + r + 3, iy);
+          ctx.moveTo(ix, iy - r - 3);
+          ctx.lineTo(ix, iy + r + 3);
+          ctx.stroke();
+        }
+
+        // 5b. Open Cut Vector Endpoints & Active Lasso Weld Selection Loop
+        if (openEndpoints.length > 0) {
+          const insidePts: Point2D[] = [];
+          for (const ep of openEndpoints) {
+            const sx = toScreenX(ep.worldPt.x);
+            const sy = toScreenY(ep.worldPt.y);
+            const isInside =
+              lassoPreviewPts.length >= 3 && pointInPolygon(ep.worldPt, lassoPreviewPts);
+            if (isInside) insidePts.push(ep.worldPt);
+
+            const radius = toolMode === 'lasso' ? (isInside ? 6.5 : 5) : 3.8;
+            ctx.beginPath();
+            ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+            ctx.fillStyle = isInside ? '#10b981' : '#f59e0b';
+            ctx.fill();
+            ctx.lineWidth = 1.6;
+            ctx.strokeStyle = isInside ? '#ecfdf5' : '#7c2d12';
+            ctx.stroke();
+          }
+
+          // Preview emerald connecting line between selected endpoints while drawing lasso
+          if (insidePts.length >= 2) {
+            ctx.save();
+            ctx.strokeStyle = '#10b981';
+            ctx.lineWidth = 1.8;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            for (let i = 0; i < insidePts.length; i++) {
+              const px = toScreenX(insidePts[i].x);
+              const py = toScreenY(insidePts[i].y);
+              if (i === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            }
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+
+        if (lassoPreviewPts.length >= 2) {
+          ctx.save();
+          ctx.beginPath();
+          lassoPreviewPts.forEach((pt, idx) => {
+            const sx = toScreenX(pt.x);
+            const sy = toScreenY(pt.y);
+            if (idx === 0) ctx.moveTo(sx, sy);
+            else ctx.lineTo(sx, sy);
+          });
+          ctx.closePath();
+          ctx.fillStyle = 'rgba(249, 115, 22, 0.16)';
+          ctx.fill();
+          ctx.strokeStyle = '#f97316';
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([6, 4]);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // 5c. Interactive Drawing Tool Live Previews (Rect, Ellipse, Arcs, Pen, Pencil)
+        if (draftBox) {
+          const x0 = Math.min(draftBox.start.x, draftBox.end.x);
+          const y0 = Math.min(draftBox.start.y, draftBox.end.y);
+          const bw = Math.abs(draftBox.end.x - draftBox.start.x);
+          const bh = Math.abs(draftBox.end.y - draftBox.start.y);
+          const sx = toScreenX(x0);
+          const sy = toScreenY(y0);
+          const sw = bw * view.scale;
+          const sh = bh * view.scale;
+          ctx.save();
+          ctx.strokeStyle = accent;
+          ctx.fillStyle = 'rgba(249, 115, 22, 0.12)';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 3]);
+          if (draftBox.shape === 'rect') {
+            ctx.fillRect(sx, sy, sw, sh);
+            ctx.strokeRect(sx, sy, sw, sh);
+          } else {
+            ctx.beginPath();
+            ctx.ellipse(sx + sw / 2, sy + sh / 2, Math.max(1, sw / 2), Math.max(1, sh / 2), 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+          ctx.fillStyle = accent;
+          ctx.font = '10px "JetBrains Mono", monospace';
+          ctx.fillText(`${bw.toFixed(1)} × ${bh.toFixed(1)} mm`, sx + 4, sy - 5);
+          ctx.restore();
+        }
+
+        if (draftPoints.length > 0 && (toolMode === 'pen' || toolMode === 'arc-3pt' || toolMode === 'arc-center')) {
+          ctx.save();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.6;
+          if (toolMode === 'pen') {
+            ctx.beginPath();
+            draftPoints.forEach((pt, idx) => {
+              const sx = toScreenX(pt.x);
+              const sy = toScreenY(pt.y);
+              if (idx === 0) ctx.moveTo(sx, sy);
+              else ctx.lineTo(sx, sy);
+            });
+            if (cursorMm) {
+              ctx.lineTo(toScreenX(cursorMm.x), toScreenY(cursorMm.y));
+            }
+            ctx.stroke();
+          } else if (toolMode === 'arc-3pt' && draftPoints.length === 2 && cursorMm) {
+            const arcPts = buildThreePointArcPoints(draftPoints[0], draftPoints[1], cursorMm);
+            ctx.beginPath();
+            arcPts.forEach((pt, idx) => {
+              if (idx === 0) ctx.moveTo(toScreenX(pt.x), toScreenY(pt.y));
+              else ctx.lineTo(toScreenX(pt.x), toScreenY(pt.y));
+            });
+            ctx.stroke();
+          } else if (toolMode === 'arc-center' && draftPoints.length === 2 && cursorMm) {
+            const arcPts = buildCenterArcPoints(draftPoints[0], draftPoints[1], cursorMm);
+            ctx.beginPath();
+            arcPts.forEach((pt, idx) => {
+              if (idx === 0) ctx.moveTo(toScreenX(pt.x), toScreenY(pt.y));
+              else ctx.lineTo(toScreenX(pt.x), toScreenY(pt.y));
+            });
+            ctx.stroke();
+          } else if (draftPoints.length === 1 && cursorMm) {
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(toScreenX(draftPoints[0].x), toScreenY(draftPoints[0].y));
+            ctx.lineTo(toScreenX(cursorMm.x), toScreenY(cursorMm.y));
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+          // Render anchor vertices
+          for (let i = 0; i < draftPoints.length; i++) {
+            const sx = toScreenX(draftPoints[i].x);
+            const sy = toScreenY(draftPoints[i].y);
+            ctx.beginPath();
+            ctx.arc(sx, sy, i === 0 ? 5 : 3.5, 0, Math.PI * 2);
+            ctx.fillStyle = i === 0 ? '#10b981' : '#ffffff';
+            ctx.fill();
+            ctx.strokeStyle = accent;
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        if (pencilPreviewPts.length >= 2) {
+          ctx.save();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          pencilPreviewPts.forEach((pt, idx) => {
+            if (idx === 0) ctx.moveTo(toScreenX(pt.x), toScreenY(pt.y));
+            else ctx.lineTo(toScreenX(pt.x), toScreenY(pt.y));
+          });
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // 6. Live Laser Head position crosshair if connected
+        if (machineState.connected) {
+          const hx = toScreenX(machineState.wpos.x);
+          const hy = toScreenY(machine.bedHeightMm - machineState.wpos.y);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(hx, hy, 8, 0, Math.PI * 2);
+          ctx.moveTo(hx - 14, hy);
+          ctx.lineTo(hx + 14, hy);
+          ctx.moveTo(hx, hy - 14);
+          ctx.lineTo(hx, hy + 14);
+          ctx.stroke();
+        }
+
+        // 7. Top & Left Millimeter Rulers
+        const rulerBg = styles.getPropertyValue('--bg-panel').trim() || '#131924';
+        const borderHairline = styles.getPropertyValue('--border-hairline').trim() || '#222b3b';
+        ctx.fillStyle = rulerBg;
+        ctx.fillRect(0, 0, w, 22);
+        ctx.fillRect(0, 0, 32, h);
+        ctx.strokeStyle = borderHairline;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, 22.5);
+        ctx.lineTo(w, 22.5);
+        ctx.moveTo(32.5, 0);
+        ctx.lineTo(32.5, h);
+        ctx.stroke();
+
+        ctx.fillStyle = textMuted;
+        ctx.font = '9px "JetBrains Mono", monospace';
+        const tickStep = view.scale > 2.2 ? 25 : 50;
+        for (let x = 0; x <= gridMaxW; x += tickStep) {
+          const sx = toScreenX(x);
+          if (sx > 34 && sx < w - 10) ctx.fillText(String(x), sx + 2, 14);
+        }
+        for (let y = 0; y <= gridMaxH; y += tickStep) {
+          const sy = toScreenY(y);
+          if (sy > 26 && sy < h - 8) ctx.fillText(String(y), 4, sy + 3);
+        }
+        ctx.fillText('mm', 8, 14);
+      };
+
+      draw();
+      const observer = new ResizeObserver(draw);
+      observer.observe(container);
+
+      let liveTimer: number | null = null;
+      if (cameraOverlay?.enabled && (cameraOverlay.sourceType === 'webcam' || cameraOverlay.sourceType === 'url')) {
+        liveTimer = window.setInterval(draw, 110);
+      }
+
+      return () => {
+        observer.disconnect();
+        if (liveTimer !== null) window.clearInterval(liveTimer);
+      };
+    }, [
+      panels,
+      activeTexts,
+      layers,
+      machine,
+      sheetConfig,
+      activeSheetIndex,
+      issues,
+      focusedIssueId,
+      lightweightMode,
+      theme,
+      view,
+      machineState,
+      showPanelLabels,
+      selectedPanelId,
+      selectedIdSet,
+      effectiveSelectedIds,
+      selectedTextId,
+      toolMode,
+      openEndpoints,
+      lassoPreviewPts,
+      draftBox,
+      draftPoints,
+      pencilPreviewPts,
+      cursorMm,
+      cameraOverlay,
+      cameraVideoElement,
+      cameraUrlImageElement,
+      snapshotTick,
+    ]);
+
+    const screenToMm = (clientX: number, clientY: number): Point2D | null => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return null;
+      return {
+        x: (clientX - rect.left - view.offsetX) / view.scale,
+        y: (clientY - rect.top - view.offsetY) / view.scale,
+      };
+    };
+
+    const hitTestCorner = (
+      mm: Point2D,
+      rx: number,
+      ry: number,
+      rw: number,
+      rh: number
+    ): HandleCorner | null => {
+      const tol = 8 / Math.max(0.4, view.scale);
+      if (Math.hypot(mm.x - rx, mm.y - ry) <= tol) return 'nw';
+      if (Math.hypot(mm.x - (rx + rw), mm.y - ry) <= tol) return 'ne';
+      if (Math.hypot(mm.x - rx, mm.y - (ry + rh)) <= tol) return 'sw';
+      if (Math.hypot(mm.x - (rx + rw), mm.y - (ry + rh)) <= tol) return 'se';
+      return null;
+    };
+
+    const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const mm = screenToMm(e.clientX, e.clientY);
+      e.currentTarget.setPointerCapture(e.pointerId);
+
+      // Middle mouse button or Spacebar-hold always pans cleanly
+      if (e.button === 1 || spacePanActive || toolMode === 'pan') {
+        dragRef.current = {
+          kind: 'pan',
+          sx: e.clientX,
+          sy: e.clientY,
+          ox: view.offsetX,
+          oy: view.offsetY,
+        };
+        return;
+      }
+
+      // Freehand Lasso Weld selection (left click in lasso mode)
+      if (toolMode === 'lasso' && mm && e.button === 0) {
+        dragRef.current = { kind: 'lasso', points: [mm] };
+        setLassoPreviewPts([mm]);
+        return;
+      }
+
+      // Vector Drawing Tools (Rect, Ellipse, Arc-3pt, Arc-Center, Pen, Pencil)
+      if ((toolMode === 'rect' || toolMode === 'ellipse') && mm && e.button === 0) {
+        dragRef.current = { kind: 'draw-box', shape: toolMode, startMm: mm, endMm: mm };
+        setDraftBox({ shape: toolMode, start: mm, end: mm });
+        return;
+      }
+
+      if (toolMode === 'pencil' && mm && e.button === 0) {
+        dragRef.current = { kind: 'draw-pencil', points: [mm] };
+        setPencilPreviewPts([mm]);
+        return;
+      }
+
+      if (toolMode === 'pen' && mm && e.button === 0) {
+        // Click near first vertex closes polygon
+        if (
+          draftPoints.length >= 3 &&
+          Math.hypot(mm.x - draftPoints[0].x, mm.y - draftPoints[0].y) <= 6 / Math.max(0.4, view.scale)
+        ) {
+          finishPenPath(true);
+          return;
+        }
+        setDraftPoints((prev) => [...prev, mm]);
+        return;
+      }
+
+      if ((toolMode === 'arc-3pt' || toolMode === 'arc-center') && mm && e.button === 0) {
+        const next = [...draftPoints, mm];
+        if (next.length < 3) {
+          setDraftPoints(next);
+          return;
+        }
+        const arcPts =
+          toolMode === 'arc-3pt'
+            ? buildThreePointArcPoints(next[0], next[1], next[2])
+            : buildCenterArcPoints(next[0], next[1], next[2]);
+        const panel = createDrawnPathPanel(
+          arcPts,
+          false,
+          toolMode === 'arc-3pt' ? 'Arco 3 Pontos' : 'Arco Central',
+          activeSheetIndex,
+          drawRole
+        );
+        if (panel) onAddDrawnPanel?.(panel);
+        setDraftPoints([]);
+        setToolMode('edit');
+        return;
+      }
+
+      if (toolMode === 'edit' && mm && e.button === 0) {
+        const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+
+        // 1. Check resize handle of currently selected text
+        if (selectedTextId) {
+          const selTxt = activeTexts.find((t) => t.id === selectedTextId);
+          if (selTxt) {
+            const corner = hitTestCorner(mm, selTxt.x, selTxt.y, selTxt.widthMm, selTxt.heightMm);
+            if (corner) {
+              onBeginTransform?.();
+              dragRef.current = {
+                kind: 'resize-text',
+                id: selTxt.id,
+                corner,
+                startMm: mm,
+                origX: selTxt.x,
+                origY: selTxt.y,
+                origW: selTxt.widthMm,
+                origH: selTxt.heightMm,
+              };
+              return;
+            }
+          }
+        }
+
+        // 2. Check hit on any Text element (top priority over panels)
+        for (let i = activeTexts.length - 1; i >= 0; i--) {
+          const txt = activeTexts[i];
+          if (
+            mm.x >= txt.x - 2 &&
+            mm.x <= txt.x + txt.widthMm + 2 &&
+            mm.y >= txt.y - 2 &&
+            mm.y <= txt.y + txt.heightMm + 2
+          ) {
+            onSelectText?.(txt.id);
+            onSelectPanel?.(null, false);
+            onBeginTransform?.();
+            dragRef.current = {
+              kind: 'move-text',
+              id: txt.id,
+              startMm: mm,
+              origX: txt.x,
+              origY: txt.y,
+            };
+            return;
+          }
+        }
+
+        // 3. Check resize handle of single selected unlocked panel
+        if (effectiveSelectedIds.length === 1) {
+          const selPanel = panels.find((p) => p.id === effectiveSelectedIds[0] && !p.hidden && !p.locked);
+          if (selPanel) {
+            const corner = hitTestCorner(
+              mm,
+              selPanel.nestedX,
+              selPanel.nestedY,
+              selPanel.widthMm,
+              selPanel.heightMm
+            );
+            if (corner) {
+              onBeginTransform?.();
+              dragRef.current = {
+                kind: 'resize-panel',
+                id: selPanel.id,
+                corner,
+                startMm: mm,
+                origX: selPanel.nestedX,
+                origY: selPanel.nestedY,
+                origW: selPanel.widthMm,
+                origH: selPanel.heightMm,
+              };
+              return;
+            }
+          }
+        }
+
+        // 4. Check hit on any visible Panel -> select (or Shift+add) & drag
+        for (let i = panels.length - 1; i >= 0; i--) {
+          const p = panels[i];
+          if (p.hidden) continue;
+          if (
+            mm.x >= p.nestedX &&
+            mm.x <= p.nestedX + p.widthMm &&
+            mm.y >= p.nestedY &&
+            mm.y <= p.nestedY + p.heightMm
+          ) {
+            onSelectText?.(null);
+            // If clicking an already multi-selected panel without Shift, keep the whole selection to drag together
+            const clickingExistingMulti = !additive && selectedIdSet.has(p.id) && effectiveSelectedIds.length > 1;
+            if (!clickingExistingMulti) {
+              onSelectPanel?.(p.id, additive);
+            }
+            if (p.locked) return;
+
+            // Gather all movable panels (multi-selection or same groupId)
+            const moveIds = new Set<string>();
+            if (clickingExistingMulti) {
+              effectiveSelectedIds.forEach((id) => moveIds.add(id));
+            } else if (!additive && p.groupId) {
+              panels.forEach((other) => {
+                if (other.groupId === p.groupId && !other.locked && !other.hidden) moveIds.add(other.id);
+              });
+            } else {
+              moveIds.add(p.id);
+            }
+
+            if (moveIds.size > 1 && onMovePanelsMulti) {
+              onBeginTransform?.();
+              const origins = panels
+                .filter((item) => moveIds.has(item.id) && !item.locked)
+                .map((item) => ({ id: item.id, origX: item.nestedX, origY: item.nestedY }));
+              dragRef.current = {
+                kind: 'move-panels-multi',
+                startMm: mm,
+                origins,
+              };
+            } else {
+              onBeginTransform?.();
+              dragRef.current = {
+                kind: 'move-panel',
+                id: p.id,
+                startMm: mm,
+                origX: p.nestedX,
+                origY: p.nestedY,
+              };
+            }
+            return;
+          }
+        }
+
+        // Clicked empty canvas -> clear selection & pan
+        if (!additive) {
+          onSelectPanel?.(null, false);
+          onSelectText?.(null);
+        }
+      }
+
+      dragRef.current = {
+        kind: 'pan',
+        sx: e.clientX,
+        sy: e.clientY,
+        ox: view.offsetX,
+        oy: view.offsetY,
+      };
+    };
+
+    const handlePointerMove = (e: React.PointerEvent) => {
+      const mm = screenToMm(e.clientX, e.clientY);
+      if (mm) setCursorMm(mm);
+
+      const act = dragRef.current;
+      if (act.kind === 'none') return;
+
+      if (act.kind === 'pan') {
+        setView((prev) => ({
+          ...prev,
+          offsetX: act.ox + (e.clientX - act.sx),
+          offsetY: act.oy + (e.clientY - act.sy),
+        }));
+        return;
+      }
+
+      if (!mm) return;
+
+      if (act.kind === 'draw-box') {
+        let endPt = mm;
+        if (e.shiftKey) {
+          const dx = mm.x - act.startMm.x;
+          const dy = mm.y - act.startMm.y;
+          const side = Math.max(Math.abs(dx), Math.abs(dy));
+          endPt = {
+            x: act.startMm.x + Math.sign(dx || 1) * side,
+            y: act.startMm.y + Math.sign(dy || 1) * side,
+          };
+        }
+        act.endMm = endPt;
+        setDraftBox({ shape: act.shape, start: act.startMm, end: endPt });
+        return;
+      }
+
+      if (act.kind === 'draw-pencil') {
+        const last = act.points[act.points.length - 1];
+        if (!last || Math.hypot(mm.x - last.x, mm.y - last.y) >= Math.max(0.4, 2 / view.scale)) {
+          const nextPts = [...act.points, mm];
+          act.points = nextPts;
+          setPencilPreviewPts(nextPts);
+        }
+        return;
+      }
+
+      if (act.kind === 'lasso') {
+        const last = act.points[act.points.length - 1];
+        if (!last || Math.hypot(mm.x - last.x, mm.y - last.y) >= Math.max(0.5, 2.5 / view.scale)) {
+          const nextPts = [...act.points, mm];
+          act.points = nextPts;
+          setLassoPreviewPts(nextPts);
+        }
+        return;
+      }
+
+      const dx = mm.x - act.startMm.x;
+      const dy = mm.y - act.startMm.y;
+
+      if (act.kind === 'move-text' && onUpdateText) {
+        onUpdateText(act.id, {
+          x: Number((act.origX + dx).toFixed(1)),
+          y: Number((act.origY + dy).toFixed(1)),
+        });
+      } else if (act.kind === 'resize-text' && onUpdateText) {
+        let nx = act.origX;
+        let ny = act.origY;
+        let nw = act.origW;
+        let nh = act.origH;
+        if (act.corner.includes('e')) nw = Math.max(10, act.origW + dx);
+        if (act.corner.includes('s')) nh = Math.max(5, act.origH + dy);
+        if (act.corner.includes('w')) {
+          nw = Math.max(10, act.origW - dx);
+          nx = act.origX + (act.origW - nw);
+        }
+        if (act.corner.includes('n')) {
+          nh = Math.max(5, act.origH - dy);
+          ny = act.origY + (act.origH - nh);
+        }
+        onUpdateText(act.id, {
+          x: Number(nx.toFixed(1)),
+          y: Number(ny.toFixed(1)),
+          widthMm: Number(nw.toFixed(1)),
+          heightMm: Number(nh.toFixed(1)),
+        });
+      } else if (act.kind === 'move-panels-multi' && onMovePanelsMulti) {
+        onMovePanelsMulti(
+          act.origins.map((o) => ({
+            id: o.id,
+            nextX: Number((o.origX + dx).toFixed(1)),
+            nextY: Number((o.origY + dy).toFixed(1)),
+          }))
+        );
+      } else if (act.kind === 'move-panel' && onMovePanel) {
+        onMovePanel(act.id, Number((act.origX + dx).toFixed(1)), Number((act.origY + dy).toFixed(1)));
+      } else if (act.kind === 'resize-panel' && onResizePanel) {
+        let nx = act.origX;
+        let ny = act.origY;
+        let nw = act.origW;
+        let nh = act.origH;
+        if (act.corner.includes('e')) nw = Math.max(12, act.origW + dx);
+        if (act.corner.includes('s')) nh = Math.max(12, act.origH + dy);
+        if (act.corner.includes('w')) {
+          nw = Math.max(12, act.origW - dx);
+          nx = act.origX + (act.origW - nw);
+        }
+        if (act.corner.includes('n')) {
+          nh = Math.max(12, act.origH - dy);
+          ny = act.origY + (act.origH - nh);
+        }
+        onResizePanel(
+          act.id,
+          Number(nx.toFixed(1)),
+          Number(ny.toFixed(1)),
+          Number(nw.toFixed(1)),
+          Number(nh.toFixed(1))
+        );
+      }
+    };
+
+    const handlePointerUp = () => {
+      const act = dragRef.current;
+      dragRef.current = { kind: 'none' };
+      if (act.kind === 'lasso') {
+        const poly = act.points;
+        setLassoPreviewPts([]);
+        if (poly.length >= 1 && onLassoWeld) {
+          onLassoWeld(poly);
+        }
+      } else if (act.kind === 'draw-box') {
+        setDraftBox(null);
+        const x0 = Math.min(act.startMm.x, act.endMm.x);
+        const y0 = Math.min(act.startMm.y, act.endMm.y);
+        const bw = Math.abs(act.endMm.x - act.startMm.x);
+        const bh = Math.abs(act.endMm.y - act.startMm.y);
+        if (bw >= 2 && bh >= 2) {
+          const panel =
+            act.shape === 'rect'
+              ? createRectanglePanel(x0, y0, bw, bh, activeSheetIndex, drawRole)
+              : createEllipsePanel(x0, y0, bw, bh, activeSheetIndex, drawRole);
+          onAddDrawnPanel?.(panel);
+          setToolMode('edit');
+        }
+      } else if (act.kind === 'draw-pencil') {
+        const pts = act.points;
+        setPencilPreviewPts([]);
+        if (pts.length >= 3) {
+          const closed = Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y) < 5;
+          const panel = createDrawnPathPanel(
+            pts,
+            closed,
+            'Traço Lápis',
+            activeSheetIndex,
+            drawRole,
+            0.35
+          );
+          if (panel) onAddDrawnPanel?.(panel);
+          setToolMode('edit');
+        }
+      }
+    };
+
+    return (
+      <div className="w-full h-full flex flex-col overflow-hidden">
+        {/* Multi-Sheet Switcher & Manual Edit Toolbar */}
+        <div className="h-9 shrink-0 px-2.5 border-b border-hairline surface-panel flex items-center justify-between gap-2 text-[11px] overflow-x-auto">
+          <div className="flex items-center gap-1 shrink-0">
+            {Array.from({ length: sheetCount }).map((_, idx) => {
+              const count = allPanelsCountBySheet[idx] ?? 0;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => onSelectSheet(idx)}
+                  className={`px-2 py-1 rounded font-medium transition-colors whitespace-nowrap ${
+                    activeSheetIndex === idx
+                      ? 'btn-accent'
+                      : 'border border-hairline text-muted hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Chapa {idx + 1} ({count})
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={onAddSheet}
+              className="p-1 rounded border border-hairline text-muted hover:text-[var(--text-primary)]"
+              title="Criar nova chapa de corte"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onRepackSheets}
+              className="px-2 py-1 rounded border border-hairline text-muted hover:text-[var(--text-primary)] flex items-center gap-1 whitespace-nowrap"
+              title="Reorganizar peças automaticamente em chapas"
+            >
+              <LayoutGrid className="w-3 h-3" />
+              Auto-Chapas
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="font-mono text-[10px] text-subtle hidden sm:inline">
+              {sheetConfig.widthMm}×{sheetConfig.heightMm}mm
+            </span>
+            <div className="flex items-center p-0.5 rounded border border-hairline surface-elevated">
+              <button
+                type="button"
+                onClick={() => setToolMode('edit')}
+                className={`px-1.5 py-0.5 rounded flex items-center gap-1 ${
+                  toolMode === 'edit' ? 'btn-accent' : 'text-muted'
+                }`}
+                title="Selecionar, mover e redimensionar peças/textos"
+              >
+                <MousePointer2 className="w-3 h-3" />
+                Editar
+              </button>
+              <button
+                type="button"
+                onClick={() => setToolMode('lasso')}
+                className={`px-1.5 py-0.5 rounded flex items-center gap-1 whitespace-nowrap ${
+                  toolMode === 'lasso'
+                    ? 'btn-accent'
+                    : openEndpoints.length > 0
+                    ? 'text-amber-400 hover:text-amber-300'
+                    : 'text-muted hover:text-[var(--text-primary)]'
+                }`}
+                title="Ferramenta Laço: contorne vetores de corte abertos para unir automaticamente"
+              >
+                <Lasso className="w-3 h-3" />
+                Laço Unir
+                {openEndpoints.length > 0 && (
+                  <span className="ml-0.5 px-1 rounded bg-amber-500/20 text-[10px] font-mono">
+                    {Math.ceil(openEndpoints.length / 2)}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setToolMode('pan')}
+                className={`px-1.5 py-0.5 rounded flex items-center gap-1 ${
+                  toolMode === 'pan' ? 'btn-accent' : 'text-muted'
+                }`}
+                title="Apenas mover a câmera do canvas"
+              >
+                <Hand className="w-3 h-3" />
+                Pan
+              </button>
+            </div>
+            {onUndo && (
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={onUndo}
+                className="px-1.5 py-1 rounded border border-hairline text-muted hover:text-[var(--text-primary)] disabled:opacity-35 disabled:cursor-not-allowed flex items-center gap-1 whitespace-nowrap"
+                title="Desfazer (Ctrl+Z)"
+              >
+                <Undo2 className="w-3 h-3" />
+                Desfazer
+              </button>
+            )}
+            {onRedo && (
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={onRedo}
+                className="px-1.5 py-1 rounded border border-hairline text-muted hover:text-[var(--text-primary)] disabled:opacity-35 disabled:cursor-not-allowed flex items-center gap-1 whitespace-nowrap"
+                title="Refazer (Ctrl+Y)"
+              >
+                <Redo2 className="w-3 h-3" />
+                Refazer
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Interactive Canvas Area — pointer events bound directly on <canvas> so overlay buttons always work */}
+        <div
+          ref={containerRef}
+          className="relative flex-1 min-h-0 overflow-hidden select-none"
+        >
+          <canvas
+            ref={canvasRef}
+            className={`w-full h-full block ${
+              toolMode === 'pan' || spacePanActive
+                ? 'cursor-grab active:cursor-grabbing'
+                : toolMode !== 'edit'
+                ? 'cursor-crosshair'
+                : 'cursor-default'
+            }`}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onDoubleClick={() => {
+              if (toolMode === 'pen' && draftPoints.length >= 2) {
+                finishPenPath(false);
+              }
+            }}
+            onPointerLeave={() => {
+              if (dragRef.current.kind !== 'lasso' && dragRef.current.kind !== 'draw-pencil') {
+                dragRef.current = { kind: 'none' };
+              }
+              setCursorMm(null);
+            }}
+          />
+
+          {toolMode === 'lasso' && (
+            <div className="absolute bottom-3 left-10 z-20 flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--accent)] surface-panel text-[11px] shadow-lg">
+              <Lasso className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+              <span>
+                <strong>Modo Laço:</strong> contorne as pontas abertas (pontos laranja) para unir vetores automaticamente.
+              </span>
+              <button
+                type="button"
+                onClick={() => setToolMode('edit')}
+                className="ml-1 px-2 py-0.5 rounded border border-hairline text-muted hover:text-[var(--text-primary)]"
+              >
+                Sair (ESC)
+              </button>
+            </div>
+          )}
+
+          {(toolMode === 'rect' ||
+            toolMode === 'ellipse' ||
+            toolMode === 'arc-3pt' ||
+            toolMode === 'arc-center' ||
+            toolMode === 'pen' ||
+            toolMode === 'pencil') && (
+            <div className="absolute bottom-3 left-10 z-20 flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--accent)] surface-panel text-[11px] shadow-lg">
+              <span>
+                {toolMode === 'rect' && 'Retângulo: clique e arraste na chapa (Shift = quadrado).'}
+                {toolMode === 'ellipse' && 'Elipse: clique e arraste na chapa (Shift = círculo).'}
+                {toolMode === 'arc-3pt' &&
+                  `Arco 3 Pontos (${draftPoints.length}/3): clique ponto inicial, intermediário e final.`}
+                {toolMode === 'arc-center' &&
+                  `Arco Central (${draftPoints.length}/3): clique centro, ponto inicial e ângulo final.`}
+                {toolMode === 'pen' &&
+                  `Caneta (${draftPoints.length} nós): clique para adicionar nós, clique no nó verde para fechar ou Enter/duplo-clique para finalizar.`}
+                {toolMode === 'pencil' && 'Lápis: clique e arraste livremente na chapa para desenhar.'}
+              </span>
+              {toolMode === 'pen' && draftPoints.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => finishPenPath(false)}
+                  className="px-2 py-0.5 rounded bg-[var(--accent)] text-slate-950 font-semibold"
+                >
+                  Finalizar
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setToolMode('edit')}
+                className="px-2 py-0.5 rounded border border-hairline text-muted hover:text-[var(--text-primary)]"
+              >
+                Sair (ESC)
+              </button>
+            </div>
+          )}
+
+          {/* Bottom-right precision CAD controls */}
+          <div className="absolute bottom-3 right-3 z-20 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border surface-panel text-xs font-mono shadow-md">
+            {cursorMm && (
+              <span className="text-muted pr-2 border-r border-hairline tabular-nums">
+                X {cursorMm.x.toFixed(1)} · Y {cursorMm.y.toFixed(1)} mm
+              </span>
+            )}
+            <span className="text-muted px-1 tabular-nums">{Math.round(view.scale * 100)}%</span>
+            <button
+              type="button"
+              onClick={() => zoomByFactor(1.22)}
+              className="p-1 rounded hover:bg-white/10 transition-colors cursor-pointer"
+              title="Aproximar (Ctrl +)"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => zoomByFactor(1 / 1.22)}
+              className="p-1 rounded hover:bg-white/10 transition-colors cursor-pointer"
+              title="Afastar (Ctrl -)"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={fitToContent}
+              className="p-1 rounded hover:bg-white/10 transition-colors cursor-pointer"
+              title="Enquadrar chapa (Ctrl 0)"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Layer Legend top-right */}
+          <div className="absolute top-7 right-3 z-10 pointer-events-none flex items-center gap-3 px-2.5 py-1 rounded-md border surface-panel text-[11px] text-muted">
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-0.5 bg-[#ef4444] inline-block" /> Corte
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-0.5 bg-[#3b82f6] inline-block" /> Gravação
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-0.5 bg-[#10b981] inline-block" /> Risco
+            </span>
+            {lightweightMode && (
+              <span className="flex items-center gap-1 text-[var(--accent)]">
+                <Crosshair className="w-3 h-3" /> Modo Leve
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+);
