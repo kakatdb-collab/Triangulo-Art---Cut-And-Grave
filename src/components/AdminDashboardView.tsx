@@ -2,15 +2,18 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ClipboardList,
+  Cpu,
   CreditCard,
   Download,
   ExternalLink,
   Layers,
+  Lock,
   Radio,
   RefreshCw,
   Save,
   Search,
   ShieldCheck,
+  Square,
   Trash2,
   Users,
   X,
@@ -19,6 +22,8 @@ import {
   AccountStatus,
   AuditLogCategory,
   AuditLogEntry,
+  RemoteCutJob,
+  RemoteCutStation,
   RemoteMonitorSession,
   SaasPlanConfig,
   SaasPlanId,
@@ -26,7 +31,11 @@ import {
   UserRole,
 } from '../types/cad';
 import {
+  BOOTSTRAP_ADMIN_EMAIL,
+  cancelRemoteJobByAdmin,
   listAllActiveMonitorSessionsForAdmin,
+  listAllRemoteJobsForAdmin,
+  listAllRemoteStationsForAdmin,
   listAllUsersForAdmin,
   listAuditLogsForAdmin,
   logUserActivity,
@@ -43,7 +52,7 @@ interface AdminDashboardViewProps {
   onNotify: (msg: string) => void;
 }
 
-type AdminSubTab = 'overview' | 'users' | 'plans' | 'monitors' | 'logs' | 'billing';
+type AdminSubTab = 'overview' | 'fleet' | 'users' | 'plans' | 'monitors' | 'logs' | 'billing';
 
 const LOG_CATEGORY_META: Record<AuditLogCategory, { label: string; colorClass: string }> = {
   auth: { label: 'Acesso', colorClass: 'bg-sky-500/15 text-sky-300' },
@@ -66,6 +75,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [subTab, setSubTab] = useState<AdminSubTab>('overview');
   const [users, setUsers] = useState<SaasUserProfile[]>([]);
   const [sessions, setSessions] = useState<RemoteMonitorSession[]>([]);
+  const [remoteStations, setRemoteStations] = useState<RemoteCutStation[]>([]);
+  const [remoteJobs, setRemoteJobs] = useState<RemoteCutJob[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -101,14 +112,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const [allUsers, allSessions, allLogs] = await Promise.all([
+      const [allUsers, allSessions, allLogs, allStations, allJobs] = await Promise.all([
         listAllUsersForAdmin(),
         listAllActiveMonitorSessionsForAdmin(),
         listAuditLogsForAdmin(150).catch(() => [] as AuditLogEntry[]),
+        listAllRemoteStationsForAdmin().catch(() => [] as RemoteCutStation[]),
+        listAllRemoteJobsForAdmin(60).catch(() => [] as RemoteCutJob[]),
       ]);
       setUsers(allUsers);
       setSessions(allSessions);
       setAuditLogs(allLogs);
+      setRemoteStations(allStations);
+      setRemoteJobs(allJobs);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao carregar dados administrativos.');
     } finally {
@@ -139,8 +154,53 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       if (u.accountStatus !== 'active') return acc;
       return acc + (planPriceMap.get(u.planId) ?? 0);
     }, 0);
-    return { total, active, trial, suspended, byPlan, estMrr };
-  }, [users, planPriceMap]);
+    const now = Date.now();
+    const onlineStations = remoteStations.filter(
+      (s) => s.connected && now - new Date(s.updatedAt).getTime() < 120_000
+    ).length;
+    const activeJobs = remoteJobs.filter(
+      (j) => j.status === 'queued' || j.status === 'running' || j.status === 'paused'
+    ).length;
+    const completedJobs = remoteJobs.filter((j) => j.status === 'completed').length;
+    const totalLaserHours =
+      remoteJobs.reduce((acc, j) => acc + Math.max(0, j.estimatedSeconds || 0), 0) / 3600;
+    return {
+      total,
+      active,
+      trial,
+      suspended,
+      byPlan,
+      estMrr,
+      onlineStations,
+      activeJobs,
+      completedJobs,
+      totalLaserHours,
+    };
+  }, [users, planPriceMap, remoteStations, remoteJobs]);
+
+  const userEmailByUid = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const u of users) map.set(u.uid, u.email);
+    return map;
+  }, [users]);
+
+  const handleCancelGlobalJob = async (job: RemoteCutJob) => {
+    try {
+      await cancelRemoteJobByAdmin(job.id);
+      setRemoteJobs((prev) =>
+        prev.map((j) => (j.id === job.id ? { ...j, status: 'cancelled', controlCommand: 'cancel' } : j))
+      );
+      onNotify(`Corte remoto "${job.projectName}" cancelado pelo administrador.`);
+      void logUserActivity({
+        category: 'admin',
+        action: 'admin.cancel_remote_job',
+        summary: `Corte remoto "${job.projectName}" na estação "${job.targetStationName}" cancelado pelo Admin`,
+        instanceId,
+      });
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao cancelar corte remoto.');
+    }
+  };
 
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -302,9 +362,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         <div className="flex items-center gap-2.5">
           <ShieldCheck className="w-5 h-5 text-[var(--accent)]" />
           <div>
-            <h1 className="text-sm font-bold leading-tight">Painel Administrativo · Gestão SaaS</h1>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="text-sm font-bold leading-tight">Painel Administrativo · Gestão SaaS</h1>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono text-[10px]">
+                <Lock className="w-2.5 h-2.5" />
+                Google Verificado · {BOOTSTRAP_ADMIN_EMAIL}
+              </span>
+            </div>
             <p className="text-[11px] text-muted">
-              Contas de usuários, planos de assinatura, quotas e monitoramento global
+              Estações laser globais, fila de cortes remotos, contas SaaS, métricas de uso e auditoria
             </p>
           </div>
         </div>
@@ -314,6 +380,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             {(
               [
                 ['overview', 'Visão Geral', Activity],
+                ['fleet', `Estações & Fila (${remoteStations.length})`, Cpu],
                 ['users', `Contas (${users.length})`, Users],
                 ['plans', 'Planos SaaS', Layers],
                 ['monitors', `Câmeras (${sessions.length})`, Radio],
@@ -389,10 +456,55 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </div>
               <div className="p-4 rounded-xl border border-hairline surface-panel space-y-1">
                 <span className="text-[11px] uppercase tracking-wider text-muted">
-                  Câmeras Transmitindo Agora
+                  Estações Laser & Fila Global
                 </span>
-                <div className="text-2xl font-bold font-mono">{sessions.length}</div>
-                <div className="text-[11px] text-muted">Estações com monitoramento ao vivo</div>
+                <div className="text-2xl font-bold font-mono flex items-center gap-2">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full ${
+                      kpis.onlineStations > 0
+                        ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                        : 'bg-slate-600'
+                    }`}
+                  />
+                  {kpis.onlineStations}
+                  <span className="text-xs font-normal text-muted">/ {remoteStations.length} est.</span>
+                </div>
+                <div className="text-[11px] text-muted">
+                  {kpis.activeJobs} na fila · {kpis.completedJobs} concluídos · {kpis.totalLaserHours.toFixed(1)}h laser
+                </div>
+              </div>
+            </div>
+
+            {/* Global Usage Metrics by Category */}
+            <div className="rounded-xl border border-hairline surface-panel p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-muted">
+                  Métricas de Uso da Plataforma (Últimos {auditLogs.length} eventos)
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setSubTab('fleet')}
+                  className="text-xs text-[var(--accent)] hover:underline"
+                >
+                  Abrir Estações & Fila Global →
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                {(['machine', 'project', 'validator', 'camera'] as AuditLogCategory[]).map((cat) => {
+                  const count = auditLogs.filter((l) => l.category === cat).length;
+                  const meta = LOG_CATEGORY_META[cat];
+                  return (
+                    <div
+                      key={cat}
+                      className="p-3 rounded-lg border border-hairline surface-elevated flex items-center justify-between"
+                    >
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-semibold ${meta.colorClass}`}>
+                        {meta.label}
+                      </span>
+                      <span className="font-mono font-bold text-sm tabular-nums">{count}</span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
@@ -920,6 +1032,216 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: GLOBAL LASER STATIONS & REMOTE CUT QUEUE */}
+        {subTab === 'fleet' && (
+          <div className="space-y-6 max-w-6xl">
+            {/* Connected Laser Stations Table */}
+            <div className="rounded-xl border border-hairline surface-panel overflow-hidden">
+              <div className="px-4 py-3 border-b border-hairline flex items-center justify-between">
+                <div>
+                  <h2 className="text-xs font-bold uppercase tracking-wider">
+                    Estações Laser Conectadas ({kpis.onlineStations} online / {remoteStations.length} registradas)
+                  </h2>
+                  <p className="text-[11px] text-muted">
+                    Visão global em tempo real de todas as máquinas conectadas à plataforma Cut And Grave
+                  </p>
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-hairline surface-elevated text-[11px] uppercase tracking-wider text-muted">
+                    <tr>
+                      <th className="py-2.5 px-4">Estação / Conta</th>
+                      <th className="py-2.5 px-3">Equipamento</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-3">Corte Ativo</th>
+                      <th className="py-2.5 px-4 text-right">Último Ping</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                    {remoteStations.map((st) => {
+                      const isFresh = Date.now() - new Date(st.updatedAt).getTime() < 120_000;
+                      const isOnline = st.connected && isFresh;
+                      const ownerEmail = userEmailByUid.get(st.ownerId) || st.ownerId.slice(0, 12);
+                      return (
+                        <tr key={st.id} className="hover:bg-white/[0.02]">
+                          <td className="py-2.5 px-4">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                  isOnline
+                                    ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                                    : st.connected
+                                      ? 'bg-amber-400'
+                                      : 'bg-slate-600'
+                                }`}
+                              />
+                              <div>
+                                <div className="font-semibold">{st.stationName}</div>
+                                <div className="text-[10.5px] font-mono text-muted">{ownerEmail}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div className="font-medium">{st.machineName}</div>
+                            <div className="text-[10.5px] font-mono text-muted">
+                              {st.laserPowerWatts}W · {st.portLabel}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-[11px]">
+                            <span
+                              className={`px-2 py-0.5 rounded font-semibold ${
+                                isOnline
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-white/5 text-muted'
+                              }`}
+                            >
+                              {isOnline ? st.machineStatus : 'Offline'}
+                            </span>
+                            {st.acceptingRemoteJobs && (
+                              <span className="ml-1.5 text-[10px] text-sky-300">Remoto ON</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            {st.activeProjectName ? (
+                              <div className="space-y-1 max-w-[200px]">
+                                <div className="text-[11px] font-medium truncate">
+                                  {st.activeProjectName} ({st.progressPct}%)
+                                </div>
+                                <div className="w-full h-1.5 rounded-full surface-elevated overflow-hidden">
+                                  <div
+                                    className="h-full bg-emerald-400"
+                                    style={{ width: `${st.progressPct}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-muted">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono text-[10.5px] text-muted whitespace-nowrap">
+                            {new Date(st.updatedAt).toLocaleString('pt-BR')}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {remoteStations.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-10 text-center text-muted">
+                          Nenhuma estação laser registrada ainda. Ative o Modo Estação na aba Máquina.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Global Remote Cut Queue Table */}
+            <div className="rounded-xl border border-hairline surface-panel overflow-hidden">
+              <div className="px-4 py-3 border-b border-hairline flex items-center justify-between">
+                <div>
+                  <h2 className="text-xs font-bold uppercase tracking-wider">
+                    Fila Global de Cortes Remotos ({remoteJobs.length})
+                  </h2>
+                  <p className="text-[11px] text-muted">
+                    {kpis.activeJobs} ativo(s) · {kpis.completedJobs} concluído(s) ·{' '}
+                    {kpis.totalLaserHours.toFixed(2)} horas estimadas de laser
+                  </p>
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-hairline surface-elevated text-[11px] uppercase tracking-wider text-muted">
+                    <tr>
+                      <th className="py-2.5 px-4">Projeto / Material</th>
+                      <th className="py-2.5 px-3">Estação Destino</th>
+                      <th className="py-2.5 px-3">Progresso</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-4 text-right">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                    {remoteJobs.map((job) => {
+                      const isActive =
+                        job.status === 'queued' || job.status === 'running' || job.status === 'paused';
+                      const ownerEmail = userEmailByUid.get(job.ownerId) || job.ownerId.slice(0, 12);
+                      return (
+                        <tr key={job.id} className="hover:bg-white/[0.02]">
+                          <td className="py-2.5 px-4">
+                            <div className="font-semibold">{job.projectName}</div>
+                            <div className="text-[10.5px] text-muted">
+                              {job.materialName} · {job.machineName} · <span className="font-mono">{ownerEmail}</span>
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div className="font-medium">{job.targetStationName}</div>
+                            <div className="text-[10px] text-muted">
+                              Enviado por: {job.senderInstanceLabel}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 font-mono tabular-nums text-[11px]">
+                            <div className="flex items-center gap-2">
+                              <div className="w-20 h-1.5 rounded-full surface-elevated overflow-hidden">
+                                <div
+                                  className="h-full bg-[var(--accent)]"
+                                  style={{ width: `${job.progressPct}%` }}
+                                />
+                              </div>
+                              <span>
+                                {job.progressPct}% ({job.currentLine}/{job.totalLines})
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-[10.5px]">
+                            <span
+                              className={`px-2 py-0.5 rounded font-semibold ${
+                                job.status === 'completed'
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : job.status === 'running'
+                                    ? 'bg-cyan-500/15 text-cyan-300'
+                                    : job.status === 'queued'
+                                      ? 'bg-amber-500/15 text-amber-300'
+                                      : job.status === 'failed'
+                                        ? 'bg-red-500/15 text-red-300'
+                                        : 'bg-white/5 text-muted'
+                              }`}
+                            >
+                              {job.status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 text-right">
+                            {isActive ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleCancelGlobalJob(job)}
+                                className="px-2 py-1 rounded border border-red-500/40 text-red-300 hover:bg-red-500/15 text-[10.5px] inline-flex items-center gap-1"
+                              >
+                                <Square className="w-3 h-3" /> Cancelar
+                              </button>
+                            ) : (
+                              <span className="font-mono text-[10px] text-muted">
+                                {new Date(job.createdAt).toLocaleDateString('pt-BR')}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {remoteJobs.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-10 text-center text-muted">
+                          Nenhum trabalho remoto enviado ainda.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}

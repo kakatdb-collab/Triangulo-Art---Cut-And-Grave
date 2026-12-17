@@ -1,5 +1,6 @@
-import { CadPanel, LayerRole, Point2D, VectorPath } from '../types/cad';
+import { CadPanel, LayerRole, MaterialPreset, PhotoDitheringAlgorithm, Point2D, VectorPath } from '../types/cad';
 import { tagInnerHoles } from './cadParsers';
+import { renderPhotoEngraveOutputs } from './photoEngraveOptimizer';
 
 export interface VectorizeOptions {
   threshold: number; // 0..255
@@ -8,7 +9,12 @@ export interface VectorizeOptions {
   minAreaPx: number; // despeckle filter
   targetWidthMm: number;
   role: LayerRole;
-  ditheringMode: 'none' | 'floyd-steinberg';
+  ditheringMode: 'none' | PhotoDitheringAlgorithm;
+  contrast?: number;
+  brightness?: number;
+  gamma?: number;
+  sharpen?: number;
+  material?: MaterialPreset;
 }
 
 export interface VectorizeResult {
@@ -16,7 +22,26 @@ export interface VectorizeResult {
   nodeCount: number;
   pathCount: number;
   ditherDataUrl: string;
+  materialPreviewDataUrl: string;
+  afterBins32: number[];
 }
+
+const DEFAULT_MAT: MaterialPreset = {
+  id: 'vec-default-mdf',
+  name: 'MDF 3mm',
+  category: 'mdf',
+  thicknessMm: 3,
+  kerfMm: 0.14,
+  cutSpeedMmMin: 420,
+  cutPowerPct: 85,
+  cutPasses: 1,
+  zStepMm: 0,
+  engraveSpeedMmMin: 3600,
+  engravePowerPct: 32,
+  sheetCostPerM2: 38,
+  colorHex: '#c49a6c',
+  edgeBurnHex: '#4a2e14',
+};
 
 function perpDist(pt: Point2D, a: Point2D, b: Point2D): number {
   const dx = b.x - a.x;
@@ -47,69 +72,61 @@ function simplifyDouglasPeucker(pts: Point2D[], epsilon: number): Point2D[] {
 }
 
 /**
- * Marching Squares contour tracer + Douglas-Peucker simplification + Floyd-Steinberg Dithering
- * Inspired by arkypita/LaserGRBL image-to-vector and raster pipeline.
+ * Marching Squares contour tracer + Douglas-Peucker simplification + Calibrated Laser Dithering
+ * (Jarvis, Stucki, Floyd-Steinberg, Atkinson, Halftone) with realistic material burn preview.
  */
 export async function vectorizeImageElement(
   img: HTMLImageElement,
   opts: VectorizeOptions
 ): Promise<VectorizeResult> {
-  // Sample up to 240px on longest side for snappy, clean vector paths
+  // Sample up to 220px on longest side for snappy, clean vector paths
   const maxDim = 220;
   const aspect = img.naturalWidth / Math.max(1, img.naturalHeight);
   const w = aspect >= 1 ? maxDim : Math.max(24, Math.round(maxDim * aspect));
   const h = aspect >= 1 ? Math.max(24, Math.round(maxDim / aspect)) : maxDim;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, w, h);
-  ctx.drawImage(img, 0, 0, w, h);
+  const ditheringAlgo: PhotoDitheringAlgorithm =
+    opts.ditheringMode === 'none' ? 'threshold' : opts.ditheringMode;
 
-  const imgData = ctx.getImageData(0, 0, w, h);
-  const data = imgData.data;
+  const rendered = renderPhotoEngraveOutputs(
+    img,
+    {
+      contrast: opts.contrast ?? 0,
+      brightness: opts.brightness ?? 0,
+      gamma: opts.gamma ?? 1.0,
+      sharpen: opts.sharpen ?? 0,
+      threshold: opts.threshold,
+      invert: opts.invert,
+      dithering: ditheringAlgo,
+    },
+    opts.material ?? DEFAULT_MAT,
+    w,
+    h
+  );
 
-  // Build grayscale buffer
-  const gray = new Float32Array(w * h);
-  for (let i = 0; i < w * h; i++) {
-    const lum = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
-    gray[i] = opts.invert ? 255 - lum : lum;
-  }
+  // Also compute pure threshold mask (with the user's contrast/brightness/gamma/sharpen) for clean contour tracing
+  const contourRendered =
+    ditheringAlgo === 'threshold'
+      ? rendered
+      : renderPhotoEngraveOutputs(
+          img,
+          {
+            contrast: opts.contrast ?? 0,
+            brightness: opts.brightness ?? 0,
+            gamma: opts.gamma ?? 1.0,
+            sharpen: opts.sharpen ?? 0,
+            threshold: opts.threshold,
+            invert: opts.invert,
+            dithering: 'threshold',
+          },
+          opts.material ?? DEFAULT_MAT,
+          w,
+          h
+        );
 
-  // Generate Floyd-Steinberg dithering preview for raster laser engraving
-  const ditherCanvas = document.createElement('canvas');
-  ditherCanvas.width = w;
-  ditherCanvas.height = h;
-  const dCtx = ditherCanvas.getContext('2d')!;
-  const dImg = dCtx.createImageData(w, h);
-  const errBuf = new Float32Array(gray);
-
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const idx = y * w + x;
-      const oldVal = errBuf[idx];
-      const newVal = oldVal < opts.threshold ? 0 : 255;
-      const err = oldVal - newVal;
-      const px = idx * 4;
-      dImg.data[px] = newVal;
-      dImg.data[px + 1] = newVal;
-      dImg.data[px + 2] = newVal;
-      dImg.data[px + 3] = 255;
-
-      if (opts.ditheringMode === 'floyd-steinberg') {
-        if (x + 1 < w) errBuf[idx + 1] += (err * 7) / 16;
-        if (y + 1 < h) {
-          if (x > 0) errBuf[idx + w - 1] += (err * 3) / 16;
-          errBuf[idx + w] += (err * 5) / 16;
-          if (x + 1 < w) errBuf[idx + w + 1] += (err * 1) / 16;
-        }
-      }
-    }
-  }
-  dCtx.putImageData(dImg, 0, 0);
-  const ditherDataUrl = ditherCanvas.toDataURL('image/png');
+  const ditherDataUrl = rendered.laserPreviewDataUrl;
+  const materialPreviewDataUrl = rendered.materialPreviewDataUrl;
+  const afterBins32 = rendered.afterBins32;
 
   // Binary mask (1 = foreground dark shape) with 1px zero border
   const bw = w + 2;
@@ -117,7 +134,7 @@ export async function vectorizeImageElement(
   const mask = new Uint8Array(bw * bh);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      mask[(y + 1) * bw + (x + 1)] = gray[y * w + x] < opts.threshold ? 1 : 0;
+      mask[(y + 1) * bw + (x + 1)] = contourRendered.binary[y * w + x];
     }
   }
 
@@ -229,5 +246,7 @@ export async function vectorizeImageElement(
     nodeCount,
     pathCount: taggedPaths.length,
     ditherDataUrl,
+    materialPreviewDataUrl,
+    afterBins32,
   };
 }

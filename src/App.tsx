@@ -9,6 +9,7 @@ import {
   Layers,
   Palette,
   Radio,
+  Receipt,
   Redo2,
   ShieldCheck,
   SlidersHorizontal,
@@ -73,6 +74,7 @@ import {
   filterPanelsBySheet,
   getTotalSheetCount,
   packPanelsIntoSheets,
+  packPanelsWithRotation,
   scalePanelGeometry,
 } from './engine/sheetEngine';
 import { autoFixPanels, calculateCostAndTime, validatePanels } from './engine/validator';
@@ -130,6 +132,7 @@ import {
   dispatchRemoteCutJob,
   ensureUserProfile,
   getDriveAccessToken,
+  isStrictGoogleAdminUser,
   listCloudProjects,
   listMyActiveMonitorSessions,
   listSaasPlans,
@@ -167,6 +170,7 @@ import { AccountAuthModal } from './components/AccountAuthModal';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { CutsLayersBar } from './components/CutsLayersBar';
 import { ExportModal } from './components/ExportModal';
+import { QuoteModal } from './components/QuoteModal';
 import { FirstCutSetupModal } from './components/FirstCutSetupModal';
 import { LibraryModal } from './components/LibraryModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -242,6 +246,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [lightweightMode, setLightweightMode] = useState(false);
   const [showLayersBar, setShowLayersBar] = useState(true);
   const [exportOpen, setExportOpen] = useState(false);
+  const [quoteOpen, setQuoteOpen] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [patternPickerOpen, setPatternPickerOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -1243,12 +1248,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   const handleRepackSheets = () => {
     pushHistory();
-    const repacked = packPanelsIntoSheets(panels, sheetConfig);
-    setPanels(repacked);
+    const res = packPanelsWithRotation(panels, sheetConfig, { allowRotation: true });
+    setPanels(res.panels);
     setMinSheetCount(1);
-    const total = getTotalSheetCount(repacked, textElements);
+    const total = getTotalSheetCount(res.panels, textElements, artworkElements);
     if (activeSheetIndex >= total) setActiveSheetIndex(0);
-    notify(`Peças distribuídas automaticamente em ${total} chapa${total > 1 ? 's' : ''} (${sheetConfig.widthMm}×${sheetConfig.heightMm} mm).`);
+    const rotNote = res.rotatedCount > 0 ? ` · ${res.rotatedCount} rotacionada(s) 90°` : '';
+    notify(
+      `Auto-Nesting: ${total} chapa${total > 1 ? 's' : ''} · ${res.utilizationPct.toFixed(1)}% de aproveitamento${rotNote}.`
+    );
   };
 
   const handleAddSheet = () => {
@@ -1788,6 +1796,28 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setLayers((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)));
   };
 
+  const handleApplyPhotoEngraveLayerParams = (
+    speedMmMin: number,
+    powerPct: number,
+    overscanMm?: number
+  ) => {
+    const engraveLayer = layers.find((l) => l.role === 'engrave') ?? layers.find((l) => l.id === 'layer-engrave');
+    if (engraveLayer) {
+      handleUpdateLayer(engraveLayer.id, {
+        speedMmMin,
+        powerPct,
+        ...(overscanMm !== undefined ? { overscanMm } : {}),
+        enabled: true,
+        visible: true,
+      });
+      notify(
+        `Camada Gravação calibrada: ${speedMmMin} mm/min · ${powerPct}%${
+          overscanMm !== undefined ? ` · Overscan ${overscanMm.toFixed(1)}mm` : ''
+        } (${material.name})`
+      );
+    }
+  };
+
   const handleOpenMachineSetupModal = (fromFirstCut = false) => {
     setFirstCutTriggerMode(fromFirstCut);
     setPendingStartCutAfterSetup(fromFirstCut);
@@ -2292,6 +2322,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
         window.setTimeout(() => canvas2DRef.current?.setToolMode('pan'), 20);
         break;
+      case 'toolMeasure':
+        if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+        window.setTimeout(() => canvas2DRef.current?.setToolMode('measure'), 20);
+        break;
       case 'toolLasso':
         if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
         window.setTimeout(() => canvas2DRef.current?.activateLassoMode(), 20);
@@ -2407,6 +2441,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       else if (projectInfoOpen) setProjectInfoOpen(false);
       else if (patternPickerOpen) setPatternPickerOpen(false);
       else if (firstCutModalOpen) setFirstCutModalOpen(false);
+      else if (quoteOpen) setQuoteOpen(false);
       else if (exportOpen) setExportOpen(false);
       else if (libraryOpen) setLibraryOpen(false);
       else if (accountOpen) setAccountOpen(false);
@@ -2882,7 +2917,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const criticalIssuesCount = validationIssues.filter((i) => i.severity === 'critical').length;
-  const isAdmin = userProfile?.role === 'admin';
+  const isAdmin = isStrictGoogleAdminUser(user);
   const activePlan =
     saasPlans.find((p) => p.id === (userProfile?.planId ?? 'free')) ?? saasPlans[0];
   const broadcastShareUrl = broadcastInfo
@@ -3016,6 +3051,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           </button>
 
           <PWAInstallButton onOpenIphoneGuide={() => setIphoneModalOpen(true)} />
+
+          <button
+            type="button"
+            onClick={() => setQuoteOpen(true)}
+            className="px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            title="Gerar Orçamento Comercial em PDF (material + hora-laser + margem)"
+          >
+            <Receipt className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Orçamento</span>
+          </button>
 
           <button
             type="button"
@@ -3277,6 +3322,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               activeSheetIndex={activeSheetIndex}
               sheetCount={sheetCount}
               machine={machine}
+              material={material}
               onChangeSheetConfig={handleChangeSheetConfig}
               onRepackSheets={handleRepackSheets}
               onMovePanelToSheet={handleMovePanelToSheet}
@@ -3295,10 +3341,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onUpdateArtwork={handleUpdateArtwork}
               onDeleteArtwork={handleDeleteArtwork}
               onCenterArtworkOnSelectedPanel={handleCenterArtworkOnSelectedPanel}
+              onApplyEngraveLayerParams={handleApplyPhotoEngraveLayerParams}
             />
           )}
           {activeTab === 'vectorizer' && (
-            <VectorizerPanel onApplyVectorPanel={handleApplyVectorPanel} />
+            <VectorizerPanel
+              material={material}
+              machine={machine}
+              onApplyVectorPanel={handleApplyVectorPanel}
+              onApplyEngraveLayerParams={handleApplyPhotoEngraveLayerParams}
+            />
           )}
           {activeTab === 'validator' && (
             <ValidatorPanel
@@ -3751,6 +3803,17 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         startFrom={startFrom}
         jobOrigin={jobOrigin}
         onChangePostProcessor={handleChangePostProcessor}
+        onOpenQuoteModal={() => setQuoteOpen(true)}
+      />
+
+      <QuoteModal
+        open={quoteOpen}
+        projectName={projectName}
+        material={material}
+        machine={machine}
+        sheet={sheetConfig}
+        metrics={costMetrics}
+        onClose={() => setQuoteOpen(false)}
       />
 
       <LibraryModal

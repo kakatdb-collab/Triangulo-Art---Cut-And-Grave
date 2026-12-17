@@ -700,6 +700,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
       if (t3) {
         meshGroup.rotation.set(t3.rotation[0], t3.rotation[1], t3.rotation[2]);
+        if (panel.rotationDeg) {
+          meshGroup.rotateZ((panel.rotationDeg * Math.PI) / 180);
+        }
       } else {
         meshGroup.rotation.set(-Math.PI / 2, 0, 0);
       }

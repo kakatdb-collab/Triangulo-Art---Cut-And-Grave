@@ -51,6 +51,13 @@ import {
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'kakatdb@gmail.com';
 
+export function isStrictGoogleAdminUser(user: User | null): boolean {
+  if (!user) return false;
+  const emailMatch = user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL;
+  const hasGoogleProvider = user.providerData?.some((p) => p.providerId === 'google.com') ?? false;
+  return Boolean(emailMatch && user.emailVerified && hasGoogleProvider);
+}
+
 export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.readonly',
   'https://www.googleapis.com/auth/drive.file',
@@ -273,8 +280,7 @@ export async function ensureUserProfile(user: User): Promise<SaasUserProfile> {
   const safeName =
     (user.displayName || user.email?.split('@')[0] || 'Usuário Cut And Grave').trim().slice(0, 100);
   const safeEmail = (user.email || `${user.uid}@local.user`).trim().slice(0, 160);
-  const isBootstrapOwner =
-    user.emailVerified && user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL;
+  const isBootstrapOwner = isStrictGoogleAdminUser(user);
 
   try {
     const snap = await getDoc(docRef);
@@ -1063,4 +1069,46 @@ export async function sendRemoteJobControlCommand(
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
+
+export async function listAllRemoteStationsForAdmin(): Promise<RemoteCutStation[]> {
+  const path = 'remoteStations';
+  try {
+    const q = query(collection(db, path), orderBy('updatedAt', 'desc'), limit(60));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => mapRemoteStationDoc(d.id, d.data() as Record<string, unknown>));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listAllRemoteJobsForAdmin(maxRows = 60): Promise<RemoteCutJob[]> {
+  const path = 'remoteJobs';
+  try {
+    const q = query(
+      collection(db, path),
+      orderBy('createdAt', 'desc'),
+      limit(Math.max(10, Math.min(120, maxRows)))
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => mapRemoteJobDoc(d.id, d.data() as Record<string, unknown>));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function cancelRemoteJobByAdmin(jobId: string): Promise<void> {
+  const safeId = sanitizeId(jobId);
+  const path = `remoteJobs/${safeId}`;
+  try {
+    await updateDoc(doc(db, 'remoteJobs', safeId), {
+      status: 'cancelled',
+      controlCommand: 'cancel',
+      finishedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 

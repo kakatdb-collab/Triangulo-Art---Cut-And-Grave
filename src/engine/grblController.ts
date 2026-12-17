@@ -1,4 +1,5 @@
 import { GRBL_ALARM_DICT, GRBL_ERROR_DICT } from '../data/presets';
+import { buildDefaultVirtualEeprom } from '../data/grblEepromCatalog';
 import {
   ConsoleLogEntry,
   DetectedHardwareInfo,
@@ -9,6 +10,7 @@ import { identifyUsbChip, parseGrblProbeResponses } from './machineAutoDetect';
 
 type StateListener = (state: GrblMachineState) => void;
 type LogListener = (entry: ConsoleLogEntry) => void;
+type EepromListener = (eeprom: Record<number, number>) => void;
 
 interface SerialPortLike {
   open(options: { baudRate: number }): Promise<void>;
@@ -72,6 +74,8 @@ export class GrblController {
 
   private stateListeners = new Set<StateListener>();
   private logListeners = new Set<LogListener>();
+  private eepromListeners = new Set<EepromListener>();
+  private eepromMap: Record<number, number> = {};
 
   private serialPort: SerialPortLike | null = null;
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -95,6 +99,10 @@ export class GrblController {
     return { ...this.state, mpos: { ...this.state.mpos }, wpos: { ...this.state.wpos } };
   }
 
+  public getEeprom(): Record<number, number> {
+    return { ...this.eepromMap };
+  }
+
   public subscribeState(cb: StateListener): () => void {
     this.stateListeners.add(cb);
     cb(this.getState());
@@ -106,9 +114,20 @@ export class GrblController {
     return () => this.logListeners.delete(cb);
   }
 
+  public subscribeEeprom(cb: EepromListener): () => void {
+    this.eepromListeners.add(cb);
+    cb(this.getEeprom());
+    return () => this.eepromListeners.delete(cb);
+  }
+
   private emitState() {
     const snap = this.getState();
     this.stateListeners.forEach((fn) => fn(snap));
+  }
+
+  private emitEeprom() {
+    const snap = this.getEeprom();
+    this.eepromListeners.forEach((fn) => fn(snap));
   }
 
   private pushLog(direction: ConsoleLogEntry['direction'], text: string, translation?: string) {
@@ -342,10 +361,12 @@ export class GrblController {
       jobLineTotal: 0,
       alarmCode: null,
     };
+    this.eepromMap = buildDefaultVirtualEeprom(machine);
     this.emitState();
+    this.emitEeprom();
     this.pushLog('sys', `Controladora GRBL 1.1h Virtual iniciada (${machine.bedWidthMm}×${machine.bedHeightMm}×${machine.zTravelMm} mm)`);
     this.pushLog('rx', `Grbl 1.1h [TwoTrees TTC 450 Pro / TC20 Virtual] '$' for help`);
-    this.pushLog('rx', `$30=${machine.sMax} | $32=1 (Laser Mode Ativo)`);
+    this.pushLog('rx', `$30=${machine.sMax} | $32=${machine.laserMode ? 1 : 0} (EEPROM carregada)`);
   }
 
   public async disconnect() {
@@ -432,15 +453,20 @@ export class GrblController {
       if (next) next();
       return;
     }
-    if (line.startsWith('$32=')) {
-      this.state.laserModeEnabled = line.includes('1');
-      this.emitState();
-    }
-    if (line.startsWith('$30=')) {
-      const val = parseFloat(line.split('=')[1]);
-      if (Number.isFinite(val)) {
-        this.state.sMax = val;
-        this.emitState();
+    const eepromMatch = line.match(/^\$(\d+)=(-?\d+(?:\.\d+)?)/);
+    if (eepromMatch) {
+      const code = parseInt(eepromMatch[1], 10);
+      const val = parseFloat(eepromMatch[2]);
+      if (Number.isFinite(code) && Number.isFinite(val)) {
+        this.eepromMap[code] = val;
+        this.emitEeprom();
+        if (code === 32) {
+          this.state.laserModeEnabled = val >= 1;
+          this.emitState();
+        } else if (code === 30) {
+          this.state.sMax = val;
+          this.emitState();
+        }
       }
     }
     const alarmMatch = line.match(/ALARM:(\d+)/i);
@@ -528,14 +554,27 @@ export class GrblController {
       this.state.alarmCode = null;
       this.state.status = 'Idle';
       this.pushLog('rx', '[MSG:Caution: Unlocked] ok');
-    } else if (cmd === '$32=1') {
-      this.state.laserModeEnabled = true;
-      this.pushLog('rx', 'ok ($32=1 Modo Laser ativado)');
-    } else if (cmd === '$32=0') {
-      this.state.laserModeEnabled = false;
-      this.pushLog('rx', 'ok ($32=0 Modo CNC Fresa)');
+    } else if (/^\$(\d+)=(-?\d+(?:\.\d+)?)$/.test(cmd)) {
+      const m = cmd.match(/^\$(\d+)=(-?\d+(?:\.\d+)?)$/)!;
+      const code = parseInt(m[1], 10);
+      const val = parseFloat(m[2]);
+      this.eepromMap[code] = val;
+      if (code === 32) this.state.laserModeEnabled = val >= 1;
+      if (code === 30) this.state.sMax = val;
+      this.emitEeprom();
+      this.pushLog('rx', `ok ($${code}=${val} salvo na EEPROM virtual)`);
     } else if (cmd === '$$') {
-      this.pushLog('rx', `$30=${this.state.sMax} | $31=0 | $32=${this.state.laserModeEnabled ? 1 : 0} | $130=460 | $131=460 | $132=80`);
+      const sortedCodes = Object.keys(this.eepromMap)
+        .map(Number)
+        .sort((a, b) => a - b);
+      if (sortedCodes.length === 0) {
+        this.pushLog('rx', `$30=${this.state.sMax} | $31=0 | $32=${this.state.laserModeEnabled ? 1 : 0}`);
+      } else {
+        for (const c of sortedCodes) {
+          this.pushLog('rx', `$${c}=${this.eepromMap[c]}`);
+        }
+      }
+      this.emitEeprom();
     } else if (cmd.startsWith('G92')) {
       this.virtualWorkOffset = { ...this.state.mpos };
       this.state.wpos = { x: 0, y: 0, z: 0 };
@@ -599,6 +638,47 @@ export class GrblController {
       await this.sendCommand(`M3 S${s}`);
     } else {
       await this.sendCommand('M5');
+    }
+  }
+
+  public async readEeprom(): Promise<Record<number, number>> {
+    if (!this.state.connected) return this.getEeprom();
+    await this.sendCommand('$$');
+    return this.getEeprom();
+  }
+
+  public async writeEepromParam(code: number, value: number): Promise<void> {
+    if (!this.state.connected || !Number.isFinite(code) || !Number.isFinite(value)) return;
+    await this.sendCommand(`$${Math.round(code)}=${value}`);
+    this.eepromMap[Math.round(code)] = value;
+    this.emitEeprom();
+  }
+
+  public async restoreEepromBackup(entries: Record<number, number>): Promise<number> {
+    if (!this.state.connected) return 0;
+    const codes = Object.keys(entries)
+      .map(Number)
+      .filter((c) => Number.isFinite(c) && Number.isFinite(entries[c]))
+      .sort((a, b) => a - b);
+    let written = 0;
+    for (const c of codes) {
+      await this.writeEepromParam(c, entries[c]);
+      written++;
+    }
+    this.pushLog('sys', `Backup EEPROM restaurado (${written} parâmetros gravados).`);
+    return written;
+  }
+
+  public async runMacroLines(name: string, gcodeText: string): Promise<void> {
+    if (!this.state.connected || this.state.jobRunning) return;
+    const cmds = gcodeText
+      .split(/\r?\n/)
+      .map((l) => l.split(';')[0].trim())
+      .filter((l) => l.length > 0);
+    if (cmds.length === 0) return;
+    this.pushLog('sys', `Executando macro "${name}" (${cmds.length} comando${cmds.length > 1 ? 's' : ''})`);
+    for (const c of cmds) {
+      await this.sendCommand(c);
     }
   }
 

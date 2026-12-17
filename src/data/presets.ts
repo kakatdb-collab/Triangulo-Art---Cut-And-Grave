@@ -274,6 +274,8 @@ export function createDefaultLayers(material: MaterialPreset): CutLayerConfig[] 
       airAssist: false,
       kerfOffsetMm: 0,
       order: 1,
+      overscanMm: 2.5,
+      optimizePaths: true,
     },
     {
       id: 'layer-score',
@@ -290,6 +292,7 @@ export function createDefaultLayers(material: MaterialPreset): CutLayerConfig[] 
       airAssist: true,
       kerfOffsetMm: 0,
       order: 2,
+      optimizePaths: true,
     },
     {
       id: 'layer-cut',
@@ -306,6 +309,10 @@ export function createDefaultLayers(material: MaterialPreset): CutLayerConfig[] 
       airAssist: true,
       kerfOffsetMm: material.kerfMm,
       order: 3,
+      tabsEnabled: false,
+      tabsCount: 4,
+      tabWidthMm: 1.5,
+      optimizePaths: true,
     },
   ];
 }

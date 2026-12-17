@@ -6,6 +6,7 @@ import {
   PenTool,
   Pencil,
   QrCode,
+  Ruler,
   Shapes,
   Spline,
   Square,
@@ -132,6 +133,19 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
       >
         <Type className="w-4 h-4" />
         <span>Texto</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          setPopover('none');
+          onSelectTool(activeTool === 'measure' ? 'edit' : 'measure');
+        }}
+        className={railBtnClass(activeTool === 'measure')}
+        title="Régua / Paquímetro CAD 2D — medir peças, furos e encaixes (M)"
+      >
+        <Ruler className="w-4 h-4" />
+        <span>Régua</span>
       </button>
 
       <button

@@ -2,19 +2,41 @@ import {
   ArtworkImportMode,
   CadArtworkElement,
   LayerRole,
+  MaterialPreset,
   NormalizedArtworkPath,
+  PhotoDitheringAlgorithm,
   Point2D,
   VectorPath,
 } from '../types/cad';
 import { parseSvgToPanels } from './cadParsers';
+import { renderPhotoEngraveOutputs } from './photoEngraveOptimizer';
 import { vectorizeImageElement } from './vectorizer';
 
 export interface ProcessedArtworkResult {
   normalizedPaths: NormalizedArtworkPath[];
   aspectRatio: number;
   previewDataUrl: string;
+  materialPreviewDataUrl?: string;
+  afterBins32?: number[];
   pathCount: number;
 }
+
+const FALLBACK_MDF_MATERIAL: MaterialPreset = {
+  id: 'fallback-mdf',
+  name: 'MDF 3mm',
+  category: 'mdf',
+  thicknessMm: 3,
+  kerfMm: 0.14,
+  cutSpeedMmMin: 420,
+  cutPowerPct: 85,
+  cutPasses: 1,
+  zStepMm: 0,
+  engraveSpeedMmMin: 3600,
+  engravePowerPct: 32,
+  sheetCostPerM2: 38,
+  colorHex: '#c49a6c',
+  edgeBurnHex: '#4a2e14',
+};
 
 export function loadImageFromDataUrl(dataUrl: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -27,7 +49,7 @@ export function loadImageFromDataUrl(dataUrl: string): Promise<HTMLImageElement>
 
 /**
  * Converts a photo or drawing image into normalized 0..1 vector paths:
- * - 'photo-scanline': Floyd-Steinberg dithered serpentine laser engraving scanlines (great for portraits/photos)
+ * - 'photo-scanline': Calibrated contrast/gamma/sharpen + Jarvis/Stucki/Floyd/Atkinson/Halftone dithering -> serpentine laser engraving scanlines
  * - 'contour': Marching-Squares + Douglas-Peucker crisp outlines (great for logos, silhouettes, drawings & cutouts)
  */
 export async function processImageToNormalizedArtwork(
@@ -37,12 +59,19 @@ export async function processImageToNormalizedArtwork(
     threshold: number;
     invert: boolean;
     scanlineDensity: number;
+    contrast?: number;
+    brightness?: number;
+    gamma?: number;
+    sharpen?: number;
+    dithering?: PhotoDitheringAlgorithm;
+    material?: MaterialPreset;
   }
 ): Promise<ProcessedArtworkResult> {
   const aspectRatio = Math.max(
     0.15,
     Math.min(6, img.naturalWidth / Math.max(1, img.naturalHeight))
   );
+  const activeMat = options.material ?? FALLBACK_MDF_MATERIAL;
 
   if (options.mode === 'contour') {
     const refW = 100;
@@ -53,7 +82,12 @@ export async function processImageToNormalizedArtwork(
       minAreaPx: 14,
       targetWidthMm: refW,
       role: 'cut',
-      ditheringMode: 'none',
+      ditheringMode: options.dithering ?? 'jarvis',
+      contrast: options.contrast ?? 0,
+      brightness: options.brightness ?? 0,
+      gamma: options.gamma ?? 1,
+      sharpen: options.sharpen ?? 0,
+      material: activeMat,
     });
 
     const refH = Math.max(1, vec.panel.heightMm);
@@ -70,100 +104,70 @@ export async function processImageToNormalizedArtwork(
       normalizedPaths,
       aspectRatio,
       previewDataUrl: vec.ditherDataUrl,
+      materialPreviewDataUrl: vec.materialPreviewDataUrl,
+      afterBins32: vec.afterBins32,
       pathCount: normalizedPaths.length,
     };
   }
 
-  // Photo-scanline mode: Floyd-Steinberg dithering -> serpentine horizontal engraving runs
+  // Photo-scanline mode: Full laser-calibrated image enhancement + dithering -> serpentine horizontal runs
   const rows = Math.max(36, Math.min(110, Math.round(options.scanlineDensity)));
-  const cols = Math.max(36, Math.min(165, Math.round(rows * aspectRatio)));
+  const cols = Math.max(36, Math.min(175, Math.round(rows * aspectRatio)));
 
-  const canvas = document.createElement('canvas');
-  canvas.width = cols;
-  canvas.height = rows;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, cols, rows);
-  ctx.drawImage(img, 0, 0, cols, rows);
+  const rendered = renderPhotoEngraveOutputs(
+    img,
+    {
+      contrast: options.contrast ?? 18,
+      brightness: options.brightness ?? 0,
+      gamma: options.gamma ?? 1.12,
+      sharpen: options.sharpen ?? 32,
+      threshold: options.threshold,
+      invert: options.invert,
+      dithering: options.dithering ?? 'jarvis',
+    },
+    activeMat,
+    cols,
+    rows
+  );
 
-  const imgData = ctx.getImageData(0, 0, cols, rows);
-  const data = imgData.data;
+  // Also generate a sharper high-res preview (up to 240px) so the material burn simulator looks crisp in the panel
+  const previewRows = Math.max(120, Math.min(220, Math.round(200 / Math.max(0.5, aspectRatio))));
+  const previewCols = Math.max(120, Math.min(260, Math.round(previewRows * aspectRatio)));
+  const hiResPreview = renderPhotoEngraveOutputs(
+    img,
+    {
+      contrast: options.contrast ?? 18,
+      brightness: options.brightness ?? 0,
+      gamma: options.gamma ?? 1.12,
+      sharpen: options.sharpen ?? 32,
+      threshold: options.threshold,
+      invert: options.invert,
+      dithering: options.dithering ?? 'jarvis',
+    },
+    activeMat,
+    previewCols,
+    previewRows
+  );
 
-  // Build grayscale buffer with gentle auto-contrast stretch for crisp laser photo engraving
-  const gray = new Float32Array(cols * rows);
-  let minLum = 255;
-  let maxLum = 0;
-  for (let i = 0; i < cols * rows; i++) {
-    const alpha = data[i * 4 + 3] / 255;
-    const r = data[i * 4] * alpha + 255 * (1 - alpha);
-    const g = data[i * 4 + 1] * alpha + 255 * (1 - alpha);
-    const b = data[i * 4 + 2] * alpha + 255 * (1 - alpha);
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    const val = options.invert ? 255 - lum : lum;
-    gray[i] = val;
-    if (val < minLum) minLum = val;
-    if (val > maxLum) maxLum = val;
-  }
-
-  const range = Math.max(20, maxLum - minLum);
-  const errBuf = new Float32Array(cols * rows);
-  for (let i = 0; i < cols * rows; i++) {
-    errBuf[i] = ((gray[i] - minLum) / range) * 255;
-  }
-
-  const previewCanvas = document.createElement('canvas');
-  previewCanvas.width = cols;
-  previewCanvas.height = rows;
-  const pCtx = previewCanvas.getContext('2d')!;
-  const pImg = pCtx.createImageData(cols, rows);
-  const binary = new Uint8Array(cols * rows);
-
-  for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < cols; x++) {
-      const idx = y * cols + x;
-      const oldVal = errBuf[idx];
-      const isDark = oldVal < options.threshold;
-      const newVal = isDark ? 0 : 255;
-      binary[idx] = isDark ? 1 : 0;
-      const err = oldVal - newVal;
-
-      const px = idx * 4;
-      pImg.data[px] = newVal;
-      pImg.data[px + 1] = newVal;
-      pImg.data[px + 2] = newVal;
-      pImg.data[px + 3] = 255;
-
-      if (x + 1 < cols) errBuf[idx + 1] += (err * 7) / 16;
-      if (y + 1 < rows) {
-        if (x > 0) errBuf[idx + cols - 1] += (err * 3) / 16;
-        errBuf[idx + cols] += (err * 5) / 16;
-        if (x + 1 < cols) errBuf[idx + cols + 1] += (err * 1) / 16;
-      }
-    }
-  }
-
-  pCtx.putImageData(pImg, 0, 0);
-  const previewDataUrl = previewCanvas.toDataURL('image/png');
-
-  // Extract bidirectional (serpentine) horizontal engraving scanlines, merging 1px gaps only if segment budget is high
+  const binary = rendered.binary;
   const normalizedPaths: NormalizedArtworkPath[] = [];
-  const maxSegments = 2400;
+  const maxSegments = 2600;
 
-  for (let y = 0; y < rows; y++) {
+  for (let y = 0; y < rendered.rows; y++) {
     if (normalizedPaths.length >= maxSegments) break;
-    const ny = Number(((y + 0.5) / rows).toFixed(4));
+    const ny = Number(((y + 0.5) / rendered.rows).toFixed(4));
     const rowRuns: Array<{ x0: number; x1: number }> = [];
 
     let x = 0;
-    while (x < cols) {
-      if (binary[y * cols + x] === 1) {
+    while (x < rendered.cols) {
+      if (binary[y * rendered.cols + x] === 1) {
         const startX = x;
-        while (x < cols && binary[y * cols + x] === 1) {
+        while (x < rendered.cols && binary[y * rendered.cols + x] === 1) {
           x++;
         }
         rowRuns.push({
-          x0: Number((startX / cols).toFixed(4)),
-          x1: Number((x / cols).toFixed(4)),
+          x0: Number((startX / rendered.cols).toFixed(4)),
+          x1: Number((x / rendered.cols).toFixed(4)),
         });
       } else {
         x++;
@@ -197,7 +201,9 @@ export async function processImageToNormalizedArtwork(
   return {
     normalizedPaths,
     aspectRatio,
-    previewDataUrl,
+    previewDataUrl: hiResPreview.laserPreviewDataUrl,
+    materialPreviewDataUrl: hiResPreview.materialPreviewDataUrl,
+    afterBins32: hiResPreview.afterBins32,
     pathCount: normalizedPaths.length,
   };
 }

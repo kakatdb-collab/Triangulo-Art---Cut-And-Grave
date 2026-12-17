@@ -27,15 +27,11 @@ service cloud.firestore {
       return resource.data;
     }
 
-    // Strict RBAC Admin check: requires verified email for bootstrap owner OR persisted admin role
+    // Strict RBAC Admin lock: exclusive to Google-verified login of kakatdb@gmail.com
     function isAdmin() {
-      return isVerified() && (
-        request.auth.token.email == 'kakatdb@gmail.com'
-        || (
-          exists(/databases/$(database)/documents/users/$(request.auth.uid))
-          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
-        )
-      );
+      return isVerified()
+        && request.auth.token.email == 'kakatdb@gmail.com'
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
     }
 
     function isValidProject(data) {
@@ -401,6 +397,7 @@ service cloud.firestore {
             isVerified()
             && request.auth.uid == userId
             && request.auth.token.email == 'kakatdb@gmail.com'
+            && request.auth.token.firebase.sign_in_provider == 'google.com'
             && incoming().role == 'admin'
             && incoming().planId == 'studio'
             && incoming().accountStatus == 'active'

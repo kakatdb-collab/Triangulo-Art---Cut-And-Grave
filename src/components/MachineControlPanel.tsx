@@ -1,11 +1,13 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertOctagon,
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
   CheckCircle2,
+  Cpu,
   Crosshair,
   Frame,
   Gauge,
@@ -15,6 +17,7 @@ import {
   Pause,
   Play,
   Plug,
+  Plus,
   Power,
   Radio,
   Send,
@@ -24,15 +27,18 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Trash2,
   Unplug,
   UploadCloud,
   Usb,
+  Zap,
 } from 'lucide-react';
 import {
   ConsoleLogEntry,
   DetectedHardwareInfo,
   GCodeProgram,
   GrblMachineState,
+  GrblMacro,
   JobOriginAnchor,
   LaserPresetMode,
   MachineProfile,
@@ -44,6 +50,25 @@ import {
 } from '../types/cad';
 import { grblController } from '../engine/grblController';
 import { LaserRecommendation } from '../engine/laserAdvisor';
+import { buildDefaultGrblMacros } from '../data/grblEepromCatalog';
+import { EepromEditorModal } from './EepromEditorModal';
+
+const CUSTOM_MACROS_STORAGE_KEY = 'cutandgrave_grbl_macros_v1';
+
+function loadCustomMacros(): GrblMacro[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_MACROS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (m): m is GrblMacro =>
+        Boolean(m && typeof m.id === 'string' && typeof m.name === 'string' && typeof m.gcode === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
 
 interface MachineControlPanelProps {
   machine: MachineProfile;
@@ -134,12 +159,76 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
     focus8mm: false,
     airAssist: false,
   });
+  const [allowLintOverride, setAllowLintOverride] = useState(false);
+  const [eepromModalOpen, setEepromModalOpen] = useState(false);
+  const [customMacros, setCustomMacros] = useState<GrblMacro[]>(() => loadCustomMacros());
+  const [addingMacro, setAddingMacro] = useState(false);
+  const [newMacroName, setNewMacroName] = useState('');
+  const [newMacroGcode, setNewMacroGcode] = useState('');
+  const [runningMacroId, setRunningMacroId] = useState<string | null>(null);
+
+  const builtinMacros = useMemo(() => buildDefaultGrblMacros(machine), [machine]);
+  const allMacros = useMemo(() => [...builtinMacros, ...customMacros], [builtinMacros, customMacros]);
+
+  const criticalLintIssues = useMemo(
+    () => gcodeProgram.lintIssues.filter((i) => i.severity === 'critical'),
+    [gcodeProgram.lintIssues]
+  );
+  const warningLintIssues = useMemo(
+    () => gcodeProgram.lintIssues.filter((i) => i.severity === 'warning'),
+    [gcodeProgram.lintIssues]
+  );
+  const lintBlocked = criticalLintIssues.length > 0 && !allowLintOverride;
 
   const allSafe = safetyChecked.goggles && safetyChecked.focus8mm && safetyChecked.airAssist;
   const pctDone =
     machineState.jobLineTotal > 0
       ? Math.round((machineState.jobLineCurrent / machineState.jobLineTotal) * 100)
       : 0;
+
+  const handleAddCustomMacro = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newMacroName.trim();
+    const cleanCode = newMacroGcode.trim();
+    if (!cleanName || !cleanCode) return;
+    const created: GrblMacro = {
+      id: `macro-custom-${Date.now()}`,
+      name: cleanName.slice(0, 32),
+      gcode: cleanCode.slice(0, 800),
+      color: 'accent',
+      builtin: false,
+    };
+    const next = [...customMacros, created];
+    setCustomMacros(next);
+    try {
+      localStorage.setItem(CUSTOM_MACROS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+    setNewMacroName('');
+    setNewMacroGcode('');
+    setAddingMacro(false);
+  };
+
+  const handleDeleteCustomMacro = (id: string) => {
+    const next = customMacros.filter((m) => m.id !== id);
+    setCustomMacros(next);
+    try {
+      localStorage.setItem(CUSTOM_MACROS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleExecuteMacro = async (macro: GrblMacro) => {
+    if (!machineState.connected || machineState.jobRunning) return;
+    setRunningMacroId(macro.id);
+    try {
+      await grblController.runMacroLines(macro.name, macro.gcode);
+    } finally {
+      setRunningMacroId(null);
+    }
+  };
 
   const handleConnectUsb = async () => {
     setConnectError(null);
@@ -587,17 +676,81 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           </label>
         </div>
 
+        {/* Pre-Cut Bed Collision & G-Code Safety Linter (UGS / CNCjs style) */}
+        <div
+          className={`p-2 rounded-md border text-[10.5px] space-y-1 ${
+            criticalLintIssues.length > 0
+              ? 'border-red-500/50 bg-red-500/10 text-red-200'
+              : warningLintIssues.length > 0
+                ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 font-semibold">
+            <span className="flex items-center gap-1.5">
+              {criticalLintIssues.length > 0 ? (
+                <AlertOctagon className="w-3.5 h-3.5 text-red-400 shrink-0" />
+              ) : warningLintIssues.length > 0 ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              )}
+              Linter Pré-Corte (Limites da Mesa)
+            </span>
+            <span className="font-mono text-[10px]">
+              {criticalLintIssues.length > 0
+                ? `${criticalLintIssues.length} crítico(s)`
+                : warningLintIssues.length > 0
+                  ? `${warningLintIssues.length} aviso(s)`
+                  : 'Mesa OK'}
+            </span>
+          </div>
+
+          {gcodeProgram.lintIssues.length === 0 ? (
+            <div className="text-[10px] opacity-90">
+              Trajetória verificada dentro de {machine.bedWidthMm}×{machine.bedHeightMm} mm · M5 seguro
+              {gcodeProgram.rapidSavedMm && gcodeProgram.rapidSavedMm > 1
+                ? ` · -${gcodeProgram.rapidSavedMm.toFixed(0)} mm G0`
+                : ''}
+              {gcodeProgram.tabsInserted ? ` · ${gcodeProgram.tabsInserted} tabs` : ''}
+              {gcodeProgram.overscanLines ? ` · Overscan ativo` : ''}.
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {gcodeProgram.lintIssues.slice(0, 3).map((issue, idx) => (
+                <div key={`${issue.code}-${idx}`} className="text-[10px] leading-snug">
+                  <span className="font-mono font-semibold">L{issue.lineNumber} [{issue.code}]:</span>{' '}
+                  {issue.message}
+                </div>
+              ))}
+              {criticalLintIssues.length > 0 && (
+                <label className="flex items-center gap-1.5 pt-1 text-[10px] text-red-100 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allowLintOverride}
+                    onChange={(e) => setAllowLintOverride(e.target.checked)}
+                    className="accent-red-500"
+                  />
+                  <span>Assumir risco e liberar corte mesmo com alerta de colisão/limite</span>
+                </label>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* Job Action Buttons */}
         <div className="grid grid-cols-2 gap-1.5 pt-1">
           {!machineState.jobRunning ? (
             <button
               type="button"
-              disabled={!machineState.connected || !allSafe}
+              disabled={!machineState.connected || !allSafe || lintBlocked}
               onClick={() => onRequestStartCut(gcodeProgram.lines)}
               className="col-span-2 py-2 px-3 rounded-md btn-accent font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
             >
               <Play className="w-4 h-4" />
-              Iniciar Corte ({gcodeProgram.lines.length} linhas)
+              {lintBlocked
+                ? 'Bloqueado pelo Linter (Fora dos Limites)'
+                : `Iniciar Corte (${gcodeProgram.lines.length} linhas)`}
             </button>
           ) : (
             <>
@@ -946,6 +1099,111 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
         )}
       </div>
 
+      {/* Custom GRBL Macros & Portuguese EEPROM ($$) Editor (CNCjs / ioSender / UGS) */}
+      <div className="pt-2 border-t border-hairline space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold flex items-center gap-1.5">
+            <Zap className="w-3.5 h-3.5 text-[var(--accent)]" />
+            Macros & EEPROM ($$)
+          </span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setAddingMacro((v) => !v)}
+              className="px-2 py-0.5 rounded border border-hairline surface-elevated hover:border-[var(--accent)] text-[10px] font-medium flex items-center gap-1"
+            >
+              <Plus className="w-3 h-3" />
+              Nova Macro
+            </button>
+            <button
+              type="button"
+              onClick={() => setEepromModalOpen(true)}
+              className="px-2 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 text-[10px] font-semibold flex items-center gap-1"
+            >
+              <Cpu className="w-3 h-3" />
+              EEPROM $$
+            </button>
+          </div>
+        </div>
+
+        {/* Macro Quick Buttons Grid */}
+        <div className="grid grid-cols-2 gap-1.5">
+          {allMacros.map((macro) => (
+            <div key={macro.id} className="relative group flex">
+              <button
+                type="button"
+                disabled={!machineState.connected || machineState.jobRunning || runningMacroId === macro.id}
+                onClick={() => void handleExecuteMacro(macro)}
+                title={`${macro.description ? `${macro.description}\n` : ''}G-Code: ${macro.gcode.replace(/\n/g, ' ; ')}`}
+                className={`flex-1 px-2 py-1.5 rounded-md border text-[10.5px] font-medium text-left truncate transition-colors disabled:opacity-40 ${
+                  macro.color === 'emerald'
+                    ? 'border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-200'
+                    : macro.color === 'amber'
+                      ? 'border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200'
+                      : macro.color === 'sky'
+                        ? 'border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 text-sky-200'
+                        : macro.color === 'rose'
+                          ? 'border-red-500/35 bg-red-500/10 hover:bg-red-500/20 text-red-200'
+                          : 'border-hairline surface-elevated hover:border-[var(--accent)]'
+                }`}
+              >
+                {runningMacroId === macro.id ? 'Executando...' : macro.name}
+              </button>
+              {!macro.builtin && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteCustomMacro(macro.id)}
+                  title="Remover macro personalizada"
+                  className="ml-1 px-1.5 rounded border border-hairline surface-panel text-muted hover:text-red-400"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {/* Inline Add Custom Macro Form */}
+        {addingMacro && (
+          <form
+            onSubmit={handleAddCustomMacro}
+            className="p-2 rounded-lg border border-hairline surface-elevated space-y-1.5"
+          >
+            <input
+              type="text"
+              value={newMacroName}
+              onChange={(e) => setNewMacroName(e.target.value)}
+              placeholder="Nome da macro (ex: Z-Probe Foco 8mm)"
+              className="w-full px-2 py-1 rounded border border-hairline surface-panel text-[11px]"
+              required
+            />
+            <textarea
+              rows={3}
+              value={newMacroGcode}
+              onChange={(e) => setNewMacroGcode(e.target.value)}
+              placeholder={'Comandos G-Code (um por linha)\nEx:\nG91\nG0 Z-8\nG90'}
+              className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono text-[10.5px]"
+              required
+            />
+            <div className="flex justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setAddingMacro(false)}
+                className="px-2 py-1 rounded border border-hairline text-[10px] text-muted"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="px-2.5 py-1 rounded btn-accent text-[10px] font-semibold"
+              >
+                Salvar Macro
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
       {/* GRBL Console + Portuguese Alarm Translator */}
       <div className="pt-2 border-t border-hairline space-y-1.5">
         <div className="flex items-center justify-between text-[11px] text-muted">
@@ -955,11 +1213,11 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           <div className="flex gap-1.5 font-mono text-[10px]">
             <button
               type="button"
-              disabled={!machineState.connected}
-              onClick={() => void grblController.sendCommand('$$')}
-              className="hover:text-[var(--accent)] disabled:opacity-40"
+              onClick={() => setEepromModalOpen(true)}
+              className="hover:text-[var(--accent)]"
+              title="Abrir Editor EEPROM ($$) em Português"
             >
-              $$
+              Editor $$
             </button>
             <button
               type="button"
@@ -1027,6 +1285,13 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           </button>
         </form>
       </div>
+
+      <EepromEditorModal
+        open={eepromModalOpen}
+        connected={machineState.connected}
+        machine={machine}
+        onClose={() => setEepromModalOpen(false)}
+      />
     </div>
   );
 };

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { SaasPlanConfig, SaasUserProfile } from '../types/cad';
 import {
+  BOOTSTRAP_ADMIN_EMAIL,
   resendVerificationEmail,
   sendResetPassword,
   signInWithEmail,
@@ -303,6 +304,16 @@ export const AccountAuthModal: React.FC<AccountAuthModalProps> = ({
                 Continuar com Google (inclui Google Drive)
               </button>
 
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-hairline surface-elevated text-[11px] text-muted">
+                <span className="flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                  <span>
+                    Administração principal vinculada à conta Google{' '}
+                    <span className="font-mono text-[var(--text-primary)]">{BOOTSTRAP_ADMIN_EMAIL}</span>
+                  </span>
+                </span>
+              </div>
+
               {/* Plans Overview */}
               <div className="pt-2 border-t border-hairline space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -365,6 +376,14 @@ export const AccountAuthModal: React.FC<AccountAuthModalProps> = ({
                     </span>
                   </div>
                   <div className="text-muted font-mono text-[11px] truncate">{user.email}</div>
+                  {user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase() && (
+                    <div className="flex items-center gap-1.5 text-[11px] text-emerald-400 pt-0.5">
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        Conta Admin Google verificada ({BOOTSTRAP_ADMIN_EMAIL})
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">

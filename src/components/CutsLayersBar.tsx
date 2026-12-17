@@ -71,10 +71,10 @@ export const CutsLayersBar: React.FC<CutsLayersBarProps> = ({
           <span className="font-display font-semibold text-xs">Cortes e Camadas</span>
           <span
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-medium"
-            title="Regra CAM travada: a gravação sempre termina antes do corte para a peça nunca se mover."
+            title="Regra CAM travada: gravação sempre termina antes do corte, furos internos antes dos contornos externos e deslocamentos G0 minimizados."
           >
             <Lock className="w-2.5 h-2.5" />
-            1º Gravação → 2º Risco → 3º Corte
+            1º Gravação → 2º Risco → 3º Corte · Furos → Externos · G0 Otimizado
           </span>
 
           {/* 4 Selectable Optimization Modes */}
@@ -145,6 +145,7 @@ export const CutsLayersBar: React.FC<CutsLayersBarProps> = ({
               </th>
               <th className="py-1 px-1.5 font-medium text-right">Passes</th>
               <th className="py-1 px-1.5 font-medium text-right">Z-Step (mm)</th>
+              <th className="py-1 px-1.5 font-medium text-left">CAM (Tabs / Overscan)</th>
               <th className="py-1 pl-1.5 font-medium text-center">Air</th>
             </tr>
           </thead>
@@ -236,6 +237,86 @@ export const CutsLayersBar: React.FC<CutsLayersBarProps> = ({
                     title="Descida do eixo Z a cada passe"
                     className="w-14 px-1.5 py-0.5 rounded border border-hairline surface-elevated text-right disabled:opacity-35"
                   />
+                </td>
+                <td className="py-1 px-1.5 whitespace-nowrap">
+                  {layer.role === 'cut' ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <label
+                        className="inline-flex items-center gap-1 cursor-pointer font-sans text-[10px] text-muted"
+                        title="Pontes de retenção (Tabs/Bridges): mantém peças pequenas presas na chapa durante o corte"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(layer.tabsEnabled)}
+                          onChange={(e) =>
+                            onUpdateLayer(layer.id, {
+                              tabsEnabled: e.target.checked,
+                              tabsCount: layer.tabsCount ?? 4,
+                              tabWidthMm: layer.tabWidthMm ?? 1.5,
+                            })
+                          }
+                          className="accent-[var(--accent)]"
+                        />
+                        <span>Tabs</span>
+                      </label>
+                      {layer.tabsEnabled && (
+                        <>
+                          <input
+                            type="number"
+                            min={2}
+                            max={12}
+                            value={layer.tabsCount ?? 4}
+                            onChange={(e) =>
+                              onUpdateLayer(layer.id, {
+                                tabsCount: Math.max(2, Math.min(12, Number(e.target.value) || 4)),
+                              })
+                            }
+                            title="Quantidade de pontes por contorno externo"
+                            className="w-10 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
+                          />
+                          <span className="text-[9px] text-subtle">×</span>
+                          <input
+                            type="number"
+                            min={0.6}
+                            max={5}
+                            step={0.2}
+                            value={layer.tabWidthMm ?? 1.5}
+                            onChange={(e) =>
+                              onUpdateLayer(layer.id, {
+                                tabWidthMm: Math.max(0.6, Math.min(5, Number(e.target.value) || 1.5)),
+                              })
+                            }
+                            title="Largura de cada ponte em mm"
+                            className="w-12 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
+                          />
+                          <span className="text-[9px] text-subtle">mm</span>
+                        </>
+                      )}
+                    </div>
+                  ) : layer.role === 'engrave' ? (
+                    <div
+                      className="inline-flex items-center gap-1"
+                      title="Overscan: rampa de aceleração com laser apagado nas bordas para fotos sem bordas queimadas"
+                    >
+                      <span className="font-sans text-[10px] text-muted">Overscan</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={6}
+                        step={0.5}
+                        value={layer.overscanMm ?? 2.5}
+                        onChange={(e) =>
+                          onUpdateLayer(layer.id, {
+                            overscanMm: Math.max(0, Math.min(6, Number(e.target.value) || 0)),
+                          })
+                        }
+                        className="w-12 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
+                      />
+                      <span className="text-[9px] text-subtle">mm</span>
+                    </div>
+                  ) : (
+                    <span className="font-sans text-[10px] text-subtle">G0 Otimizado</span>
+                  )}
                 </td>
                 <td className="py-1 pl-1.5 text-center">
                   <button

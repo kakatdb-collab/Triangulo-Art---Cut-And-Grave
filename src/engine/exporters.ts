@@ -259,12 +259,98 @@ export function generateGCodeProgram(
   let cutLengthMm = 0;
   let rapidLengthMm = 0;
   let estimatedSeconds = 0;
+  let tabsInserted = 0;
+  let overscanLines = 0;
+  let rapidSavedMm = 0;
 
   const rapidMmSec = Math.max(10, machine.rapidSpeedMmMin / 60);
   const isMarlin = machine.postProcessor === 'marlin';
   const isCncSpindle = machine.equipmentType === 'cnc-spindle' || !machine.laserMode;
   const laserOnCmd = isMarlin ? 'M106' : isCncSpindle ? 'M3' : 'M4'; // M4 = GRBL Dynamic Laser Power; M3 = CNC Spindle
   const laserOffCmd = isMarlin ? 'M107' : 'M5';
+
+  const clampBedX = (x: number): number => {
+    if (startFrom !== 'absolute') return Number(x.toFixed(3));
+    return Number(Math.max(0.1, Math.min(machine.bedWidthMm - 0.1, x)).toFixed(3));
+  };
+
+  // Splits a closed outer contour into sub-polylines separated by uncut holding tabs (bridges)
+  const splitClosedPathWithHoldingTabs = (
+    pts: Point2D[],
+    tabsCount: number,
+    tabWidthMm: number
+  ): { subPaths: Point2D[][]; tabsCountUsed: number } => {
+    if (pts.length < 3) return { subPaths: [pts], tabsCountUsed: 0 };
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const isClosedLoop = Math.hypot(first.x - last.x, first.y - last.y) < 0.6;
+    if (!isClosedLoop) return { subPaths: [pts], tabsCountUsed: 0 };
+
+    const safeCount = Math.max(2, Math.min(12, Math.round(tabsCount)));
+    const safeWidth = Math.max(0.6, Math.min(6, tabWidthMm));
+
+    // Build cumulative arc length table
+    const cumLen: number[] = [0];
+    let totalLen = 0;
+    for (let i = 1; i < pts.length; i++) {
+      totalLen += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+      cumLen.push(totalLen);
+    }
+
+    // Do not insert tabs on tiny paths where bridges would destroy geometry
+    if (totalLen < Math.max(24, safeCount * safeWidth * 3)) {
+      return { subPaths: [pts], tabsCountUsed: 0 };
+    }
+
+    const sampleAt = (dist: number): Point2D => {
+      const target = Math.max(0, Math.min(totalLen, dist));
+      for (let i = 1; i < cumLen.length; i++) {
+        if (cumLen[i] >= target) {
+          const segLen = Math.max(1e-6, cumLen[i] - cumLen[i - 1]);
+          const t = (target - cumLen[i - 1]) / segLen;
+          return {
+            x: Number((pts[i - 1].x + (pts[i].x - pts[i - 1].x) * t).toFixed(3)),
+            y: Number((pts[i - 1].y + (pts[i].y - pts[i - 1].y) * t).toFixed(3)),
+          };
+        }
+      }
+      return pts[pts.length - 1];
+    };
+
+    const step = totalLen / safeCount;
+    const halfTab = safeWidth / 2;
+    const cutIntervals: Array<[number, number]> = [];
+    let cursor = 0;
+    for (let i = 0; i < safeCount; i++) {
+      const center = (i + 0.5) * step;
+      const gapStart = Math.max(cursor + 0.5, center - halfTab);
+      const gapEnd = Math.min(totalLen - 0.5, center + halfTab);
+      if (gapStart > cursor + 0.3) {
+        cutIntervals.push([cursor, gapStart]);
+      }
+      cursor = gapEnd;
+    }
+    if (totalLen - cursor > 0.3) {
+      cutIntervals.push([cursor, totalLen]);
+    }
+
+    const subPaths: Point2D[][] = [];
+    for (const [s0, s1] of cutIntervals) {
+      const sub: Point2D[] = [sampleAt(s0)];
+      for (let i = 1; i < cumLen.length - 1; i++) {
+        if (cumLen[i] > s0 + 0.05 && cumLen[i] < s1 - 0.05) {
+          sub.push(pts[i]);
+        }
+      }
+      sub.push(sampleAt(s1));
+      if (sub.length >= 2) subPaths.push(sub);
+    }
+
+    return {
+      subPaths: subPaths.length > 0 ? subPaths : [pts],
+      tabsCountUsed: subPaths.length > 1 ? safeCount : 0,
+    };
+  };
 
   lines.push(`; ========================================================`);
   lines.push(`; Cut And Grave — Pós-Processador: ${machine.postProcessor.toUpperCase()}`);
@@ -328,6 +414,7 @@ export function generateGCodeProgram(
     type JobItem = {
       panel: CadPanel;
       points: Point2D[];
+      closed: boolean;
       isHole: boolean;
       role: 'cut' | 'engrave' | 'score';
       powerPct: number;
@@ -343,6 +430,7 @@ export function generateGCodeProgram(
           items.push({
             panel,
             points: p.points.map((pt) => mapPoint(panel, pt)),
+            closed: Boolean(p.closed),
             isHole: Boolean(p.isHole),
             role: p.role,
             powerPct: p.powerPctOverride ?? layer.powerPct,
@@ -354,40 +442,119 @@ export function generateGCodeProgram(
     }
     if (items.length === 0) continue;
 
-    // Split holes vs perimeters and order each group by Nearest-Neighbor
+    // Split holes vs perimeters and optimize each group with bidirectional reversal & vertex rotation
     const holes = items.filter((it) => it.isHole);
     const outers = items.filter((it) => !it.isHole);
+    const shouldOptimize = layer.optimizePaths !== false;
 
-    const sortNearest = (list: JobItem[]): JobItem[] => {
+    const measureRapid = (list: JobItem[], startX: number, startY: number): number => {
+      let rx = startX;
+      let ry = startY;
+      let sum = 0;
+      for (const it of list) {
+        sum += Math.hypot(it.points[0].x - rx, it.points[0].y - ry);
+        const end = it.points[it.points.length - 1];
+        rx = end.x;
+        ry = end.y;
+      }
+      return sum;
+    };
+
+    const optimizeGroup = (list: JobItem[], startX: number, startY: number): { sorted: JobItem[]; endX: number; endY: number; saved: number } => {
+      if (!shouldOptimize || list.length <= 1) {
+        const last = list[list.length - 1];
+        const endPt = last ? last.points[last.points.length - 1] : { x: startX, y: startY };
+        return { sorted: list, endX: endPt.x, endY: endPt.y, saved: 0 };
+      }
+
+      const baseline = measureRapid(list, startX, startY);
       const rem = [...list];
       const sorted: JobItem[] = [];
-      let rx = curX;
-      let ry = curY;
+      let rx = startX;
+      let ry = startY;
+      let optRapid = 0;
+
       while (rem.length > 0) {
         let bestIdx = 0;
         let bestDist = Infinity;
+        let bestReverse = false;
+        let bestClosedRot = 0;
+
         for (let i = 0; i < rem.length; i++) {
-          const p0 = rem[i].points[0];
-          const d = Math.hypot(p0.x - rx, p0.y - ry);
-          if (d < bestDist) {
-            bestDist = d;
+          const pts = rem[i].points;
+          const dStart = Math.hypot(pts[0].x - rx, pts[0].y - ry);
+          if (dStart < bestDist) {
+            bestDist = dStart;
             bestIdx = i;
+            bestReverse = false;
+            bestClosedRot = 0;
+          }
+
+          if (!rem[i].closed) {
+            const lastPt = pts[pts.length - 1];
+            const dEnd = Math.hypot(lastPt.x - rx, lastPt.y - ry);
+            if (dEnd < bestDist) {
+              bestDist = dEnd;
+              bestIdx = i;
+              bestReverse = true;
+              bestClosedRot = 0;
+            }
+          } else if (pts.length > 3 && pts.length <= 120) {
+            // For closed loops, check if starting from a closer vertex saves rapid travel
+            const closedLoop = Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y) < 0.6;
+            if (closedLoop) {
+              for (let v = 1; v < pts.length - 1; v++) {
+                const dv = Math.hypot(pts[v].x - rx, pts[v].y - ry);
+                if (dv < bestDist) {
+                  bestDist = dv;
+                  bestIdx = i;
+                  bestReverse = false;
+                  bestClosedRot = v;
+                }
+              }
+            }
           }
         }
+
         const picked = rem.splice(bestIdx, 1)[0];
-        sorted.push(picked);
-        const lastP = picked.points[picked.points.length - 1];
+        let finalPts = picked.points;
+        if (bestReverse) {
+          finalPts = [...picked.points].reverse();
+        } else if (bestClosedRot > 0) {
+          const ring = picked.points.slice(0, -1);
+          const rotated = [...ring.slice(bestClosedRot), ...ring.slice(0, bestClosedRot)];
+          rotated.push(rotated[0]);
+          finalPts = rotated;
+        }
+
+        sorted.push({ ...picked, points: finalPts });
+        optRapid += bestDist;
+        const lastP = finalPts[finalPts.length - 1];
         rx = lastP.x;
         ry = lastP.y;
       }
-      return sorted;
+
+      return { sorted, endX: rx, endY: ry, saved: Math.max(0, baseline - optRapid) };
     };
 
-    const orderedItems = [...sortNearest(holes), ...sortNearest(outers)];
+    const optHoles = optimizeGroup(holes, curX, curY);
+    const optOuters = optimizeGroup(outers, optHoles.endX, optHoles.endY);
+    rapidSavedMm += optHoles.saved + optOuters.saved;
+
+    const orderedItems = [...optHoles.sorted, ...optOuters.sorted];
     const maxLayerPasses = Math.max(1, layer.passes, ...orderedItems.map((it) => it.passes));
+    const layerOverscanMm =
+      layer.role === 'engrave' && !isCncSpindle ? Math.max(0, Math.min(6, layer.overscanMm ?? 0)) : 0;
+    const layerTabsActive = layer.role === 'cut' && Boolean(layer.tabsEnabled);
+    const layerTabsCount = layer.tabsCount ?? 4;
+    const layerTabWidthMm = layer.tabWidthMm ?? 1.5;
 
     lines.push('');
-    lines.push(`; --- CAMADA: ${layer.name} (${layer.speedMmMin} mm/min · ${layer.powerPct}% · ${layer.passes}x) ---`);
+    lines.push(
+      `; --- CAMADA: ${layer.name} (${layer.speedMmMin} mm/min · ${layer.powerPct}% · ${layer.passes}x${
+        layerTabsActive ? ` · Tabs ${layerTabsCount}x${layerTabWidthMm}mm` : ''
+      }${layerOverscanMm > 0 ? ` · Overscan ${layerOverscanMm.toFixed(1)}mm` : ''}) ---`
+    );
     if (layer.airAssist && machine.airAssist && !isMarlin) {
       lines.push('M8 ; Ligar Air Assist');
     }
@@ -404,54 +571,154 @@ export function generateGCodeProgram(
         const itemSValue = Math.round((item.powerPct / 100) * machine.sMax);
         const itemFeedMmSec = Math.max(1, item.speedMmMin / 60);
 
-        const p0 = item.points[0];
-        const rDist = Math.hypot(p0.x - curX, p0.y - curY);
-        if (rDist > 0.01) {
-          const lineIdx = lines.length;
-          lines.push(`G0 X${p0.x.toFixed(3)} Y${p0.y.toFixed(3)}`);
-          segments.push({
-            lineIndex: lineIdx,
-            type: 'rapid',
-            from: { x: curX, y: curY },
-            to: { x: p0.x, y: p0.y },
-            z: curZ,
-            powerPct: 0,
-            feedMmMin: machine.rapidSpeedMmMin,
-            layerId: layer.id,
-          });
-          rapidLengthMm += rDist;
-          estimatedSeconds += rDist / rapidMmSec;
-          curX = p0.x;
-          curY = p0.y;
-        }
+        // Raster Overscan for horizontal engraving scanlines (prevents dark burnt edges at turnaround)
+        if (
+          layerOverscanMm > 0.05 &&
+          item.points.length === 2 &&
+          Math.abs(item.points[1].y - item.points[0].y) <= 0.15 &&
+          Math.abs(item.points[1].x - item.points[0].x) >= 0.25
+        ) {
+          const p0 = item.points[0];
+          const p1 = item.points[1];
+          const dir = p1.x >= p0.x ? 1 : -1;
+          const leadInX = clampBedX(p0.x - dir * layerOverscanMm);
+          const leadOutX = clampBedX(p1.x + dir * layerOverscanMm);
 
-        lines.push(
-          isMarlin ? `M106 S${Math.round((item.powerPct / 100) * 255)}` : `${laserOnCmd} S${itemSValue}`
-        );
+          const rDist = Math.hypot(leadInX - curX, p0.y - curY);
+          if (rDist > 0.01) {
+            const rIdx = lines.length;
+            lines.push(`G0 X${leadInX.toFixed(3)} Y${p0.y.toFixed(3)}`);
+            segments.push({
+              lineIndex: rIdx,
+              type: 'rapid',
+              from: { x: curX, y: curY },
+              to: { x: leadInX, y: p0.y },
+              z: curZ,
+              powerPct: 0,
+              feedMmMin: machine.rapidSpeedMmMin,
+              layerId: layer.id,
+            });
+            rapidLengthMm += rDist;
+            estimatedSeconds += rDist / rapidMmSec;
+            curX = leadInX;
+            curY = p0.y;
+          }
 
-        for (let k = 1; k < item.points.length; k++) {
-          const pk = item.points[k];
-          const segDist = Math.hypot(pk.x - curX, pk.y - curY);
-          const lineIdx = lines.length;
-          const feedToken = k === 1 ? ` F${Math.round(item.speedMmMin)}` : '';
-          lines.push(`G1 X${pk.x.toFixed(3)} Y${pk.y.toFixed(3)}${feedToken}`);
+          // Lead-in ramp with S0 (laser off while accelerating)
+          if (Math.abs(p0.x - leadInX) > 0.05) {
+            const liDist = Math.abs(p0.x - leadInX);
+            lines.push(isMarlin ? 'M106 S0' : `${laserOnCmd} S0`);
+            lines.push(`G1 X${p0.x.toFixed(3)} Y${p0.y.toFixed(3)} F${Math.round(item.speedMmMin)} S0`);
+            estimatedSeconds += liDist / itemFeedMmSec;
+            curX = p0.x;
+            curY = p0.y;
+          }
+
+          // Burn active scanline
+          lines.push(
+            isMarlin ? `M106 S${Math.round((item.powerPct / 100) * 255)}` : `${laserOnCmd} S${itemSValue}`
+          );
+          const burnIdx = lines.length;
+          lines.push(
+            `G1 X${p1.x.toFixed(3)} Y${p1.y.toFixed(3)} F${Math.round(item.speedMmMin)}${isMarlin ? '' : ` S${itemSValue}`}`
+          );
+          const burnDist = Math.hypot(p1.x - curX, p1.y - curY);
           segments.push({
-            lineIndex: lineIdx,
+            lineIndex: burnIdx,
             type: item.role,
             from: { x: curX, y: curY },
-            to: { x: pk.x, y: pk.y },
+            to: { x: p1.x, y: p1.y },
             z: curZ,
             powerPct: item.powerPct,
             feedMmMin: item.speedMmMin,
             layerId: layer.id,
           });
-          cutLengthMm += segDist;
-          estimatedSeconds += segDist / itemFeedMmSec;
-          curX = pk.x;
-          curY = pk.y;
+          cutLengthMm += burnDist;
+          estimatedSeconds += burnDist / itemFeedMmSec;
+          curX = p1.x;
+          curY = p1.y;
+
+          // Lead-out deceleration ramp with S0
+          if (Math.abs(leadOutX - p1.x) > 0.05) {
+            const loDist = Math.abs(leadOutX - p1.x);
+            if (isMarlin) lines.push('M106 S0');
+            lines.push(`G1 X${leadOutX.toFixed(3)} Y${p1.y.toFixed(3)} S0`);
+            estimatedSeconds += loDist / itemFeedMmSec;
+            curX = leadOutX;
+            curY = p1.y;
+          }
+          lines.push(laserOffCmd);
+          overscanLines++;
+          continue;
         }
 
-        lines.push(laserOffCmd);
+        // Apply Holding Tabs / Bridges on closed outer cut perimeters (keeps small parts anchored!)
+        let subPolylines: Point2D[][] = [item.points];
+        if (layerTabsActive && !item.isHole && item.closed) {
+          const tabResult = splitClosedPathWithHoldingTabs(
+            item.points,
+            layerTabsCount,
+            layerTabWidthMm
+          );
+          subPolylines = tabResult.subPaths;
+          if (pass === 0 && tabResult.tabsCountUsed > 0) {
+            tabsInserted += tabResult.tabsCountUsed;
+          }
+        }
+
+        for (let subIdx = 0; subIdx < subPolylines.length; subIdx++) {
+          const pts = subPolylines[subIdx];
+          if (pts.length < 2) continue;
+          const p0 = pts[0];
+          const rDist = Math.hypot(p0.x - curX, p0.y - curY);
+          if (rDist > 0.01) {
+            const lineIdx = lines.length;
+            const bridgeNote = subIdx > 0 ? ' ; Ponte de retenção (Tab)' : '';
+            lines.push(`G0 X${p0.x.toFixed(3)} Y${p0.y.toFixed(3)}${bridgeNote}`);
+            segments.push({
+              lineIndex: lineIdx,
+              type: 'rapid',
+              from: { x: curX, y: curY },
+              to: { x: p0.x, y: p0.y },
+              z: curZ,
+              powerPct: 0,
+              feedMmMin: machine.rapidSpeedMmMin,
+              layerId: layer.id,
+            });
+            rapidLengthMm += rDist;
+            estimatedSeconds += rDist / rapidMmSec;
+            curX = p0.x;
+            curY = p0.y;
+          }
+
+          lines.push(
+            isMarlin ? `M106 S${Math.round((item.powerPct / 100) * 255)}` : `${laserOnCmd} S${itemSValue}`
+          );
+
+          for (let k = 1; k < pts.length; k++) {
+            const pk = pts[k];
+            const segDist = Math.hypot(pk.x - curX, pk.y - curY);
+            const lineIdx = lines.length;
+            const feedToken = k === 1 ? ` F${Math.round(item.speedMmMin)}` : '';
+            lines.push(`G1 X${pk.x.toFixed(3)} Y${pk.y.toFixed(3)}${feedToken}`);
+            segments.push({
+              lineIndex: lineIdx,
+              type: item.role,
+              from: { x: curX, y: curY },
+              to: { x: pk.x, y: pk.y },
+              z: curZ,
+              powerPct: item.powerPct,
+              feedMmMin: item.speedMmMin,
+              layerId: layer.id,
+            });
+            cutLengthMm += segDist;
+            estimatedSeconds += segDist / itemFeedMmSec;
+            curX = pk.x;
+            curY = pk.y;
+          }
+
+          lines.push(laserOffCmd);
+        }
       }
     }
 
@@ -475,6 +742,9 @@ export function generateGCodeProgram(
   if (startFrom === 'current-position' && !isMarlin) {
     lines.push('G92.1 ; Restaurar coordenadas originais da máquina');
   }
+  lines.push(
+    `; Resumo CAM: Corte ${cutLengthMm.toFixed(1)}mm | G0 ${rapidLengthMm.toFixed(1)}mm (economia G0: ${rapidSavedMm.toFixed(1)}mm) | Tabs: ${tabsInserted} | Overscan: ${overscanLines} linhas`
+  );
 
   // UGS-inspired Pre-Flight G-Code Linter
   const lintIssues = lintGCodeLines(lines, machine, startFrom);
@@ -487,6 +757,9 @@ export function generateGCodeProgram(
     rapidLengthMm: Number(rapidLengthMm.toFixed(1)),
     estimatedSeconds: Math.max(1, Math.round(estimatedSeconds)),
     lintIssues,
+    tabsInserted,
+    overscanLines,
+    rapidSavedMm: Number(rapidSavedMm.toFixed(1)),
   };
 }
 

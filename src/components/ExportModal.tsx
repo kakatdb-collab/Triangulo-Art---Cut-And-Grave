@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Download, FileCode2, FileJson, FileText, Layers, Package, X } from 'lucide-react';
+import { CheckCircle2, Download, FileCode2, FileJson, FileText, Layers, Package, Receipt, X } from 'lucide-react';
 import {
   CadArtworkElement,
   CadPanel,
@@ -46,6 +46,7 @@ interface ExportModalProps {
   startFrom: StartFromMode;
   jobOrigin: JobOriginAnchor;
   onChangePostProcessor: (pp: PostProcessorId) => void;
+  onOpenQuoteModal?: () => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -67,6 +68,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   startFrom,
   jobOrigin,
   onChangePostProcessor,
+  onOpenQuoteModal,
 }) => {
   const [includeFrameMacro, setIncludeFrameMacro] = useState(false);
   const [previewTab, setPreviewTab] = useState<'gcode' | 'svg'>('gcode');
@@ -225,6 +227,26 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </p>
               </div>
             </button>
+
+            {onOpenQuoteModal && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenQuoteModal();
+                }}
+                className="p-3 rounded-lg border border-emerald-500/45 bg-emerald-500/10 hover:border-emerald-400 text-left flex items-start justify-between gap-2 transition-colors"
+              >
+                <div>
+                  <div className="font-semibold text-sm flex items-center gap-1.5 text-emerald-300">
+                    <Receipt className="w-4 h-4 text-emerald-400" /> Orçamento Comercial (.PDF)
+                  </div>
+                  <p className="text-[11px] text-muted mt-1">
+                    Gera proposta em PDF para clientes com material, hora-laser, setup e margem de lucro.
+                  </p>
+                </div>
+              </button>
+            )}
 
             <button
               type="button"

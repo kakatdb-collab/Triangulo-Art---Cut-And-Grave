@@ -96,6 +96,7 @@ export interface ProjectInfoMetadata {
 export type DrawToolMode =
   | 'edit'
   | 'pan'
+  | 'measure'
   | 'lasso'
   | 'rect'
   | 'ellipse'
@@ -171,6 +172,14 @@ export interface NormalizedArtworkPath {
   isHole?: boolean;
 }
 
+export type PhotoDitheringAlgorithm =
+  | 'jarvis'
+  | 'stucki'
+  | 'floyd-steinberg'
+  | 'atkinson'
+  | 'halftone'
+  | 'threshold';
+
 export interface CadArtworkElement {
   id: string;
   name: string;
@@ -189,6 +198,17 @@ export interface CadArtworkElement {
   threshold: number; // 40..220
   invert: boolean;
   scanlineDensity: number; // 40..120 rows
+  contrast?: number; // -60..+80
+  brightness?: number; // -60..+60
+  gamma?: number; // 0.5..2.2
+  sharpen?: number; // 0..100
+  dithering?: PhotoDitheringAlgorithm;
+  recommendedDpi?: number;
+  recommendedSpeedMmMin?: number;
+  recommendedPowerPct?: number;
+  analysisSummary?: string;
+  optimizedForKey?: string;
+  materialPreviewDataUrl?: string;
   previewDataUrl?: string;
   sourceDataUrl?: string;
   normalizedPaths: NormalizedArtworkPath[];
@@ -236,6 +256,11 @@ export interface CutLayerConfig {
   airAssist: boolean;
   kerfOffsetMm: number;
   order: number;
+  tabsEnabled?: boolean; // Holding tabs / bridges to prevent small parts falling out
+  tabsCount?: number; // Number of holding tabs per closed outer contour (2..12)
+  tabWidthMm?: number; // Width of each uncut bridge in mm (0.8..5.0)
+  overscanMm?: number; // Lead-in/lead-out accel ramp for raster engraving (0..6mm)
+  optimizePaths?: boolean; // Bidirectional G0 travel minimizer + inner-before-outer
 }
 
 export interface MaterialPreset {
@@ -356,6 +381,18 @@ export interface GCodeProgram {
   rapidLengthMm: number;
   estimatedSeconds: number;
   lintIssues: GCodeLintIssue[];
+  tabsInserted?: number;
+  overscanLines?: number;
+  rapidSavedMm?: number;
+}
+
+export interface GrblMacro {
+  id: string;
+  name: string;
+  gcode: string;
+  description?: string;
+  color?: 'accent' | 'emerald' | 'sky' | 'amber' | 'rose';
+  builtin?: boolean;
 }
 
 export interface CostAndTimeMetrics {

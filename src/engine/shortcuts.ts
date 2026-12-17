@@ -17,6 +17,7 @@ export type ShortcutActionId =
   | 'toggleLayers'
   | 'toolEdit'
   | 'toolPan'
+  | 'toolMeasure'
   | 'toolLasso'
   | 'toolRect'
   | 'toolEllipse'
@@ -173,6 +174,13 @@ export const DEFAULT_SHORTCUTS: ShortcutDefinition[] = [
     description: 'Move a câmera do Canvas 2D livremente sem arrastar peças',
     category: 'tools',
     defaultCombo: 'H',
+  },
+  {
+    id: 'toolMeasure',
+    label: 'Régua / Paquímetro CAD 2D',
+    description: 'Mede distâncias (mm/cm), ΔX, ΔY, ângulos e diâmetros de furos com snap inteligente',
+    category: 'tools',
+    defaultCombo: 'M',
   },
   {
     id: 'toolLasso',

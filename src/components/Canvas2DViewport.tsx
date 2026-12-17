@@ -1,14 +1,20 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   Crosshair,
+  Eye,
+  EyeOff,
   Hand,
   Lasso,
   LayoutGrid,
+  Magnet,
   Maximize2,
   MousePointer2,
   Plus,
   Redo2,
+  Ruler,
+  Trash2,
   Undo2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -35,6 +41,15 @@ import {
   createEllipsePanel,
   createRectanglePanel,
 } from '../engine/cadToolsEngine';
+import {
+  applyOrthogonalAngleLock,
+  buildSnapTargets,
+  CadMeasurement,
+  computeMeasurementMetrics,
+  findBestSnapTarget,
+  SNAP_KIND_LABELS,
+  SnapTarget,
+} from '../engine/measureEngine';
 
 export interface Canvas2DHandle {
   fitToContent: () => void;
@@ -122,7 +137,8 @@ type DragAction =
     }
   | { kind: 'lasso'; points: Point2D[] }
   | { kind: 'draw-box'; shape: 'rect' | 'ellipse'; startMm: Point2D; endMm: Point2D }
-  | { kind: 'draw-pencil'; points: Point2D[] };
+  | { kind: 'draw-pencil'; points: Point2D[] }
+  | { kind: 'measure-drag'; startMm: Point2D; moved: boolean };
 
 export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps>(
   function Canvas2DViewport(
@@ -181,6 +197,12 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       if (next !== 'pen' && next !== 'arc-3pt' && next !== 'arc-center') {
         setDraftPoints([]);
       }
+      if (next !== 'measure') {
+        setMeasureDraft(null);
+        setHoverSnap(null);
+      } else {
+        setShowMeasurements(true);
+      }
       setDraftBox(null);
       setPencilPreviewPts([]);
     };
@@ -190,6 +212,11 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
     const [draftBox, setDraftBox] = useState<{ shape: 'rect' | 'ellipse'; start: Point2D; end: Point2D } | null>(null);
     const [draftPoints, setDraftPoints] = useState<Point2D[]>([]);
     const [pencilPreviewPts, setPencilPreviewPts] = useState<Point2D[]>([]);
+    const [measureSnapEnabled, setMeasureSnapEnabled] = useState(true);
+    const [showMeasurements, setShowMeasurements] = useState(true);
+    const [hoverSnap, setHoverSnap] = useState<SnapTarget | null>(null);
+    const [measureDraft, setMeasureDraft] = useState<{ start: Point2D; end: Point2D } | null>(null);
+    const [pinnedMeasurements, setPinnedMeasurements] = useState<CadMeasurement[]>([]);
     const [view, setView] = useState({ scale: 1.25, offsetX: 50, offsetY: 42 });
     const [cursorMm, setCursorMm] = useState<Point2D | null>(null);
     const dragRef = useRef<DragAction>({ kind: 'none' });
@@ -201,6 +228,17 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
     const selectedIdSet = useMemo(() => new Set(effectiveSelectedIds), [effectiveSelectedIds]);
 
     const openEndpoints = useMemo(() => listOpenCutEndpoints(panels), [panels]);
+    const snapTargets = useMemo(() => buildSnapTargets(panels), [panels]);
+
+    const liveMeasureMetrics = useMemo(() => {
+      if (measureDraft) {
+        return computeMeasurementMetrics(measureDraft.start, measureDraft.end);
+      }
+      if (pinnedMeasurements.length > 0) {
+        return pinnedMeasurements[pinnedMeasurements.length - 1].metrics;
+      }
+      return null;
+    }, [measureDraft, pinnedMeasurements]);
 
     const finishPenPath = (closed = false) => {
       if (draftPoints.length >= 2) {
@@ -224,9 +262,16 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
         return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
       };
       const onKeyDown = (ev: KeyboardEvent) => {
-        if (ev.key === 'Escape' && toolMode !== 'edit') {
-          setToolMode('edit');
-          dragRef.current = { kind: 'none' };
+        if (ev.key === 'Escape') {
+          if (toolMode === 'measure' && measureDraft) {
+            setMeasureDraft(null);
+            dragRef.current = { kind: 'none' };
+            return;
+          }
+          if (toolMode !== 'edit') {
+            setToolMode('edit');
+            dragRef.current = { kind: 'none' };
+          }
         } else if (ev.key === 'Enter' && toolMode === 'pen' && draftPoints.length >= 2) {
           ev.preventDefault();
           finishPenPath(false);
@@ -249,7 +294,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
         window.removeEventListener('blur', onBlur);
       };
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [toolMode, draftPoints, drawRole, activeSheetIndex]);
+    }, [toolMode, draftPoints, drawRole, activeSheetIndex, measureDraft]);
 
     useEffect(() => {
       const dataUrl = cameraOverlay?.snapshotDataUrl;
@@ -894,6 +939,190 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           ctx.restore();
         }
 
+        // 5d. CAD 2D Ruler / Caliper Measurements (visual overlay only — never cut or exported)
+        const drawDimensionLine = (
+          startPt: Point2D,
+          endPt: Point2D,
+          metrics: { distanceMm: number; distanceCm: number; dxMm: number; dyMm: number; angleDeg: number },
+          isActive: boolean,
+          customLabel?: string
+        ) => {
+          const sx1 = toScreenX(startPt.x);
+          const sy1 = toScreenY(startPt.y);
+          const sx2 = toScreenX(endPt.x);
+          const sy2 = toScreenY(endPt.y);
+          const dxPx = sx2 - sx1;
+          const dyPx = sy2 - sy1;
+          const lenPx = Math.hypot(dxPx, dyPx);
+
+          ctx.save();
+          const lineColor = isActive ? '#f59e0b' : '#38bdf8';
+
+          // Subtle ΔX / ΔY projection guides on active measurement
+          if (isActive && lenPx > 14 && Math.abs(dxPx) > 6 && Math.abs(dyPx) > 6) {
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.42)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy1);
+            ctx.lineTo(sx2, sy2);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.9)';
+            ctx.font = '10px "JetBrains Mono", monospace';
+            ctx.fillText(`ΔX ${metrics.dxMm.toFixed(1)}`, (sx1 + sx2) / 2 - 18, sy1 - 5);
+            ctx.fillText(`ΔY ${metrics.dyMm.toFixed(1)}`, sx2 + 6, (sy1 + sy2) / 2 + 3);
+          }
+
+          // Main dimension line
+          ctx.strokeStyle = lineColor;
+          ctx.lineWidth = isActive ? 2 : 1.6;
+          ctx.beginPath();
+          ctx.moveTo(sx1, sy1);
+          ctx.lineTo(sx2, sy2);
+          ctx.stroke();
+
+          // Perpendicular witness ticks at endpoints
+          if (lenPx > 2) {
+            const nx = -dyPx / lenPx;
+            const ny = dxPx / lenPx;
+            const tick = 6;
+            ctx.beginPath();
+            ctx.moveTo(sx1 - nx * tick, sy1 - ny * tick);
+            ctx.lineTo(sx1 + nx * tick, sy1 + ny * tick);
+            ctx.moveTo(sx2 - nx * tick, sy2 - ny * tick);
+            ctx.lineTo(sx2 + nx * tick, sy2 + ny * tick);
+            ctx.stroke();
+          }
+
+          // Endpoint dots
+          for (const [ex, ey] of [
+            [sx1, sy1],
+            [sx2, sy2],
+          ]) {
+            ctx.beginPath();
+            ctx.arc(ex, ey, 3.2, 0, Math.PI * 2);
+            ctx.fillStyle = '#0f172a';
+            ctx.fill();
+            ctx.strokeStyle = lineColor;
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+          }
+
+          // Centered high-contrast tabular-nums label
+          const text =
+            customLabel ??
+            `${metrics.distanceMm.toFixed(2)} mm${metrics.distanceMm >= 10 ? ` (${metrics.distanceCm.toFixed(2)} cm)` : ''}`;
+          ctx.font = '600 10.5px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(text).width;
+          const padX = 6;
+          const boxW = tw + padX * 2;
+          const boxH = 18;
+          const mx = (sx1 + sx2) / 2;
+          const my = (sy1 + sy2) / 2 - 14;
+          const bxLabel = Math.max(36, Math.min(w - boxW - 6, mx - boxW / 2));
+          const byLabel = Math.max(26, Math.min(h - boxH - 6, my - boxH / 2));
+
+          ctx.fillStyle = theme === 'drafting-light' ? 'rgba(15, 23, 42, 0.92)' : 'rgba(9, 13, 22, 0.92)';
+          ctx.strokeStyle = lineColor;
+          ctx.lineWidth = 1;
+          ctx.fillRect(bxLabel, byLabel, boxW, boxH);
+          ctx.strokeRect(bxLabel, byLabel, boxW, boxH);
+
+          ctx.fillStyle = isActive ? '#fde68a' : '#e0f2fe';
+          ctx.fillText(text, bxLabel + padX, byLabel + 12.5);
+          ctx.restore();
+        };
+
+        if (showMeasurements && pinnedMeasurements.length > 0) {
+          for (const m of pinnedMeasurements) {
+            drawDimensionLine(m.start, m.end, m.metrics, false, m.label);
+          }
+        }
+
+        if (toolMode === 'measure' && measureDraft) {
+          const liveM = computeMeasurementMetrics(measureDraft.start, measureDraft.end);
+          drawDimensionLine(measureDraft.start, measureDraft.end, liveM, true);
+        }
+
+        // Magnetic Snap Reticle when Ruler tool is active
+        if (toolMode === 'measure' && hoverSnap) {
+          const hsx = toScreenX(hoverSnap.point.x);
+          const hsy = toScreenY(hoverSnap.point.y);
+          ctx.save();
+          const snapColor =
+            hoverSnap.kind === 'hole'
+              ? '#10b981'
+              : hoverSnap.kind === 'vertex'
+              ? '#f59e0b'
+              : hoverSnap.kind === 'midpoint'
+              ? '#38bdf8'
+              : '#a78bfa';
+
+          // Highlight edge if hovering a midpoint
+          if (hoverSnap.kind === 'midpoint' && hoverSnap.edgeStart && hoverSnap.edgeEnd) {
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+            ctx.lineWidth = 2.2;
+            ctx.beginPath();
+            ctx.moveTo(toScreenX(hoverSnap.edgeStart.x), toScreenY(hoverSnap.edgeStart.y));
+            ctx.lineTo(toScreenX(hoverSnap.edgeEnd.x), toScreenY(hoverSnap.edgeEnd.y));
+            ctx.stroke();
+          }
+
+          ctx.strokeStyle = snapColor;
+          ctx.lineWidth = 1.6;
+          if (hoverSnap.kind === 'hole') {
+            ctx.beginPath();
+            ctx.arc(hsx, hsy, 7, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(hsx - 10, hsy);
+            ctx.lineTo(hsx + 10, hsy);
+            ctx.moveTo(hsx, hsy - 10);
+            ctx.lineTo(hsx, hsy + 10);
+            ctx.stroke();
+          } else if (hoverSnap.kind === 'vertex') {
+            ctx.strokeRect(hsx - 5, hsy - 5, 10, 10);
+          } else if (hoverSnap.kind === 'midpoint') {
+            ctx.beginPath();
+            ctx.moveTo(hsx, hsy - 6);
+            ctx.lineTo(hsx + 6, hsy + 5);
+            ctx.lineTo(hsx - 6, hsy + 5);
+            ctx.closePath();
+            ctx.stroke();
+          } else {
+            ctx.beginPath();
+            ctx.moveTo(hsx, hsy - 6);
+            ctx.lineTo(hsx + 6, hsy);
+            ctx.lineTo(hsx, hsy + 6);
+            ctx.lineTo(hsx - 6, hsy);
+            ctx.closePath();
+            ctx.stroke();
+          }
+
+          // Compact snap tag next to crosshair
+          const tagText =
+            hoverSnap.holeDiameterMm !== undefined
+              ? `Furo Ø ${hoverSnap.holeDiameterMm.toFixed(2)} mm`
+              : hoverSnap.edgeLengthMm !== undefined
+              ? `Aresta ${hoverSnap.edgeLengthMm.toFixed(2)} mm`
+              : SNAP_KIND_LABELS[hoverSnap.kind];
+          ctx.font = '600 9.5px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(tagText).width;
+          const tx = Math.min(w - tw - 14, hsx + 11);
+          const ty = Math.max(28, hsy - 18);
+          ctx.fillStyle = 'rgba(9, 13, 22, 0.9)';
+          ctx.fillRect(tx - 4, ty - 11, tw + 8, 15);
+          ctx.strokeStyle = snapColor;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(tx - 4, ty - 11, tw + 8, 15);
+          ctx.fillStyle = snapColor;
+          ctx.fillText(tagText, tx, ty);
+          ctx.restore();
+        }
+
         // 6. Live Laser Head position crosshair if connected
         if (machineState.connected) {
           const hx = toScreenX(machineState.wpos.x);
@@ -975,6 +1204,10 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       draftBox,
       draftPoints,
       pencilPreviewPts,
+      measureDraft,
+      pinnedMeasurements,
+      showMeasurements,
+      hoverSnap,
       cursorMm,
       cameraOverlay,
       cameraVideoElement,
@@ -1019,6 +1252,76 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           ox: view.offsetX,
           oy: view.offsetY,
         };
+        return;
+      }
+
+      // CAD 2D Ruler / Caliper Measurement Tool (click-click, click-drag, or Alt-click edge/hole quick-pin)
+      if (toolMode === 'measure' && mm && e.button === 0) {
+        const snapRadiusMm = 12 / Math.max(0.35, view.scale);
+        const gridStep = view.scale > 2.2 ? 5 : 10;
+        const snapped = findBestSnapTarget(mm, snapTargets, snapRadiusMm, measureSnapEnabled, gridStep);
+        const pt = snapped ? snapped.point : mm;
+
+        // Alt+Click on an edge midpoint or circular hole pins its exact dimension immediately
+        if (e.altKey && snapped && !measureDraft) {
+          if (snapped.kind === 'midpoint' && snapped.edgeStart && snapped.edgeEnd) {
+            const metrics = computeMeasurementMetrics(snapped.edgeStart, snapped.edgeEnd);
+            setPinnedMeasurements((prev) => [
+              ...prev,
+              {
+                id: `m-${Date.now()}`,
+                start: snapped.edgeStart!,
+                end: snapped.edgeEnd!,
+                kind: 'distance',
+                metrics,
+              },
+            ]);
+            return;
+          }
+          if (snapped.kind === 'hole' && snapped.holeDiameterMm) {
+            const r = snapped.holeDiameterMm / 2;
+            const start = { x: snapped.point.x - r, y: snapped.point.y };
+            const end = { x: snapped.point.x + r, y: snapped.point.y };
+            const metrics = computeMeasurementMetrics(start, end);
+            setPinnedMeasurements((prev) => [
+              ...prev,
+              {
+                id: `m-${Date.now()}`,
+                start,
+                end,
+                kind: 'diameter',
+                label: `Ø ${snapped.holeDiameterMm!.toFixed(2)} mm`,
+                metrics,
+              },
+            ]);
+            return;
+          }
+        }
+
+        // Second click completes an active click-click measurement
+        if (measureDraft) {
+          const finalEnd = e.shiftKey ? applyOrthogonalAngleLock(measureDraft.start, pt) : pt;
+          const metrics = computeMeasurementMetrics(measureDraft.start, finalEnd);
+          if (metrics.distanceMm >= 0.1) {
+            setPinnedMeasurements((prev) => [
+              ...prev,
+              {
+                id: `m-${Date.now()}`,
+                start: measureDraft.start,
+                end: finalEnd,
+                kind: 'distance',
+                metrics,
+              },
+            ]);
+          }
+          setMeasureDraft(null);
+          dragRef.current = { kind: 'none' };
+          return;
+        }
+
+        // Start a new measurement (works both for click-drag and click-move-click)
+        setMeasureDraft({ start: pt, end: pt });
+        dragRef.current = { kind: 'measure-drag', startMm: pt, moved: false };
         return;
       }
 
@@ -1228,6 +1531,29 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       const mm = screenToMm(e.clientX, e.clientY);
       if (mm) setCursorMm(mm);
 
+      // Update magnetic snap preview and live click-move measurement line when in Ruler mode
+      if (toolMode === 'measure' && mm) {
+        const snapRadiusMm = 12 / Math.max(0.35, view.scale);
+        const gridStep = view.scale > 2.2 ? 5 : 10;
+        const snapped = findBestSnapTarget(mm, snapTargets, snapRadiusMm, measureSnapEnabled, gridStep);
+        setHoverSnap(snapped);
+        const targetPt = snapped ? snapped.point : mm;
+
+        if (dragRef.current.kind === 'measure-drag') {
+          const start = dragRef.current.startMm;
+          const endPt = e.shiftKey ? applyOrthogonalAngleLock(start, targetPt) : targetPt;
+          if (Math.hypot(endPt.x - start.x, endPt.y - start.y) > 1.2) {
+            dragRef.current.moved = true;
+          }
+          setMeasureDraft({ start, end: endPt });
+          return;
+        }
+        if (measureDraft) {
+          const endPt = e.shiftKey ? applyOrthogonalAngleLock(measureDraft.start, targetPt) : targetPt;
+          setMeasureDraft({ start: measureDraft.start, end: endPt });
+        }
+      }
+
       const act = dragRef.current;
       if (act.kind === 'none') return;
 
@@ -1345,6 +1671,26 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
     const handlePointerUp = () => {
       const act = dragRef.current;
       dragRef.current = { kind: 'none' };
+      if (act.kind === 'measure-drag') {
+        // If user dragged > 1.2mm, commit immediately; otherwise keep measureDraft active for 2nd click!
+        if (act.moved && measureDraft) {
+          const metrics = computeMeasurementMetrics(measureDraft.start, measureDraft.end);
+          if (metrics.distanceMm >= 0.1) {
+            setPinnedMeasurements((prev) => [
+              ...prev,
+              {
+                id: `m-${Date.now()}`,
+                start: measureDraft.start,
+                end: measureDraft.end,
+                kind: 'distance',
+                metrics,
+              },
+            ]);
+          }
+          setMeasureDraft(null);
+        }
+        return;
+      }
       if (act.kind === 'lasso') {
         const poly = act.points;
         setLassoPreviewPts([]);
@@ -1436,10 +1782,26 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
                 className={`px-1.5 py-0.5 rounded flex items-center gap-1 ${
                   toolMode === 'edit' ? 'btn-accent' : 'text-muted'
                 }`}
-                title="Selecionar, mover e redimensionar peças/textos"
+                title="Selecionar, mover e redimensionar peças/textos (V)"
               >
                 <MousePointer2 className="w-3 h-3" />
                 Editar
+              </button>
+              <button
+                type="button"
+                onClick={() => setToolMode(toolMode === 'measure' ? 'edit' : 'measure')}
+                className={`px-1.5 py-0.5 rounded flex items-center gap-1 whitespace-nowrap ${
+                  toolMode === 'measure' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
+                }`}
+                title="Ferramenta Régua / Paquímetro CAD 2D — medir distâncias, furos e encaixes (M)"
+              >
+                <Ruler className="w-3 h-3" />
+                Régua
+                {pinnedMeasurements.length > 0 && (
+                  <span className="ml-0.5 px-1 rounded bg-sky-500/20 text-sky-300 text-[10px] font-mono tabular-nums">
+                    {pinnedMeasurements.length}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1467,7 +1829,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
                 className={`px-1.5 py-0.5 rounded flex items-center gap-1 ${
                   toolMode === 'pan' ? 'btn-accent' : 'text-muted'
                 }`}
-                title="Apenas mover a câmera do canvas"
+                title="Apenas mover a câmera do canvas (H)"
               >
                 <Hand className="w-3 h-3" />
                 Pan
@@ -1542,6 +1904,119 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
                 className="ml-1 px-2 py-0.5 rounded border border-hairline text-muted hover:text-[var(--text-primary)]"
               >
                 Sair (ESC)
+              </button>
+            </div>
+          )}
+
+          {toolMode === 'measure' && (
+            <div className="absolute bottom-3 left-10 z-20 max-w-[calc(100%-260px)] flex flex-col gap-1.5 px-3 py-2 rounded-lg border border-sky-500/60 surface-panel text-[11px] shadow-xl">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="flex items-center gap-1.5 font-semibold text-sky-300">
+                  <Ruler className="w-3.5 h-3.5 shrink-0" />
+                  Régua CAD
+                </span>
+
+                {liveMeasureMetrics ? (
+                  <div className="flex items-center gap-2 font-mono tabular-nums text-[11px] px-2 py-0.5 rounded surface-elevated border border-hairline">
+                    <span className="text-amber-300 font-semibold">
+                      {liveMeasureMetrics.distanceMm.toFixed(2)} mm
+                    </span>
+                    <span className="text-muted">({liveMeasureMetrics.distanceCm.toFixed(2)} cm)</span>
+                    <span className="text-subtle">·</span>
+                    <span className="text-muted">ΔX {liveMeasureMetrics.dxMm.toFixed(2)}</span>
+                    <span className="text-muted">ΔY {liveMeasureMetrics.dyMm.toFixed(2)}</span>
+                    <span className="text-subtle">·</span>
+                    <span className="text-sky-300">{liveMeasureMetrics.angleDeg.toFixed(1)}°</span>
+                  </div>
+                ) : (
+                  <span className="text-muted">
+                    Clique em 2 pontos ou arraste para medir · <kbd className="font-mono text-[10px]">Shift</kbd> trava 0°/45°/90° · <kbd className="font-mono text-[10px]">Alt+Clique</kbd> fixa aresta/furo
+                  </span>
+                )}
+
+                <div className="flex items-center gap-1 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setMeasureSnapEnabled((v) => !v)}
+                    className={`px-2 py-0.5 rounded border flex items-center gap-1 text-[10px] font-medium transition-colors ${
+                      measureSnapEnabled
+                        ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
+                        : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+                    }`}
+                    title="Snap magnético em vértices, centros de furos, meios de aresta e grade"
+                  >
+                    <Magnet className="w-3 h-3" />
+                    Snap {measureSnapEnabled ? 'ON' : 'OFF'}
+                  </button>
+                  {pinnedMeasurements.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPinnedMeasurements([])}
+                      className="px-2 py-0.5 rounded border border-hairline text-muted hover:text-red-300 hover:border-red-500/40 flex items-center gap-1 text-[10px]"
+                      title="Remover todas as cotas fixadas"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Limpar ({pinnedMeasurements.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('edit')}
+                    className="px-2 py-0.5 rounded border border-hairline text-muted hover:text-[var(--text-primary)] text-[10px]"
+                  >
+                    Sair (ESC)
+                  </button>
+                </div>
+              </div>
+
+              {pinnedMeasurements.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-hairline">
+                  <span className="text-[10px] text-subtle">Cotas fixadas:</span>
+                  {pinnedMeasurements.slice(-5).map((m, idx) => (
+                    <span
+                      key={m.id}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-hairline surface-elevated font-mono tabular-nums text-[10px] text-sky-200"
+                    >
+                      #{pinnedMeasurements.length > 5 ? pinnedMeasurements.length - 5 + idx + 1 : idx + 1}{' '}
+                      {m.label ?? `${m.metrics.distanceMm.toFixed(2)} mm`}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPinnedMeasurements((prev) => prev.filter((item) => item.id !== m.id))
+                        }
+                        className="text-muted hover:text-red-400"
+                        title="Remover cota"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {toolMode !== 'measure' && pinnedMeasurements.length > 0 && (
+            <div className="absolute bottom-3 left-10 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-sky-500/40 surface-panel text-[11px] shadow-md">
+              <Ruler className="w-3.5 h-3.5 text-sky-400" />
+              <span className="font-mono tabular-nums text-sky-200">
+                {pinnedMeasurements.length} {pinnedMeasurements.length === 1 ? 'cota' : 'cotas'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowMeasurements((v) => !v)}
+                className="p-0.5 rounded text-muted hover:text-[var(--text-primary)]"
+                title={showMeasurements ? 'Ocultar cotas' : 'Mostrar cotas'}
+              >
+                {showMeasurements ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPinnedMeasurements([])}
+                className="p-0.5 rounded text-muted hover:text-red-400"
+                title="Limpar todas as cotas"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
               </button>
             </div>
           )}

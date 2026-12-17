@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Copy,
   Eye,
@@ -23,6 +23,7 @@ import {
   CadTextElement,
   LayerRole,
   MachineProfile,
+  MaterialPreset,
   PatternOverlayConfig,
   SheetConfig,
   TextFontStyle,
@@ -32,6 +33,11 @@ import {
   processImageToNormalizedArtwork,
   processSvgToNormalizedArtwork,
 } from '../engine/artworkEngine';
+import {
+  computeOptimalPhotoRecipe,
+  PhotoOptimizationAnalysis,
+} from '../engine/photoEngraveOptimizer';
+import { PhotoEngraveAnalyzerCard, PhotoTuningValues } from './PhotoEngraveAnalyzerCard';
 import {
   buildPatternPreviewShapes,
   PATTERN_CATALOG,
@@ -59,6 +65,7 @@ interface DesignStudioPanelProps {
   activeSheetIndex: number;
   sheetCount: number;
   machine: MachineProfile;
+  material: MaterialPreset;
   onChangeSheetConfig: (next: SheetConfig) => void;
   onRepackSheets: () => void;
   onMovePanelToSheet: (panelId: string, sheetIndex: number) => void;
@@ -80,6 +87,7 @@ interface DesignStudioPanelProps {
   onUpdateArtwork: (id: string, patch: Partial<CadArtworkElement>) => void;
   onDeleteArtwork: (id: string) => void;
   onCenterArtworkOnSelectedPanel: (id: string) => void;
+  onApplyEngraveLayerParams?: (speedMmMin: number, powerPct: number, overscanMm?: number) => void;
 }
 
 export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
@@ -101,6 +109,7 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
   activeSheetIndex,
   sheetCount,
   machine,
+  material,
   onChangeSheetConfig,
   onRepackSheets,
   onMovePanelToSheet,
@@ -113,12 +122,15 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
   onUpdateArtwork,
   onDeleteArtwork,
   onCenterArtworkOnSelectedPanel,
+  onApplyEngraveLayerParams,
 }) => {
   const [subTab, setSubTab] = useState<'patterns' | 'artwork' | 'texts' | 'routing'>('patterns');
   const artworkFileRef = useRef<HTMLInputElement>(null);
   const [importingArtwork, setImportingArtwork] = useState(false);
   const [artworkError, setArtworkError] = useState<string | null>(null);
   const [reprocessingId, setReprocessingId] = useState<string | null>(null);
+  const [analysisByArtId, setAnalysisByArtId] = useState<Record<string, PhotoOptimizationAnalysis>>({});
+  const [afterBinsByArtId, setAfterBinsByArtId] = useState<Record<string, number[]>>({});
 
   const activePattern = useMemo(
     () => PATTERN_CATALOG.find((p) => p.id === patternConfig.patternId) ?? PATTERN_CATALOG[0],
@@ -132,6 +144,37 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
 
   const selectedText = textElements.find((t) => t.id === selectedTextId) ?? null;
   const selectedArtwork = artworkElements.find((a) => a.id === selectedArtworkId) ?? null;
+
+  // Keep photo histogram analysis fresh for the selected raster image whenever material or laser changes
+  useEffect(() => {
+    if (!selectedArtwork || selectedArtwork.sourceKind !== 'image' || !selectedArtwork.sourceDataUrl) {
+      return;
+    }
+    const desiredKey = `${material.id}|${machine.id}|${machine.laserPowerWatts}|${machine.spotSizeMm}`;
+    const existing = analysisByArtId[selectedArtwork.id];
+    if (existing && existing.materialKey === desiredKey) return;
+
+    let cancelled = false;
+    loadImageFromDataUrl(selectedArtwork.sourceDataUrl)
+      .then((img) => {
+        if (cancelled) return;
+        const analysis = computeOptimalPhotoRecipe(img, material, machine);
+        setAnalysisByArtId((prev) => ({ ...prev, [selectedArtwork.id]: analysis }));
+      })
+      .catch(() => {
+        // ignore transient decode error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedArtwork?.id,
+    selectedArtwork?.sourceKind,
+    selectedArtwork?.sourceDataUrl,
+    material,
+    machine,
+    analysisByArtId,
+  ]);
 
   const handleUploadArtworkFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -188,7 +231,7 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
         return;
       }
 
-      // Raster image (Photo / Drawing: JPG, PNG, WebP)
+      // Raster image (Photo / Drawing: JPG, PNG, WebP) -> Automatic histogram + Material × Laser contrast optimization!
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result));
@@ -197,12 +240,21 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
       });
 
       const img = await loadImageFromDataUrl(dataUrl);
+      const analysis = computeOptimalPhotoRecipe(img, material, machine);
+      const rec = analysis.recipe;
+
       const defaultMode: Exclude<ArtworkImportMode, 'svg-vector'> = 'photo-scanline';
       const processed = await processImageToNormalizedArtwork(img, {
         mode: defaultMode,
-        threshold: 145,
-        invert: false,
-        scanlineDensity: 68,
+        threshold: rec.threshold,
+        invert: rec.invert,
+        scanlineDensity: rec.scanlineDensity,
+        contrast: rec.contrast,
+        brightness: rec.brightness,
+        gamma: rec.gamma,
+        sharpen: rec.sharpen,
+        dithering: rec.dithering,
+        material,
       });
 
       const maxW = targetPanel ? Math.max(24, targetPanel.widthMm * 0.72) : 95;
@@ -216,8 +268,14 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
       const x = targetPanel ? targetPanel.nestedX + (targetPanel.widthMm - w) / 2 : 24;
       const y = targetPanel ? targetPanel.nestedY + (targetPanel.heightMm - h) / 2 : 24;
 
+      const artId = `art-${Date.now()}`;
+      setAnalysisByArtId((prev) => ({ ...prev, [artId]: analysis }));
+      if (processed.afterBins32) {
+        setAfterBinsByArtId((prev) => ({ ...prev, [artId]: processed.afterBins32! }));
+      }
+
       const art: CadArtworkElement = {
-        id: `art-${Date.now()}`,
+        id: artId,
         name: cleanName,
         sourceKind: 'image',
         mode: defaultMode,
@@ -231,9 +289,20 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
         sheetIndex: targetPanel ? (targetPanel.sheetIndex ?? 0) : activeSheetIndex,
         attachedPanelId: targetPanel?.id,
         enabled: true,
-        threshold: 145,
-        invert: false,
-        scanlineDensity: 68,
+        threshold: rec.threshold,
+        invert: rec.invert,
+        scanlineDensity: rec.scanlineDensity,
+        contrast: rec.contrast,
+        brightness: rec.brightness,
+        gamma: rec.gamma,
+        sharpen: rec.sharpen,
+        dithering: rec.dithering,
+        recommendedDpi: rec.recommendedDpi,
+        recommendedSpeedMmMin: rec.recommendedSpeedMmMin,
+        recommendedPowerPct: rec.recommendedPowerPct,
+        analysisSummary: analysis.summary,
+        optimizedForKey: analysis.materialKey,
+        materialPreviewDataUrl: processed.materialPreviewDataUrl,
         previewDataUrl: processed.previewDataUrl,
         sourceDataUrl: dataUrl,
         normalizedPaths: processed.normalizedPaths,
@@ -248,7 +317,26 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
 
   const handleReprocessImageArtwork = async (
     art: CadArtworkElement,
-    overrides: Partial<Pick<CadArtworkElement, 'mode' | 'threshold' | 'invert' | 'scanlineDensity' | 'role'>>
+    overrides: Partial<
+      Pick<
+        CadArtworkElement,
+        | 'mode'
+        | 'threshold'
+        | 'invert'
+        | 'scanlineDensity'
+        | 'role'
+        | 'contrast'
+        | 'brightness'
+        | 'gamma'
+        | 'sharpen'
+        | 'dithering'
+        | 'recommendedDpi'
+        | 'recommendedSpeedMmMin'
+        | 'recommendedPowerPct'
+        | 'analysisSummary'
+        | 'optimizedForKey'
+      >
+    >
   ) => {
     if (art.sourceKind !== 'image' || !art.sourceDataUrl) {
       onUpdateArtwork(art.id, overrides);
@@ -259,6 +347,11 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
     const nextInvert = overrides.invert ?? art.invert;
     const nextDensity = overrides.scanlineDensity ?? art.scanlineDensity;
     const nextRole = overrides.role ?? art.role;
+    const nextContrast = overrides.contrast ?? art.contrast ?? 18;
+    const nextBrightness = overrides.brightness ?? art.brightness ?? 0;
+    const nextGamma = overrides.gamma ?? art.gamma ?? 1.1;
+    const nextSharpen = overrides.sharpen ?? art.sharpen ?? 32;
+    const nextDithering = overrides.dithering ?? art.dithering ?? 'jarvis';
 
     setReprocessingId(art.id);
     try {
@@ -268,19 +361,66 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
         threshold: nextThreshold,
         invert: nextInvert,
         scanlineDensity: nextDensity,
+        contrast: nextContrast,
+        brightness: nextBrightness,
+        gamma: nextGamma,
+        sharpen: nextSharpen,
+        dithering: nextDithering,
+        material,
       });
+      if (processed.afterBins32) {
+        setAfterBinsByArtId((prev) => ({ ...prev, [art.id]: processed.afterBins32! }));
+      }
       onUpdateArtwork(art.id, {
+        ...overrides,
         mode: nextMode,
         threshold: nextThreshold,
         invert: nextInvert,
         scanlineDensity: nextDensity,
         role: nextRole,
+        contrast: nextContrast,
+        brightness: nextBrightness,
+        gamma: nextGamma,
+        sharpen: nextSharpen,
+        dithering: nextDithering,
         previewDataUrl: processed.previewDataUrl,
+        materialPreviewDataUrl: processed.materialPreviewDataUrl,
         normalizedPaths: processed.normalizedPaths,
       });
     } catch (err) {
       setArtworkError(err instanceof Error ? err.message : 'Erro ao reprocessar arte.');
     } finally {
+      setReprocessingId(null);
+    }
+  };
+
+  const handleAutoOptimizeArtwork = async (art: CadArtworkElement) => {
+    if (art.sourceKind !== 'image' || !art.sourceDataUrl) return;
+    setReprocessingId(art.id);
+    try {
+      const img = await loadImageFromDataUrl(art.sourceDataUrl);
+      const analysis = computeOptimalPhotoRecipe(img, material, machine);
+      setAnalysisByArtId((prev) => ({ ...prev, [art.id]: analysis }));
+      const rec = analysis.recipe;
+      await handleReprocessImageArtwork(art, {
+        mode: 'photo-scanline',
+        role: 'engrave',
+        contrast: rec.contrast,
+        brightness: rec.brightness,
+        gamma: rec.gamma,
+        sharpen: rec.sharpen,
+        threshold: rec.threshold,
+        invert: rec.invert,
+        dithering: rec.dithering,
+        scanlineDensity: rec.scanlineDensity,
+        recommendedDpi: rec.recommendedDpi,
+        recommendedSpeedMmMin: rec.recommendedSpeedMmMin,
+        recommendedPowerPct: rec.recommendedPowerPct,
+        analysisSummary: analysis.summary,
+        optimizedForKey: analysis.materialKey,
+      });
+    } catch (err) {
+      setArtworkError(err instanceof Error ? err.message : 'Erro ao analisar contraste da foto.');
       setReprocessingId(null);
     }
   };
@@ -865,7 +1005,7 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
                 </div>
               </div>
 
-              {/* Raster Image Conversion Mode */}
+              {/* Raster Image Conversion Mode + Smart Material × Laser Contrast Optimizer */}
               {selectedArtwork.sourceKind === 'image' && (
                 <div className="space-y-2.5 pt-1 border-t border-hairline">
                   <div>
@@ -905,62 +1045,35 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
                     </div>
                   </div>
 
-                  {/* Threshold / Contrast */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[10px]">
-                      <span className="text-muted">Contraste / Limiar</span>
-                      <span className="font-mono text-subtle">{selectedArtwork.threshold}</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={50}
-                      max={215}
-                      step={5}
-                      value={selectedArtwork.threshold}
-                      onChange={(e) =>
-                        void handleReprocessImageArtwork(selectedArtwork, {
-                          threshold: Number(e.target.value),
-                        })
-                      }
-                      className="w-full accent-[#3b82f6]"
-                    />
-                  </div>
-
-                  {selectedArtwork.mode === 'photo-scanline' && (
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[10px]">
-                        <span className="text-muted">Densidade de Linhas (Detalhe)</span>
-                        <span className="font-mono text-subtle">{selectedArtwork.scanlineDensity} linhas</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={40}
-                        max={105}
-                        step={5}
-                        value={selectedArtwork.scanlineDensity}
-                        onChange={(e) =>
-                          void handleReprocessImageArtwork(selectedArtwork, {
-                            scanlineDensity: Number(e.target.value),
-                          })
-                        }
-                        className="w-full accent-[#3b82f6]"
-                      />
-                    </div>
-                  )}
-
-                  <label className="flex items-center gap-2 text-[11px] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={selectedArtwork.invert}
-                      onChange={(e) =>
-                        void handleReprocessImageArtwork(selectedArtwork, {
-                          invert: e.target.checked,
-                        })
-                      }
-                      className="accent-[var(--accent)]"
-                    />
-                    <span>Inverter claro/escuro (negativo)</span>
-                  </label>
+                  <PhotoEngraveAnalyzerCard
+                    material={material}
+                    machine={machine}
+                    sourceDataUrl={selectedArtwork.sourceDataUrl}
+                    laserPreviewDataUrl={selectedArtwork.previewDataUrl}
+                    materialPreviewDataUrl={selectedArtwork.materialPreviewDataUrl}
+                    analysis={analysisByArtId[selectedArtwork.id] ?? null}
+                    afterBins32={afterBinsByArtId[selectedArtwork.id]}
+                    optimizedForKey={selectedArtwork.optimizedForKey}
+                    busy={reprocessingId === selectedArtwork.id}
+                    showScanlineDensity={selectedArtwork.mode === 'photo-scanline'}
+                    values={{
+                      contrast: selectedArtwork.contrast ?? 18,
+                      brightness: selectedArtwork.brightness ?? 0,
+                      gamma: selectedArtwork.gamma ?? 1.1,
+                      sharpen: selectedArtwork.sharpen ?? 32,
+                      threshold: selectedArtwork.threshold,
+                      invert: selectedArtwork.invert,
+                      dithering: selectedArtwork.dithering ?? 'jarvis',
+                      scanlineDensity: selectedArtwork.scanlineDensity,
+                    }}
+                    onChangeValues={(patch: Partial<PhotoTuningValues>) => {
+                      void handleReprocessImageArtwork(selectedArtwork, patch);
+                    }}
+                    onAutoOptimize={() => {
+                      void handleAutoOptimizeArtwork(selectedArtwork);
+                    }}
+                    onApplyEngraveLayerParams={onApplyEngraveLayerParams}
+                  />
                 </div>
               )}
 
