@@ -6,6 +6,7 @@ import {
   FolderKanban,
   Gauge,
   Keyboard,
+  Laptop,
   Layers,
   Palette,
   Radio,
@@ -187,9 +188,11 @@ import { MaterialCalibrationModal } from './components/MaterialCalibrationModal'
 import { ProjectInfoModal } from './components/ProjectInfoModal';
 import { IphonePairModal } from './components/IphonePairModal';
 import { IphoneCompanionView } from './components/IphoneCompanionView';
+import { RemoteStationConnectModal } from './components/RemoteStationConnectModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { vectorizeTextElementToNormalizedPaths } from './engine/textRasterVectorEngine';
 import {
   loadShortcutMap,
   matchShortcutAction,
@@ -393,6 +396,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   });
   const [remoteStations, setRemoteStations] = useState<RemoteCutStation[]>([]);
   const [remoteJobs, setRemoteJobs] = useState<RemoteCutJob[]>([]);
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [activeRemoteStationId, setActiveRemoteStationId] = useState<string | null>(null);
 
   const prevConnectedRef = useRef<boolean>(machineState.connected);
   const prevJobRunningRef = useRef<boolean>(machineState.jobRunning);
@@ -654,6 +659,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         activeJobId: activeJob?.id ?? null,
         activeProjectName: activeJob?.projectName ?? (machineState.jobRunning ? projectName : null),
         progressPct: machineState.jobRunning ? pct : 0,
+        bedWidthMm: machine.bedWidthMm,
+        bedHeightMm: machine.bedHeightMm,
+        sMax: machine.sMax,
+        postProcessor: machine.postProcessor,
+        materialName: material.name,
+        thicknessMm: material.thicknessMm,
+        kerfMm: material.kerfMm,
       }).catch(() => {});
     };
 
@@ -669,6 +681,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     instanceLabel,
     machine.name,
     machine.laserPowerWatts,
+    machine.bedWidthMm,
+    machine.bedHeightMm,
+    machine.sMax,
+    machine.postProcessor,
+    material.name,
+    material.thicknessMm,
+    material.kerfMm,
     machineState.connected,
     machineState.portLabel,
     machineState.status,
@@ -853,6 +872,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         activeJobId: null,
         activeProjectName: null,
         progressPct: 0,
+        bedWidthMm: machine.bedWidthMm,
+        bedHeightMm: machine.bedHeightMm,
+        sMax: machine.sMax,
+        postProcessor: machine.postProcessor,
+        materialName: material.name,
+        thicknessMm: material.thicknessMm,
+        kerfMm: material.kerfMm,
       }).catch(() => {});
       return;
     }
@@ -879,6 +905,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         activeJobId: active.id,
         activeProjectName: active.projectName,
         progressPct: pct,
+        bedWidthMm: machine.bedWidthMm,
+        bedHeightMm: machine.bedHeightMm,
+        sMax: machine.sMax,
+        postProcessor: machine.postProcessor,
+        materialName: material.name,
+        thicknessMm: material.thicknessMm,
+        kerfMm: material.kerfMm,
       }).catch(() => {});
     }
   }, [
@@ -888,6 +921,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     instanceLabel,
     machine.name,
     machine.laserPowerWatts,
+    machine.bedWidthMm,
+    machine.bedHeightMm,
+    machine.sMax,
+    machine.postProcessor,
+    material.name,
+    material.thicknessMm,
+    material.kerfMm,
     machineState.connected,
     machineState.portLabel,
     machineState.status,
@@ -1831,7 +1871,14 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       widthMm: Number(w.toFixed(1)),
       heightMm: h,
       rotationDeg: 0,
-      fontStyle: 'single-stroke',
+      fontStyle: 'block-outline',
+      fontSource: 'curated',
+      fontFamily: 'Black Ops One',
+      fontWeight: 700,
+      italic: false,
+      strokeWeightMm: 0.35,
+      fillMode: 'filled-and-outline',
+      hatchSpacingMm: 0.45,
       role: 'engrave',
       sheetIndex: activeSheetIndex,
       attachedPanelId: targetPanel?.id,
@@ -1840,7 +1887,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setTextElements((prev) => [...prev, newTxt]);
     setSelectedTextId(newTxt.id);
     setSelectedPanelId(null);
-    notify('Texto adicionado — arraste no Canvas 2D para posicionar ou redimensionar.');
+    void vectorizeTextElementToNormalizedPaths(newTxt)
+      .then((res) => {
+        setTextElements((prev) =>
+          prev.map((t) =>
+            t.id === newTxt.id ? { ...t, cachedNormalizedPaths: res.normalizedPaths } : t
+          )
+        );
+      })
+      .catch(() => {});
+    notify('Texto adicionado — escolha qualquer fonte pública ou do seu PC, engrosse o traço ou converta em foto/vetor.');
   };
 
   const handleUpdateText = (id: string, patch: Partial<CadTextElement>) => {
@@ -2018,6 +2074,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         activeJobId: activeRemoteJobRef.current?.id ?? null,
         activeProjectName: activeRemoteJobRef.current?.projectName ?? null,
         progressPct: 0,
+        bedWidthMm: machine.bedWidthMm,
+        bedHeightMm: machine.bedHeightMm,
+        sMax: machine.sMax,
+        postProcessor: machine.postProcessor,
+        materialName: material.name,
+        thicknessMm: material.thicknessMm,
+        kerfMm: material.kerfMm,
       }).catch(() => {});
     }
     notify(
@@ -2025,6 +2088,53 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         ? `Modo Estação Remota ATIVO ("${instanceLabel}") — pronto para receber cortes de outros PCs e reportar ao iPhone.`
         : 'Modo Estação Remota desativado neste computador.'
     );
+  };
+
+  const handleAssumeRemoteStation = (station: RemoteCutStation) => {
+    setActiveRemoteStationId(station.id);
+    const nextBedW = station.bedWidthMm ?? machine.bedWidthMm;
+    const nextBedH = station.bedHeightMm ?? machine.bedHeightMm;
+    const nextMachine: MachineProfile = {
+      ...machine,
+      name: station.machineName || machine.name,
+      laserPowerWatts: station.laserPowerWatts || machine.laserPowerWatts,
+      bedWidthMm: nextBedW,
+      bedHeightMm: nextBedH,
+      sMax: station.sMax ?? machine.sMax,
+      postProcessor: station.postProcessor ?? machine.postProcessor,
+    };
+    setMachine(nextMachine);
+    if (station.bedWidthMm && station.bedHeightMm) {
+      setSheetConfig((prev) => ({
+        ...prev,
+        widthMm: Math.min(prev.widthMm, station.bedWidthMm!),
+        heightMm: Math.min(prev.heightMm, station.bedHeightMm!),
+      }));
+    }
+    if (station.materialName) {
+      const matchedMat = materials.find(
+        (m) => m.name.toLowerCase() === station.materialName!.toLowerCase()
+      );
+      if (matchedMat) {
+        handleSelectMaterial(matchedMat);
+      } else {
+        setMaterial((prev) => ({
+          ...prev,
+          name: station.materialName!,
+          thicknessMm: station.thicknessMm ?? prev.thicknessMm,
+          kerfMm: station.kerfMm ?? prev.kerfMm,
+        }));
+      }
+    }
+    notify(
+      `Conectado ao PC remoto "${station.stationName}" — configurações de ${nextMachine.name} (${nextMachine.laserPowerWatts}W · ${nextBedW}×${nextBedH} mm) assumidas!`
+    );
+    void logUserActivity({
+      category: 'machine',
+      action: 'machine.remote_assume',
+      summary: `Assumiu configurações da estação remota "${station.stationName}" (${nextMachine.name})`,
+      instanceId,
+    });
   };
 
   const handleDispatchRemoteJob = async (targetStation: RemoteCutStation) => {
@@ -3272,6 +3382,42 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             </span>
           </button>
 
+          {/* Strategic Remote PC Takeover & Cut Dispatch Trigger */}
+          {(() => {
+            const activeRemote = remoteStations.find((s) => s.id === activeRemoteStationId) ?? null;
+            const onlineOtherCount = remoteStations.filter((s) => {
+              const ms = Date.parse(s.updatedAt || '');
+              const ageSec = Number.isFinite(ms) ? (Date.now() - ms) / 1000 : 9999;
+              return s.id !== instanceId && s.connected && ageSec < 180;
+            }).length;
+            return (
+              <button
+                type="button"
+                onClick={() => setRemoteModalOpen(true)}
+                className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  activeRemote
+                    ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
+                    : onlineOtherCount > 0
+                      ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20'
+                      : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] hover:border-cyan-400/60'
+                }`}
+                title="Conectar rapidamente a um computador remoto na mesma conta, assumir todas as configurações da máquina e mandar cortar"
+              >
+                <Laptop className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                <span className="font-mono text-[11px] font-semibold max-w-[118px] truncate">
+                  {activeRemote
+                    ? `Remoto: ${activeRemote.stationName}`
+                    : onlineOtherCount > 0
+                      ? `PC Remoto (${onlineOtherCount})`
+                      : 'PC Remoto'}
+                </span>
+                {(activeRemote || onlineOtherCount > 0) && (
+                  <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse shrink-0" />
+                )}
+              </button>
+            );
+          })()}
+
           <button
             type="button"
             onClick={handleToggleSoundMuted}
@@ -4180,6 +4326,31 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           setIphoneModalOpen(false);
           onEnterIphoneMode();
         }}
+      />
+
+      <RemoteStationConnectModal
+        open={remoteModalOpen}
+        onClose={() => setRemoteModalOpen(false)}
+        isLoggedIn={Boolean(user)}
+        userEmail={user?.email}
+        onOpenAccountLogin={() => setAccountOpen(true)}
+        currentInstanceId={instanceId}
+        currentInstanceLabel={instanceLabel}
+        localMachineConnected={machineState.connected}
+        hostStationEnabled={hostStationEnabled}
+        onToggleHostStation={handleToggleHostStation}
+        remoteStations={remoteStations}
+        remoteJobs={remoteJobs}
+        activeRemoteStationId={activeRemoteStationId}
+        onAssumeRemoteStation={handleAssumeRemoteStation}
+        onDisconnectRemoteStation={() => {
+          setActiveRemoteStationId(null);
+          notify('Desvinculado do computador remoto.');
+        }}
+        onSendCurrentProjectToStation={handleDispatchRemoteJob}
+        onSendRemoteJobCommand={handleSendRemoteJobCommand}
+        projectName={projectName}
+        gcodeLineCount={gcodeProgram.lines.length}
       />
 
       {/* Floating PiP monitor when watching another computer on the same account */}

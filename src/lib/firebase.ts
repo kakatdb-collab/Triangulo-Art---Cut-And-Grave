@@ -38,6 +38,7 @@ import {
   AuditLogCategory,
   AuditLogEntry,
   GrblMachineState,
+  PostProcessorId,
   RemoteControlCommand,
   RemoteCutJob,
   RemoteCutStation,
@@ -712,7 +713,10 @@ export async function saveCloudProject(project: SavedLaserProject): Promise<Save
       baseFields.patternConfig = project.patternConfig;
     }
     if (Array.isArray(project.textElements)) {
-      baseFields.textElements = project.textElements.slice(0, 40);
+      baseFields.textElements = project.textElements.slice(0, 40).map((t) => {
+        const { cachedNormalizedPaths: _omit, ...cleanText } = t;
+        return cleanText;
+      });
     }
     baseFields.catalogStatus = project.catalogStatus === 'reviewed' ? 'reviewed' : 'draft';
     if (project.category) {
@@ -821,6 +825,15 @@ export async function listAuditLogsForAdmin(maxRows = 150): Promise<AuditLogEntr
 // ============================================================================
 
 function mapRemoteStationDoc(id: string, data: Record<string, unknown>): RemoteCutStation {
+  const rawPost = data.postProcessor;
+  const postProcessor: PostProcessorId | undefined =
+    rawPost === 'grbl-laser' ||
+    rawPost === 'grblhal' ||
+    rawPost === 'fluidnc' ||
+    rawPost === 'marlin'
+      ? rawPost
+      : undefined;
+
   return {
     id,
     ownerId: String(data.ownerId ?? ''),
@@ -834,6 +847,13 @@ function mapRemoteStationDoc(id: string, data: Record<string, unknown>): RemoteC
     activeJobId: typeof data.activeJobId === 'string' ? data.activeJobId : undefined,
     activeProjectName: typeof data.activeProjectName === 'string' ? data.activeProjectName : undefined,
     progressPct: Number(data.progressPct ?? 0),
+    bedWidthMm: typeof data.bedWidthMm === 'number' ? data.bedWidthMm : undefined,
+    bedHeightMm: typeof data.bedHeightMm === 'number' ? data.bedHeightMm : undefined,
+    sMax: typeof data.sMax === 'number' ? data.sMax : undefined,
+    postProcessor,
+    materialName: typeof data.materialName === 'string' ? data.materialName : undefined,
+    thicknessMm: typeof data.thicknessMm === 'number' ? data.thicknessMm : undefined,
+    kerfMm: typeof data.kerfMm === 'number' ? data.kerfMm : undefined,
     createdAt: toIsoDate(data.createdAt),
     updatedAt: toIsoDate(data.updatedAt),
   };
@@ -875,6 +895,13 @@ export async function upsertRemoteStation(input: {
   activeJobId?: string | null;
   activeProjectName?: string | null;
   progressPct: number;
+  bedWidthMm?: number;
+  bedHeightMm?: number;
+  sMax?: number;
+  postProcessor?: PostProcessorId;
+  materialName?: string;
+  thicknessMm?: number;
+  kerfMm?: number;
 }): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) return;
@@ -894,6 +921,33 @@ export async function upsertRemoteStation(input: {
       progressPct: Math.max(0, Math.min(100, Math.round(Number(input.progressPct) || 0))),
       updatedAt: serverTimestamp(),
     };
+
+    if (typeof input.bedWidthMm === 'number' && Number.isFinite(input.bedWidthMm)) {
+      updatePayload.bedWidthMm = Math.max(50, Math.min(5000, Math.round(input.bedWidthMm)));
+    }
+    if (typeof input.bedHeightMm === 'number' && Number.isFinite(input.bedHeightMm)) {
+      updatePayload.bedHeightMm = Math.max(50, Math.min(5000, Math.round(input.bedHeightMm)));
+    }
+    if (typeof input.sMax === 'number' && Number.isFinite(input.sMax)) {
+      updatePayload.sMax = Math.max(100, Math.min(10000, Math.round(input.sMax)));
+    }
+    if (
+      input.postProcessor === 'grbl-laser' ||
+      input.postProcessor === 'grblhal' ||
+      input.postProcessor === 'fluidnc' ||
+      input.postProcessor === 'marlin'
+    ) {
+      updatePayload.postProcessor = input.postProcessor;
+    }
+    if (typeof input.materialName === 'string' && input.materialName.trim()) {
+      updatePayload.materialName = input.materialName.trim().slice(0, 80);
+    }
+    if (typeof input.thicknessMm === 'number' && Number.isFinite(input.thicknessMm)) {
+      updatePayload.thicknessMm = Math.max(0.1, Math.min(50, Number(input.thicknessMm.toFixed(2))));
+    }
+    if (typeof input.kerfMm === 'number' && Number.isFinite(input.kerfMm)) {
+      updatePayload.kerfMm = Math.max(0, Math.min(2, Number(input.kerfMm.toFixed(3))));
+    }
 
     if (snap.exists()) {
       if (input.activeJobId) {

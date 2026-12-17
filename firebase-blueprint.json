@@ -386,6 +386,16 @@
         "machineName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "portLabel": { "type": "string", "minLength": 1, "maxLength": 100 },
         "laserPowerWatts": { "type": "number" },
+        "bedWidthMm": { "type": "number" },
+        "bedHeightMm": { "type": "number" },
+        "sMax": { "type": "number" },
+        "postProcessor": {
+          "type": "string",
+          "enum": ["grbl-laser", "grblhal", "fluidnc", "marlin"]
+        },
+        "materialName": { "type": "string", "maxLength": 80 },
+        "thicknessMm": { "type": "number" },
+        "kerfMm": { "type": "number" },
         "connected": { "type": "boolean" },
         "acceptingRemoteJobs": { "type": "boolean" },
         "machineStatus": {

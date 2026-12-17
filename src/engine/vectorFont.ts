@@ -137,6 +137,50 @@ function layerIdForRole(role: LayerRole): string {
  */
 export function buildTextElementPaths(el: CadTextElement): VectorPath[] {
   if (!el.enabled) return [];
+
+  // When using a public laser font, installed PC font, or uploaded TTF/OTF font with vectorized paths
+  if (
+    el.fontSource &&
+    el.fontSource !== 'cnc' &&
+    Array.isArray(el.cachedNormalizedPaths) &&
+    el.cachedNormalizedPaths.length > 0
+  ) {
+    const layerId = layerIdForRole(el.role);
+    const cx = el.x + el.widthMm / 2;
+    const cy = el.y + el.heightMm / 2;
+    const rad = (el.rotationDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+
+    const project = (nx: number, ny: number): Point2D => {
+      const lx = (nx - 0.5) * el.widthMm;
+      const ly = (ny - 0.5) * el.heightMm;
+      if (Math.abs(el.rotationDeg) < 0.01) {
+        return {
+          x: Number((cx + lx).toFixed(3)),
+          y: Number((cy + ly).toFixed(3)),
+        };
+      }
+      return {
+        x: Number((cx + lx * cos - ly * sin).toFixed(3)),
+        y: Number((cy + lx * sin + ly * cos).toFixed(3)),
+      };
+    };
+
+    return el.cachedNormalizedPaths
+      .filter((np) => np.points.length >= 2)
+      .map((np, idx) => ({
+        id: `${el.id}-f${idx}`,
+        layerId,
+        role: el.role,
+        closed: np.closed,
+        isHole: el.role === 'cut' ? Boolean(np.isHole) : false,
+        source: 'text',
+        label: el.text,
+        points: np.points.map((pt) => project(pt.x, pt.y)),
+      }));
+  }
+
   const raw = el.text.trim().toUpperCase().slice(0, 48);
   if (!raw) return [];
 

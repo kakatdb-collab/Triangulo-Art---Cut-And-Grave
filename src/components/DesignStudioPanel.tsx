@@ -3,13 +3,17 @@ import {
   Copy,
   Eye,
   EyeOff,
+  FileImage,
   Grid2x2,
   ImagePlus,
   Layers,
   LayoutGrid,
   Loader2,
+  Monitor,
+  PenTool,
   Plus,
   Route,
+  Search,
   Shuffle,
   Sparkles,
   Trash2,
@@ -26,6 +30,8 @@ import {
   MaterialPreset,
   PatternOverlayConfig,
   SheetConfig,
+  TextFillMode,
+  TextFontSource,
   TextFontStyle,
 } from '../types/cad';
 import {
@@ -45,6 +51,20 @@ import {
   StandalonePanelPreset,
 } from '../engine/patternEngine';
 import { SHEET_SIZE_PRESETS } from '../engine/sheetEngine';
+import {
+  CURATED_LASER_FONTS,
+  LASER_FONT_CATEGORY_LABELS,
+  LaserFontCategory,
+  LaserFontEntry,
+  loadInstalledComputerFonts,
+  loadLocalFontFile,
+  preloadCuratedLaserFontPreviews,
+} from '../data/laserFonts';
+import {
+  convertTextElementToPhotoArtwork,
+  convertTextElementToVectorArtwork,
+  vectorizeTextElementToNormalizedPaths,
+} from '../engine/textRasterVectorEngine';
 
 interface DesignStudioPanelProps {
   panels: CadPanel[];
@@ -126,11 +146,24 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'patterns' | 'artwork' | 'texts' | 'routing'>('patterns');
   const artworkFileRef = useRef<HTMLInputElement>(null);
+  const localFontFileRef = useRef<HTMLInputElement>(null);
   const [importingArtwork, setImportingArtwork] = useState(false);
   const [artworkError, setArtworkError] = useState<string | null>(null);
   const [reprocessingId, setReprocessingId] = useState<string | null>(null);
   const [analysisByArtId, setAnalysisByArtId] = useState<Record<string, PhotoOptimizationAnalysis>>({});
   const [afterBinsByArtId, setAfterBinsByArtId] = useState<Record<string, number[]>>({});
+
+  // Laser Public Font Library + Installed PC Fonts + Thick Stroke / Raster / Vector Converter state
+  const [fontCategoryFilter, setFontCategoryFilter] = useState<'all' | LaserFontCategory>('all');
+  const [fontSearchQuery, setFontSearchQuery] = useState('');
+  const [systemFonts, setSystemFonts] = useState<LaserFontEntry[]>([]);
+  const [systemFontsLoading, setSystemFontsLoading] = useState(false);
+  const [systemFontsNote, setSystemFontsNote] = useState<string | null>(null);
+  const [customFontInput, setCustomFontInput] = useState('');
+  const [vectorizingTextId, setVectorizingTextId] = useState<string | null>(null);
+  const [convertingTextMode, setConvertingTextMode] = useState<'photo' | 'vector' | null>(null);
+  const [textConvertError, setTextConvertError] = useState<string | null>(null);
+  const lastVectorKeyByTextIdRef = useRef<Record<string, string>>({});
 
   const activePattern = useMemo(
     () => PATTERN_CATALOG.find((p) => p.id === patternConfig.patternId) ?? PATTERN_CATALOG[0],
@@ -144,6 +177,174 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
 
   const selectedText = textElements.find((t) => t.id === selectedTextId) ?? null;
   const selectedArtwork = artworkElements.find((a) => a.id === selectedArtworkId) ?? null;
+
+  // Preload curated public laser fonts for crisp visual previews when opening the Texts tab
+  useEffect(() => {
+    if (subTab === 'texts') {
+      preloadCuratedLaserFontPreviews();
+    }
+  }, [subTab]);
+
+  // Live debounced vectorization of styled text (curated / system / uploaded fonts + thick strokes + filled hatch)
+  const selectedTextVectorKey = selectedText
+    ? [
+        selectedText.id,
+        selectedText.fontSource ?? 'cnc',
+        selectedText.fontFamily ?? '',
+        selectedText.fontWeight ?? 700,
+        selectedText.italic ? 'i' : 'n',
+        selectedText.strokeWeightMm ?? 0,
+        selectedText.fillMode ?? 'filled-and-outline',
+        selectedText.hatchSpacingMm ?? 0.45,
+        selectedText.role,
+        Math.round(selectedText.heightMm),
+        selectedText.text,
+      ].join('|')
+    : '';
+
+  useEffect(() => {
+    if (!selectedText) return;
+    if (!selectedText.fontSource || selectedText.fontSource === 'cnc') return;
+    if (!selectedText.text.trim()) return;
+
+    const alreadySynced =
+      lastVectorKeyByTextIdRef.current[selectedText.id] === selectedTextVectorKey &&
+      Array.isArray(selectedText.cachedNormalizedPaths) &&
+      selectedText.cachedNormalizedPaths.length > 0;
+    if (alreadySynced) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setVectorizingTextId(selectedText.id);
+      void vectorizeTextElementToNormalizedPaths(selectedText)
+        .then((res) => {
+          if (cancelled) return;
+          lastVectorKeyByTextIdRef.current[selectedText.id] = selectedTextVectorKey;
+          onUpdateText(selectedText.id, {
+            cachedNormalizedPaths: res.normalizedPaths,
+          });
+        })
+        .catch(() => {
+          // Keep previous paths on transient error
+        })
+        .finally(() => {
+          if (!cancelled) setVectorizingTextId(null);
+        });
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [selectedText, selectedTextVectorKey]);
+
+  const filteredCuratedFonts = useMemo(() => {
+    const q = fontSearchQuery.trim().toLowerCase();
+    return CURATED_LASER_FONTS.filter((f) => {
+      if (fontCategoryFilter !== 'all' && f.category !== fontCategoryFilter) return false;
+      if (!q) return true;
+      return (
+        f.family.toLowerCase().includes(q) ||
+        f.label.toLowerCase().includes(q) ||
+        f.description.toLowerCase().includes(q)
+      );
+    });
+  }, [fontCategoryFilter, fontSearchQuery]);
+
+  const filteredSystemFonts = useMemo(() => {
+    const q = fontSearchQuery.trim().toLowerCase();
+    if (!q) return systemFonts;
+    return systemFonts.filter(
+      (f) => f.family.toLowerCase().includes(q) || f.label.toLowerCase().includes(q)
+    );
+  }, [systemFonts, fontSearchQuery]);
+
+  const handleLoadInstalledPcFonts = async () => {
+    setSystemFontsLoading(true);
+    setSystemFontsNote(null);
+    try {
+      const res = await loadInstalledComputerFonts();
+      setSystemFonts(res.fonts);
+      setSystemFontsNote(res.message);
+    } finally {
+      setSystemFontsLoading(false);
+    }
+  };
+
+  const handleUploadLocalFontFile = async (file: File) => {
+    if (!selectedText) return;
+    setTextConvertError(null);
+    try {
+      const entry = await loadLocalFontFile(file);
+      setSystemFonts((prev) => {
+        if (prev.some((f) => f.family === entry.family)) return prev;
+        return [entry, ...prev];
+      });
+      onUpdateText(selectedText.id, {
+        fontSource: 'uploaded',
+        fontFamily: entry.family,
+        fillMode:
+          selectedText.fillMode ?? (selectedText.role === 'cut' ? 'outline' : 'filled-and-outline'),
+      });
+      setSystemFontsNote(`Fonte "${entry.family}" importada e aplicada com sucesso!`);
+    } catch (err) {
+      setTextConvertError(err instanceof Error ? err.message : 'Erro ao carregar arquivo de fonte.');
+    }
+  };
+
+  const handleConvertTextToPhoto = async () => {
+    if (!selectedText) return;
+    setConvertingTextMode('photo');
+    setTextConvertError(null);
+    try {
+      const prepared: CadTextElement = {
+        ...selectedText,
+        fontSource:
+          selectedText.fontSource && selectedText.fontSource !== 'cnc'
+            ? selectedText.fontSource
+            : 'curated',
+        fontFamily: selectedText.fontFamily || 'Montserrat',
+        fontWeight: selectedText.fontWeight || 800,
+      };
+      const photoArt = await convertTextElementToPhotoArtwork(prepared, material, machine);
+      onDeleteText(selectedText.id);
+      onAddArtwork(photoArt);
+      setSubTab('artwork');
+    } catch (err) {
+      setTextConvertError(
+        err instanceof Error ? err.message : 'Falha ao converter texto em imagem de gravação.'
+      );
+    } finally {
+      setConvertingTextMode(null);
+    }
+  };
+
+  const handleConvertTextToVector = async () => {
+    if (!selectedText) return;
+    setConvertingTextMode('vector');
+    setTextConvertError(null);
+    try {
+      const prepared: CadTextElement = {
+        ...selectedText,
+        fontSource:
+          selectedText.fontSource && selectedText.fontSource !== 'cnc'
+            ? selectedText.fontSource
+            : 'curated',
+        fontFamily: selectedText.fontFamily || 'Montserrat',
+        fontWeight: selectedText.fontWeight || 800,
+      };
+      const vecArt = await convertTextElementToVectorArtwork(prepared);
+      onDeleteText(selectedText.id);
+      onAddArtwork(vecArt);
+      setSubTab('artwork');
+    } catch (err) {
+      setTextConvertError(
+        err instanceof Error ? err.message : 'Falha ao converter texto em vetor.'
+      );
+    } finally {
+      setConvertingTextMode(null);
+    }
+  };
 
   // Keep photo histogram analysis fresh for the selected raster image whenever material or laser changes
   useEffect(() => {
@@ -1286,7 +1487,14 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
                       onClick={() =>
                         onUpdateText(selectedText.id, {
                           role: r,
-                          fontStyle: r === 'cut' && selectedText.fontStyle === 'single-stroke' ? 'stencil' : selectedText.fontStyle,
+                          fontStyle:
+                            r === 'cut' && selectedText.fontStyle === 'single-stroke'
+                              ? 'stencil'
+                              : selectedText.fontStyle,
+                          fillMode:
+                            r === 'cut'
+                              ? 'outline'
+                              : selectedText.fillMode ?? 'filled-and-outline',
                         })
                       }
                       className={`py-1 px-1.5 rounded border text-[11px] font-medium ${
@@ -1301,20 +1509,485 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
                 </div>
               </div>
 
-              {/* Font Style */}
-              <div>
-                <span className="block text-[10px] text-subtle mb-1">Estilo Vetorial da Fonte</span>
-                <select
-                  value={selectedText.fontStyle}
-                  onChange={(e) =>
-                    onUpdateText(selectedText.id, { fontStyle: e.target.value as TextFontStyle })
-                  }
-                  className="w-full px-2 py-1.5 rounded border border-hairline surface-panel text-xs"
-                >
-                  <option value="single-stroke">Traço Único CNC (Gravação rápida)</option>
-                  <option value="block-outline">Contorno Bloco (Letras grossas)</option>
-                  <option value="stencil">Stencil Vazado (Com pontes p/ corte)</option>
-                </select>
+              {/* Font Source Tabs: Public Laser DB | Installed PC Fonts | Fast CNC Stroke */}
+              <div className="space-y-2 pt-1 border-t border-white/5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] text-subtle uppercase font-semibold tracking-wide">
+                    Fonte & Banco de Tipografia Laser
+                  </span>
+                  {vectorizingTextId === selectedText.id && (
+                    <span className="text-[10px] text-cyan-300 flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" /> Vetorizando...
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      ['curated', 'Banco Laser'],
+                      ['system', 'Fontes do PC'],
+                      ['cnc', 'Traço CNC'],
+                    ] as Array<[TextFontSource, string]>
+                  ).map(([src, label]) => {
+                    const currentSource =
+                      selectedText.fontSource === 'uploaded'
+                        ? 'system'
+                        : (selectedText.fontSource ?? 'cnc');
+                    const active = currentSource === src;
+                    return (
+                      <button
+                        key={src}
+                        type="button"
+                        onClick={() => {
+                          if (src === 'cnc') {
+                            onUpdateText(selectedText.id, { fontSource: 'cnc' });
+                          } else if (src === 'curated') {
+                            onUpdateText(selectedText.id, {
+                              fontSource: 'curated',
+                              fontFamily: selectedText.fontFamily || 'Black Ops One',
+                              fontWeight: selectedText.fontWeight || 700,
+                              fillMode:
+                                selectedText.fillMode ??
+                                (selectedText.role === 'cut' ? 'outline' : 'filled-and-outline'),
+                              strokeWeightMm: selectedText.strokeWeightMm ?? 0.35,
+                              hatchSpacingMm: selectedText.hatchSpacingMm ?? 0.45,
+                            });
+                          } else {
+                            onUpdateText(selectedText.id, {
+                              fontSource: 'system',
+                              fontFamily: selectedText.fontFamily || 'Arial',
+                              fontWeight: selectedText.fontWeight || 700,
+                              fillMode:
+                                selectedText.fillMode ??
+                                (selectedText.role === 'cut' ? 'outline' : 'filled-and-outline'),
+                              strokeWeightMm: selectedText.strokeWeightMm ?? 0.35,
+                              hatchSpacingMm: selectedText.hatchSpacingMm ?? 0.45,
+                            });
+                            if (systemFonts.length === 0 && !systemFontsLoading) {
+                              void handleLoadInstalledPcFonts();
+                            }
+                          }
+                        }}
+                        className={`py-1.5 px-1.5 rounded border text-[10px] font-semibold transition-colors ${
+                          active
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* A) Public Curated Laser Fonts Database */}
+                {(selectedText.fontSource ?? 'cnc') === 'curated' && (
+                  <div className="space-y-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-subtle absolute left-2 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={fontSearchQuery}
+                        onChange={(e) => setFontSearchQuery(e.target.value)}
+                        placeholder="Buscar nas 28 fontes públicas p/ laser..."
+                        className="w-full pl-7 pr-2 py-1 rounded border border-hairline surface-panel text-[11px]"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setFontCategoryFilter('all')}
+                        className={`px-2 py-0.5 rounded text-[10px] border ${
+                          fontCategoryFilter === 'all'
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                            : 'border-hairline text-muted'
+                        }`}
+                      >
+                        Todas ({CURATED_LASER_FONTS.length})
+                      </button>
+                      {(
+                        ['stencil', 'script', 'bold-cut', 'serif', 'tech'] as LaserFontCategory[]
+                      ).map((catId) => (
+                        <button
+                          key={catId}
+                          type="button"
+                          onClick={() => setFontCategoryFilter(catId)}
+                          className={`px-2 py-0.5 rounded text-[10px] border ${
+                            fontCategoryFilter === catId
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                              : 'border-hairline text-muted'
+                          }`}
+                        >
+                          {LASER_FONT_CATEGORY_LABELS[catId]}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="max-h-44 overflow-y-auto space-y-1 pr-0.5">
+                      {filteredCuratedFonts.map((font) => {
+                        const isChosen = selectedText.fontFamily === font.family;
+                        return (
+                          <button
+                            key={font.id}
+                            type="button"
+                            onClick={() =>
+                              onUpdateText(selectedText.id, {
+                                fontSource: 'curated',
+                                fontFamily: font.family,
+                                fontWeight: 700,
+                              })
+                            }
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg border transition-colors ${
+                              isChosen
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                                : 'border-hairline surface-panel hover:border-white/25'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span
+                                className="text-sm text-[var(--text-primary)] truncate"
+                                style={{
+                                  fontFamily: `"${font.family}", sans-serif`,
+                                  fontWeight: 700,
+                                }}
+                              >
+                                {selectedText.text.trim().slice(0, 18) || font.label}
+                              </span>
+                              <span
+                                className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 ${
+                                  font.recommendedFor === 'cut'
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : font.recommendedFor === 'engrave'
+                                      ? 'bg-cyan-500/15 text-cyan-300'
+                                      : 'bg-amber-500/15 text-amber-300'
+                                }`}
+                              >
+                                {font.recommendedFor === 'cut'
+                                  ? 'Corte'
+                                  : font.recommendedFor === 'engrave'
+                                    ? 'Gravar'
+                                    : 'Corte+Grav'}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-subtle truncate mt-0.5">
+                              {font.label} · {font.description}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* B) Installed Computer Fonts + Local .TTF/.OTF File Import */}
+                {(selectedText.fontSource === 'system' || selectedText.fontSource === 'uploaded') && (
+                  <div className="space-y-2">
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        disabled={systemFontsLoading}
+                        onClick={() => void handleLoadInstalledPcFonts()}
+                        className="flex-1 py-1.5 px-2 rounded border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-[10px] font-semibold flex items-center justify-center gap-1"
+                      >
+                        {systemFontsLoading ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Monitor className="w-3 h-3" />
+                        )}
+                        Ler Fontes do PC
+                      </button>
+
+                      <input
+                        ref={localFontFileRef}
+                        type="file"
+                        accept=".ttf,.otf,.woff,.woff2"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handleUploadLocalFontFile(f);
+                          e.target.value = '';
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => localFontFileRef.current?.click()}
+                        className="py-1.5 px-2.5 rounded border border-hairline surface-panel hover:border-[var(--accent)] text-[10px] font-medium flex items-center gap-1"
+                        title="Carregar arquivo .TTF, .OTF ou .WOFF2 diretamente do seu computador"
+                      >
+                        <Upload className="w-3 h-3" />
+                        .TTF/.OTF
+                      </button>
+                    </div>
+
+                    {systemFontsNote && (
+                      <div className="text-[10px] text-cyan-300/90 leading-snug">
+                        {systemFontsNote}
+                      </div>
+                    )}
+
+                    {/* Manual font family entry for ANY installed OS font */}
+                    <div className="flex gap-1">
+                      <input
+                        type="text"
+                        value={customFontInput}
+                        onChange={(e) => setCustomFontInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && customFontInput.trim()) {
+                            onUpdateText(selectedText.id, {
+                              fontSource: 'system',
+                              fontFamily: customFontInput.trim(),
+                            });
+                          }
+                        }}
+                        placeholder="Ou digite o nome exato da fonte (ex: Impact)"
+                        className="flex-1 px-2 py-1 rounded border border-hairline surface-panel text-[11px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!customFontInput.trim()) return;
+                          onUpdateText(selectedText.id, {
+                            fontSource: 'system',
+                            fontFamily: customFontInput.trim(),
+                          });
+                        }}
+                        className="px-2.5 py-1 rounded border border-hairline surface-panel hover:border-[var(--accent)] text-[10px] font-semibold"
+                      >
+                        Usar
+                      </button>
+                    </div>
+
+                    {systemFonts.length > 0 && (
+                      <>
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-subtle absolute left-2 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={fontSearchQuery}
+                            onChange={(e) => setFontSearchQuery(e.target.value)}
+                            placeholder="Filtrar fontes instaladas..."
+                            className="w-full pl-7 pr-2 py-1 rounded border border-hairline surface-panel text-[11px]"
+                          />
+                        </div>
+                        <div className="max-h-40 overflow-y-auto space-y-1 pr-0.5">
+                          {filteredSystemFonts.slice(0, 120).map((sf) => {
+                            const isChosen = selectedText.fontFamily === sf.family;
+                            return (
+                              <button
+                                key={sf.id}
+                                type="button"
+                                onClick={() =>
+                                  onUpdateText(selectedText.id, {
+                                    fontSource: sf.source === 'uploaded' ? 'uploaded' : 'system',
+                                    fontFamily: sf.family,
+                                  })
+                                }
+                                className={`w-full text-left px-2.5 py-1.5 rounded border transition-colors flex items-center justify-between gap-2 ${
+                                  isChosen
+                                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                                    : 'border-hairline surface-panel hover:border-white/25'
+                                }`}
+                              >
+                                <span
+                                  className="text-xs truncate"
+                                  style={{ fontFamily: `"${sf.family}", sans-serif` }}
+                                >
+                                  {sf.family}
+                                </span>
+                                <span className="text-[9px] text-subtle shrink-0">
+                                  {sf.source === 'uploaded' ? 'Arquivo' : 'PC'}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* C) Fast CNC Single-Stroke Vector Font */}
+                {(selectedText.fontSource ?? 'cnc') === 'cnc' && (
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-1">
+                      Estilo Vetorial CNC Rápido
+                    </span>
+                    <select
+                      value={selectedText.fontStyle}
+                      onChange={(e) =>
+                        onUpdateText(selectedText.id, {
+                          fontStyle: e.target.value as TextFontStyle,
+                        })
+                      }
+                      className="w-full px-2 py-1.5 rounded border border-hairline surface-panel text-xs"
+                    >
+                      <option value="single-stroke">Traço Único CNC (Gravação rápida)</option>
+                      <option value="block-outline">Contorno Bloco (Letras grossas)</option>
+                      <option value="stencil">Stencil Vazado (Com pontes p/ corte)</option>
+                    </select>
+                  </div>
+                )}
+
+                {/* Thick Filled Strokes & Vector Fill Mode Controls (active for Curated / PC / Uploaded fonts) */}
+                {selectedText.fontSource && selectedText.fontSource !== 'cnc' && (
+                  <div className="p-2.5 rounded-lg border border-hairline surface-panel space-y-2.5">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="font-semibold text-muted uppercase">
+                        Traço Grosso & Preenchimento
+                      </span>
+                      <span className="font-mono text-cyan-300 truncate max-w-[140px]">
+                        {selectedText.fontFamily || 'Montserrat'}
+                      </span>
+                    </div>
+
+                    {/* Weight & Italic */}
+                    <div className="grid grid-cols-4 gap-1">
+                      {([400, 700, 900] as const).map((w) => (
+                        <button
+                          key={w}
+                          type="button"
+                          onClick={() => onUpdateText(selectedText.id, { fontWeight: w })}
+                          className={`py-1 rounded border text-[10px] font-medium ${
+                            (selectedText.fontWeight ?? 700) === w
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'border-hairline text-muted'
+                          }`}
+                        >
+                          {w === 400 ? 'Normal' : w === 700 ? 'Negrito' : 'Extra'}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateText(selectedText.id, { italic: !selectedText.italic })
+                        }
+                        className={`py-1 rounded border text-[10px] italic ${
+                          selectedText.italic
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                            : 'border-hairline text-muted'
+                        }`}
+                      >
+                        Itálico
+                      </button>
+                    </div>
+
+                    {/* Extra Thick Stroke Slider */}
+                    <div>
+                      <div className="flex justify-between text-[10px] mb-0.5">
+                        <span className="text-subtle">Engrossar Traço (Espessura Extra)</span>
+                        <span className="font-mono text-[var(--accent)]">
+                          +{(selectedText.strokeWeightMm ?? 0).toFixed(2)} mm
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={2.5}
+                        step={0.05}
+                        value={selectedText.strokeWeightMm ?? 0}
+                        onChange={(e) =>
+                          onUpdateText(selectedText.id, {
+                            strokeWeightMm: Number(e.target.value),
+                          })
+                        }
+                        className="w-full accent-[var(--accent)]"
+                      />
+                    </div>
+
+                    {/* Fill Mode: Filled+Outline vs Filled Hatch vs Outline Only */}
+                    <div>
+                      <span className="block text-[10px] text-subtle mb-1">
+                        Modo de Preenchimento Laser
+                      </span>
+                      <div className="grid grid-cols-3 gap-1">
+                        {(
+                          [
+                            ['filled-and-outline', 'Cheio+Borda'],
+                            ['filled-hatch', 'Preenchido'],
+                            ['outline', 'Contorno'],
+                          ] as Array<[TextFillMode, string]>
+                        ).map(([fm, lbl]) => (
+                          <button
+                            key={fm}
+                            type="button"
+                            onClick={() => onUpdateText(selectedText.id, { fillMode: fm })}
+                            className={`py-1 px-1 rounded border text-[10px] font-medium ${
+                              (selectedText.fillMode ?? 'filled-and-outline') === fm
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                                : 'border-hairline text-muted'
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {(selectedText.fillMode ?? 'filled-and-outline') !== 'outline' && (
+                      <div>
+                        <div className="flex justify-between text-[10px] mb-0.5">
+                          <span className="text-subtle">Densidade do Preenchimento</span>
+                          <span className="font-mono text-muted">
+                            {(selectedText.hatchSpacingMm ?? 0.45).toFixed(2)} mm/linha
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.2}
+                          max={1.2}
+                          step={0.05}
+                          value={selectedText.hatchSpacingMm ?? 0.45}
+                          onChange={(e) =>
+                            onUpdateText(selectedText.id, {
+                              hatchSpacingMm: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-[var(--accent)]"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 1-Click Conversion: Bake into Photo (Raster Image) OR Permanent Vector */}
+                <div className="grid grid-cols-2 gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={convertingTextMode !== null}
+                    onClick={() => void handleConvertTextToPhoto()}
+                    className="py-2 px-2 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-[10px] font-semibold flex items-center justify-center gap-1 transition-colors disabled:opacity-50"
+                    title="Converte esta escrita em imagem otimizada para gravação fotográfica na peça"
+                  >
+                    {convertingTextMode === 'photo' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FileImage className="w-3.5 h-3.5" />
+                    )}
+                    Converter em Foto
+                  </button>
+                  <button
+                    type="button"
+                    disabled={convertingTextMode !== null}
+                    onClick={() => void handleConvertTextToVector()}
+                    className="py-2 px-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 text-[10px] font-semibold flex items-center justify-center gap-1 transition-colors disabled:opacity-50"
+                    title="Transforma a fonte em vetor definitivo (contorno ou preenchido) pronto para queimar/cortar"
+                  >
+                    {convertingTextMode === 'vector' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <PenTool className="w-3.5 h-3.5" />
+                    )}
+                    Converter em Vetor
+                  </button>
+                </div>
+
+                {textConvertError && (
+                  <div className="p-2 rounded border border-red-500/40 bg-red-500/10 text-[10px] text-red-300">
+                    {textConvertError}
+                  </div>
+                )}
               </div>
 
               {/* Exact Position, Size & Rotation */}

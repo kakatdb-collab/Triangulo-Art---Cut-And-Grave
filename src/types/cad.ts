@@ -149,6 +149,10 @@ export interface PatternOverlayConfig {
 
 export type TextFontStyle = 'single-stroke' | 'block-outline' | 'stencil';
 
+export type TextFontSource = 'cnc' | 'curated' | 'system' | 'uploaded';
+
+export type TextFillMode = 'outline' | 'filled-hatch' | 'filled-and-outline';
+
 export interface CadTextElement {
   id: string;
   text: string;
@@ -162,6 +166,15 @@ export interface CadTextElement {
   sheetIndex: number;
   attachedPanelId?: string; // Optional link so text also renders on 3D panel face
   enabled: boolean;
+  // Advanced TrueType / System / Curated Laser Font options
+  fontSource?: TextFontSource;
+  fontFamily?: string;
+  fontWeight?: number; // 300..900
+  italic?: boolean;
+  strokeWeightMm?: number; // 0..3.0 extra stroke thickness for bold/thick filled letters
+  fillMode?: TextFillMode;
+  hatchSpacingMm?: number; // 0.15..1.5 mm spacing between engraving fill scanlines
+  cachedNormalizedPaths?: NormalizedArtworkPath[]; // Live vectorized paths in 0..1 space
 }
 
 export type ArtworkImportMode = 'photo-scanline' | 'contour' | 'svg-vector';
@@ -614,6 +627,13 @@ export interface RemoteCutStation {
   machineName: string;
   portLabel: string;
   laserPowerWatts: number;
+  bedWidthMm?: number;
+  bedHeightMm?: number;
+  sMax?: number;
+  postProcessor?: PostProcessorId;
+  materialName?: string;
+  thicknessMm?: number;
+  kerfMm?: number;
   connected: boolean;
   acceptingRemoteJobs: boolean;
   machineStatus: GrblMachineState['status'];

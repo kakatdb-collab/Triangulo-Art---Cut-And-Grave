@@ -232,7 +232,9 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'stationName', 'machineName', 'portLabel',
-          'laserPowerWatts', 'connected', 'acceptingRemoteJobs',
+          'laserPowerWatts', 'bedWidthMm', 'bedHeightMm', 'sMax',
+          'postProcessor', 'materialName', 'thicknessMm', 'kerfMm',
+          'connected', 'acceptingRemoteJobs',
           'machineStatus', 'activeJobId', 'activeProjectName',
           'progressPct', 'createdAt', 'updatedAt'
         ])
@@ -241,6 +243,13 @@ service cloud.firestore {
         && data.machineName is string && data.machineName.size() >= 1 && data.machineName.size() <= 100
         && data.portLabel is string && data.portLabel.size() >= 1 && data.portLabel.size() <= 100
         && data.laserPowerWatts is number && data.laserPowerWatts >= 0 && data.laserPowerWatts <= 1000
+        && (!('bedWidthMm' in data) || (data.bedWidthMm is number && data.bedWidthMm >= 50 && data.bedWidthMm <= 5000))
+        && (!('bedHeightMm' in data) || (data.bedHeightMm is number && data.bedHeightMm >= 50 && data.bedHeightMm <= 5000))
+        && (!('sMax' in data) || (data.sMax is number && data.sMax >= 100 && data.sMax <= 100000))
+        && (!('postProcessor' in data) || data.postProcessor in ['grbl-laser', 'grblhal', 'fluidnc', 'marlin'])
+        && (!('materialName' in data) || (data.materialName is string && data.materialName.size() <= 80))
+        && (!('thicknessMm' in data) || (data.thicknessMm is number && data.thicknessMm >= 0.1 && data.thicknessMm <= 50))
+        && (!('kerfMm' in data) || (data.kerfMm is number && data.kerfMm >= 0 && data.kerfMm <= 2))
         && data.connected is bool
         && data.acceptingRemoteJobs is bool
         && data.machineStatus in ['Idle', 'Run', 'Hold', 'Home', 'Alarm', 'Check', 'Offline']
@@ -534,6 +543,8 @@ service cloud.firestore {
             existing().ownerId == request.auth.uid
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'stationName', 'machineName', 'portLabel', 'laserPowerWatts',
+              'bedWidthMm', 'bedHeightMm', 'sMax', 'postProcessor',
+              'materialName', 'thicknessMm', 'kerfMm',
               'connected', 'acceptingRemoteJobs', 'machineStatus',
               'activeJobId', 'activeProjectName', 'progressPct', 'updatedAt'
             ])
