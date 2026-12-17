@@ -6,6 +6,7 @@ import {
   CreditCard,
   Download,
   ExternalLink,
+  KeyRound,
   Layers,
   Lock,
   Radio,
@@ -15,11 +16,13 @@ import {
   ShieldCheck,
   Square,
   Trash2,
+  Unlock,
   Users,
   X,
 } from 'lucide-react';
 import {
   AccountStatus,
+  AppAccessConfig,
   AuditLogCategory,
   AuditLogEntry,
   RemoteCutJob,
@@ -49,6 +52,8 @@ interface AdminDashboardViewProps {
   instanceId?: string;
   plans: SaasPlanConfig[];
   onPlansUpdated: (next: SaasPlanConfig[]) => void;
+  accessConfig: AppAccessConfig;
+  onSaveAccessConfig: (next: Omit<AppAccessConfig, 'updatedAt'>) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -70,6 +75,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   instanceId,
   plans,
   onPlansUpdated,
+  accessConfig,
+  onSaveAccessConfig,
   onNotify,
 }) => {
   const [subTab, setSubTab] = useState<AdminSubTab>('overview');
@@ -104,9 +111,86 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [planDrafts, setPlanDrafts] = useState<SaasPlanConfig[]>(plans);
   const [savingPlanId, setSavingPlanId] = useState<SaasPlanId | null>(null);
 
+  // Global Access Gate state
+  const [savingAccess, setSavingAccess] = useState(false);
+  const [gateHeadlineDraft, setGateHeadlineDraft] = useState(accessConfig.gateHeadline);
+  const [gateMessageDraft, setGateMessageDraft] = useState(accessConfig.gateMessage);
+
   useEffect(() => {
     setPlanDrafts(plans);
   }, [plans]);
+
+  useEffect(() => {
+    setGateHeadlineDraft(accessConfig.gateHeadline);
+    setGateMessageDraft(accessConfig.gateMessage);
+  }, [accessConfig.gateHeadline, accessConfig.gateMessage]);
+
+  const handleToggleRequireLogin = async (nextRequired: boolean) => {
+    setSavingAccess(true);
+    try {
+      await onSaveAccessConfig({
+        requireLoginToOpen: nextRequired,
+        allowNewSignups: accessConfig.allowNewSignups,
+        gateHeadline: gateHeadlineDraft.trim() || accessConfig.gateHeadline,
+        gateMessage: gateMessageDraft.trim() || accessConfig.gateMessage,
+      });
+      onNotify(
+        nextRequired
+          ? 'Login obrigatório ATIVADO! Agora só entra no programa quem fizer login.'
+          : 'Login obrigatório desativado. O programa voltou ao modo de acesso livre.'
+      );
+      void logUserActivity({
+        category: 'admin',
+        action: 'admin.update_access_gate',
+        summary: nextRequired
+          ? 'Login obrigatório para abrir o programa foi ATIVADO'
+          : 'Login obrigatório para abrir o programa foi DESATIVADO',
+        instanceId,
+      });
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao atualizar trava de login.');
+    } finally {
+      setSavingAccess(false);
+    }
+  };
+
+  const handleToggleAllowSignups = async (nextAllow: boolean) => {
+    setSavingAccess(true);
+    try {
+      await onSaveAccessConfig({
+        requireLoginToOpen: accessConfig.requireLoginToOpen,
+        allowNewSignups: nextAllow,
+        gateHeadline: gateHeadlineDraft.trim() || accessConfig.gateHeadline,
+        gateMessage: gateMessageDraft.trim() || accessConfig.gateMessage,
+      });
+      onNotify(
+        nextAllow
+          ? 'Cadastro de novas contas liberado na tela de login.'
+          : 'Cadastro de novas contas desativado na tela de login.'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao atualizar permissão de cadastro.');
+    } finally {
+      setSavingAccess(false);
+    }
+  };
+
+  const handleSaveGateTexts = async () => {
+    setSavingAccess(true);
+    try {
+      await onSaveAccessConfig({
+        requireLoginToOpen: accessConfig.requireLoginToOpen,
+        allowNewSignups: accessConfig.allowNewSignups,
+        gateHeadline: gateHeadlineDraft.trim() || accessConfig.gateHeadline,
+        gateMessage: gateMessageDraft.trim() || accessConfig.gateMessage,
+      });
+      onNotify('Mensagem da tela de login salva no Firebase.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao salvar mensagem da tela de login.');
+    } finally {
+      setSavingAccess(false);
+    }
+  };
 
   const loadAdminData = async () => {
     setLoading(true);
@@ -425,6 +509,126 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         {/* TAB 1: OVERVIEW */}
         {subTab === 'overview' && (
           <div className="space-y-6 max-w-6xl">
+            {/* Mandatory Login Gate Control Card */}
+            <div
+              className={`rounded-xl border p-5 space-y-4 ${
+                accessConfig.requireLoginToOpen
+                  ? 'border-emerald-500/45 bg-emerald-500/[0.06]'
+                  : 'border-hairline surface-panel'
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="flex items-start gap-3 min-w-0">
+                  <div
+                    className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border ${
+                      accessConfig.requireLoginToOpen
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : 'surface-elevated border-hairline text-muted'
+                    }`}
+                  >
+                    {accessConfig.requireLoginToOpen ? (
+                      <Lock className="w-4 h-4" />
+                    ) : (
+                      <Unlock className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="text-sm font-bold">
+                        Trava de Login para Abrir o Programa
+                      </h2>
+                      <span
+                        className={`px-2 py-0.5 rounded font-mono text-[10px] font-semibold uppercase ${
+                          accessConfig.requireLoginToOpen
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                            : 'surface-elevated text-muted border border-hairline'
+                        }`}
+                      >
+                        {accessConfig.requireLoginToOpen
+                          ? 'Login Obrigatório Ativo'
+                          : 'Acesso Livre (Login Opcional)'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-muted leading-relaxed">
+                      Quando ativado, ninguém consegue abrir o estúdio CAD/CAM sem antes entrar com uma conta Google ou E-mail/Senha.
+                      Sua conta administrador (<span className="font-mono text-[var(--text-primary)]">{BOOTSTRAP_ADMIN_EMAIL}</span>) mantém acesso total sempre.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={savingAccess}
+                    onClick={() => void handleToggleRequireLogin(!accessConfig.requireLoginToOpen)}
+                    className={`px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors disabled:opacity-50 ${
+                      accessConfig.requireLoginToOpen
+                        ? 'border border-red-500/40 bg-red-500/15 text-red-200 hover:bg-red-500/25'
+                        : 'btn-accent'
+                    }`}
+                  >
+                    {accessConfig.requireLoginToOpen ? (
+                      <>
+                        <Unlock className="w-3.5 h-3.5" />
+                        {savingAccess ? 'Salvando...' : 'Desativar Login Obrigatório'}
+                      </>
+                    ) : (
+                      <>
+                        <KeyRound className="w-3.5 h-3.5" />
+                        {savingAccess ? 'Ativando...' : 'Ativar Login Obrigatório'}
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-hairline grid grid-cols-1 lg:grid-cols-12 gap-3 items-end text-xs">
+                <div className="lg:col-span-4 space-y-1">
+                  <label className="text-[11px] text-muted block">Título da Tela de Login</label>
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={gateHeadlineDraft}
+                    onChange={(e) => setGateHeadlineDraft(e.target.value)}
+                    placeholder="Ex.: Acesso Restrito · Cut And Grave"
+                    className="w-full px-3 py-1.5 rounded-lg border border-hairline surface-elevated text-xs"
+                  />
+                </div>
+                <div className="lg:col-span-5 space-y-1">
+                  <label className="text-[11px] text-muted block">Mensagem exibida antes de entrar</label>
+                  <input
+                    type="text"
+                    maxLength={300}
+                    value={gateMessageDraft}
+                    onChange={(e) => setGateMessageDraft(e.target.value)}
+                    placeholder="Faça login com sua conta para abrir o programa."
+                    className="w-full px-3 py-1.5 rounded-lg border border-hairline surface-elevated text-xs"
+                  />
+                </div>
+                <div className="lg:col-span-3 flex items-center justify-between lg:justify-end gap-2">
+                  <label className="flex items-center gap-1.5 text-[11px] text-muted cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={accessConfig.allowNewSignups}
+                      disabled={savingAccess}
+                      onChange={(e) => void handleToggleAllowSignups(e.target.checked)}
+                      className="accent-[var(--accent)]"
+                    />
+                    Permitir criar conta
+                  </label>
+                  <button
+                    type="button"
+                    disabled={savingAccess}
+                    onClick={() => void handleSaveGateTexts()}
+                    className="px-3 py-1.5 rounded-lg border border-hairline surface-elevated hover:border-[var(--accent)] font-medium flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Salvar
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="p-4 rounded-xl border border-hairline surface-panel space-y-1">
                 <span className="text-[11px] uppercase tracking-wider text-muted">Total de Contas</span>

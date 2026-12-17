@@ -285,6 +285,20 @@ service cloud.firestore {
         && (!('finishedAt' in data) || data.finishedAt is timestamp);
     }
 
+    function isValidAppAccessConfig(data) {
+      return data.keys().hasAll([
+          'requireLoginToOpen', 'allowNewSignups', 'gateHeadline', 'gateMessage', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'requireLoginToOpen', 'allowNewSignups', 'gateHeadline', 'gateMessage', 'updatedAt'
+        ])
+        && data.requireLoginToOpen is bool
+        && data.allowNewSignups is bool
+        && data.gateHeadline is string && data.gateHeadline.size() >= 1 && data.gateHeadline.size() <= 100
+        && data.gateMessage is string && data.gateMessage.size() >= 1 && data.gateMessage.size() <= 300
+        && data.updatedAt is timestamp;
+    }
+
     match /projects/{projectId} {
       allow get: if isValidId(projectId) && ((isVerified() && existing().ownerId == request.auth.uid) || isAdmin());
       allow list: if (isVerified() && resource.data.ownerId == request.auth.uid) || isAdmin();
@@ -581,6 +595,26 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(jobId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+    }
+
+    // Global Application Access Gate Config (zero PII; public get strictly for doc 'access'; writes strictly Admin)
+    match /appConfig/{configId} {
+      allow get: if isValidId(configId) && (configId == 'access' || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(configId)
+        && configId == 'access'
+        && isValidAppAccessConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(configId)
+        && configId == 'access'
+        && isValidAppAccessConfig(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'requireLoginToOpen', 'allowNewSignups', 'gateHeadline', 'gateMessage', 'updatedAt'
+        ]);
+      allow delete: if false;
     }
   }
 }

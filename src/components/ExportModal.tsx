@@ -94,8 +94,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         startFrom,
         jobOrigin,
         includeFrameMacro,
+        sheetHeightMm: sheetConfig.heightMm,
       }),
-    [sheetPanels, layers, machine, startFrom, jobOrigin, includeFrameMacro]
+    [sheetPanels, layers, machine, startFrom, jobOrigin, includeFrameMacro, sheetConfig.heightMm]
   );
 
   const svgText = useMemo(() => exportToSvg(sheetPanels, layers), [sheetPanels, layers]);

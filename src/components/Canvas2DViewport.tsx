@@ -24,6 +24,7 @@ import {
   CameraOverlayConfig,
   CutLayerConfig,
   DrawToolMode,
+  GCodeProgram,
   GrblMachineState,
   LayerRole,
   MachineProfile,
@@ -103,6 +104,7 @@ interface Canvas2DViewportProps {
   drawRole?: LayerRole;
   onToolModeChange?: (mode: DrawToolMode) => void;
   onAddDrawnPanel?: (panel: CadPanel) => void;
+  gcodeProgram?: GCodeProgram;
 }
 
 type DragAction =
@@ -181,6 +183,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       drawRole = 'cut',
       onToolModeChange,
       onAddDrawnPanel,
+      gcodeProgram,
     },
     ref
   ) {
@@ -319,14 +322,15 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       const ch = container.clientHeight;
       if (cw < 40 || ch < 40) return;
 
-      const targetW = Math.max(sheetConfig.widthMm, 120);
-      const targetH = Math.max(sheetConfig.heightMm, 120);
+      const minYmm = Math.min(0, sheetConfig.heightMm - machine.bedHeightMm);
+      const targetW = Math.max(sheetConfig.widthMm, machine.bedWidthMm, 120);
+      const targetH = Math.max(sheetConfig.heightMm - minYmm, 120);
 
-      const usableW = cw - 78;
-      const usableH = ch - 82;
+      const usableW = cw - 82;
+      const usableH = ch - 88;
       const scale = Math.max(0.25, Math.min(6, Math.min(usableW / targetW, usableH / targetH)));
-      const offsetX = 44 + Math.max(0, (usableW - targetW * scale) * 0.3);
-      const offsetY = 38 + Math.max(0, (usableH - targetH * scale) * 0.3);
+      const offsetX = 46 + Math.max(0, (usableW - targetW * scale) * 0.3);
+      const offsetY = 40 - minYmm * scale + Math.max(0, (usableH - targetH * scale) * 0.3);
       setView({ scale, offsetX, offsetY });
     };
 
@@ -457,13 +461,21 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
         const bx = toScreenX(0);
         const by = toScreenY(0);
 
-        // 1. Physical Machine Bed area (e.g. 460 x 460 mm)
+        // Home-Anchored Coordinate System:
+        // Both Machine Bed AND Virtual Cutting Sheet share the EXACT SAME bottom-left origin = Machine Home (X=0, Y=0)!
+        // In screen-down mm: Home (0, 0) sits at (x = 0, y = sheetConfig.heightMm).
+        const homeScreenX = toScreenX(0);
+        const homeScreenY = toScreenY(sheetConfig.heightMm);
+        const bedTopMm = sheetConfig.heightMm - machine.bedHeightMm;
+        const bedTopScreenY = toScreenY(bedTopMm);
+
+        // 1. Physical Machine Bed area anchored at Home (0, 0) bottom-left
         const bedW = machine.bedWidthMm * view.scale;
         const bedH = machine.bedHeightMm * view.scale;
         ctx.fillStyle = bedFill;
-        ctx.fillRect(bx, by, bedW, bedH);
+        ctx.fillRect(homeScreenX, bedTopScreenY, bedW, bedH);
 
-        // 2. Active Cutting Sheet boundary (e.g. 400 x 400 mm default)
+        // 2. Active Cutting Sheet boundary anchored at the EXACT same Home (0, 0) bottom-left
         const sw = sheetConfig.widthMm * view.scale;
         const sh = sheetConfig.heightMm * view.scale;
         ctx.fillStyle = theme === 'drafting-light' ? 'rgba(249, 115, 22, 0.04)' : 'rgba(249, 115, 22, 0.045)';
@@ -505,10 +517,12 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           }
 
           if (sourceEl && natW > 0 && natH > 0) {
+            const targetX = cameraOverlay.fitToSheet ? bx : homeScreenX;
+            const targetY = cameraOverlay.fitToSheet ? by : bedTopScreenY;
             const targetW = cameraOverlay.fitToSheet ? sw : bedW;
             const targetH = cameraOverlay.fitToSheet ? sh : bedH;
-            const cx = bx + targetW / 2 + cameraOverlay.offsetXMm * view.scale;
-            const cy = by + targetH / 2 + cameraOverlay.offsetYMm * view.scale;
+            const cx = targetX + targetW / 2 + cameraOverlay.offsetXMm * view.scale;
+            const cy = targetY + targetH / 2 + cameraOverlay.offsetYMm * view.scale;
 
             const aspect = natW / natH;
             let drawW = targetW;
@@ -522,7 +536,12 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
 
             ctx.save();
             ctx.beginPath();
-            ctx.rect(bx, by, Math.max(sw, bedW), Math.max(sh, bedH));
+            ctx.rect(
+              Math.min(bx, homeScreenX),
+              Math.min(by, bedTopScreenY),
+              Math.max(sw, bedW),
+              Math.max(sh, bedH)
+            );
             ctx.clip();
             ctx.globalAlpha = Math.max(0.08, Math.min(1, cameraOverlay.opacity));
             ctx.translate(cx, cy);
@@ -537,9 +556,10 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           }
         }
 
-        // Millimeter Grid
+        // Millimeter Grid aligned from Machine Home (X=0, Y=0) upward (+Y) and rightward (+X)
         const gridMaxW = Math.max(machine.bedWidthMm, sheetConfig.widthMm);
         const gridMaxH = Math.max(machine.bedHeightMm, sheetConfig.heightMm);
+        const gridTopScreenY = toScreenY(sheetConfig.heightMm - gridMaxH);
         const minorStep = view.scale > 2.2 ? 5 : 10;
         const majorStep = 50;
 
@@ -548,13 +568,13 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
         ctx.beginPath();
         for (let x = 0; x <= gridMaxW; x += minorStep) {
           const sx = Math.round(toScreenX(x)) + 0.5;
-          ctx.moveTo(sx, by);
-          ctx.lineTo(sx, by + gridMaxH * view.scale);
+          ctx.moveTo(sx, gridTopScreenY);
+          ctx.lineTo(sx, homeScreenY);
         }
-        for (let y = 0; y <= gridMaxH; y += minorStep) {
-          const sy = Math.round(toScreenY(y)) + 0.5;
-          ctx.moveTo(bx, sy);
-          ctx.lineTo(bx + gridMaxW * view.scale, sy);
+        for (let my = 0; my <= gridMaxH; my += minorStep) {
+          const sy = Math.round(toScreenY(sheetConfig.heightMm - my)) + 0.5;
+          ctx.moveTo(homeScreenX, sy);
+          ctx.lineTo(homeScreenX + gridMaxW * view.scale, sy);
         }
         ctx.stroke();
 
@@ -562,42 +582,87 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
         ctx.beginPath();
         for (let x = 0; x <= gridMaxW; x += majorStep) {
           const sx = Math.round(toScreenX(x)) + 0.5;
-          ctx.moveTo(sx, by);
-          ctx.lineTo(sx, by + gridMaxH * view.scale);
+          ctx.moveTo(sx, gridTopScreenY);
+          ctx.lineTo(sx, homeScreenY);
         }
-        for (let y = 0; y <= gridMaxH; y += majorStep) {
-          const sy = Math.round(toScreenY(y)) + 0.5;
-          ctx.moveTo(bx, sy);
-          ctx.lineTo(bx + gridMaxW * view.scale, sy);
+        for (let my = 0; my <= gridMaxH; my += majorStep) {
+          const sy = Math.round(toScreenY(sheetConfig.heightMm - my)) + 0.5;
+          ctx.moveTo(homeScreenX, sy);
+          ctx.lineTo(homeScreenX + gridMaxW * view.scale, sy);
         }
         ctx.stroke();
 
-        // Physical Machine Bed outer dashed border
+        // Physical Machine Bed outer dashed border (anchored to Home 0,0!)
         ctx.strokeStyle = bedBorder;
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = 1.25;
         ctx.setLineDash([6, 4]);
-        ctx.strokeRect(bx, by, bedW, bedH);
+        ctx.strokeRect(homeScreenX, bedTopScreenY, bedW, bedH);
         ctx.setLineDash([]);
 
-        // Active Material Sheet solid highlighted border
+        // Active Material Sheet solid highlighted border (aligned directly onto Home 0,0!)
         ctx.strokeStyle = accent;
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.65;
         ctx.strokeRect(bx, by, sw, sh);
+
+        // Machine HOME (0,0) Origin Reticle & +X / +Y Axis Arrows right at bottom-left corner
+        ctx.save();
+        ctx.strokeStyle = '#10b981';
+        ctx.fillStyle = '#10b981';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(homeScreenX, homeScreenY);
+        ctx.lineTo(homeScreenX + 28, homeScreenY);
+        ctx.moveTo(homeScreenX, homeScreenY);
+        ctx.lineTo(homeScreenX, homeScreenY - 28);
+        ctx.stroke();
+        // Axis arrowheads
+        ctx.beginPath();
+        ctx.moveTo(homeScreenX + 30, homeScreenY);
+        ctx.lineTo(homeScreenX + 23, homeScreenY - 3.5);
+        ctx.lineTo(homeScreenX + 23, homeScreenY + 3.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(homeScreenX, homeScreenY - 30);
+        ctx.lineTo(homeScreenX - 3.5, homeScreenY - 23);
+        ctx.lineTo(homeScreenX + 3.5, homeScreenY - 23);
+        ctx.closePath();
+        ctx.fill();
+        // Origin dot
+        ctx.beginPath();
+        ctx.arc(homeScreenX, homeScreenY, 4.2, 0, Math.PI * 2);
+        ctx.fillStyle = '#052e16';
+        ctx.fill();
+        ctx.strokeStyle = '#10b981';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        // HOME (0,0) badge
+        ctx.font = '700 10px "JetBrains Mono", monospace';
+        const homeTag = machineState.homed ? 'HOME (0,0) · ALINHADO' : 'HOME (0,0)';
+        const homeTagW = ctx.measureText(homeTag).width + 10;
+        ctx.fillStyle = 'rgba(6, 78, 59, 0.92)';
+        ctx.fillRect(homeScreenX, homeScreenY + 6, homeTagW, 16);
+        ctx.strokeStyle = '#10b981';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(homeScreenX, homeScreenY + 6, homeTagW, 16);
+        ctx.fillStyle = '#6ee7b7';
+        ctx.fillText(homeTag, homeScreenX + 5, homeScreenY + 17);
+        ctx.restore();
 
         ctx.fillStyle = accent;
         ctx.font = '10px "JetBrains Mono", monospace';
         ctx.fillText(
-          `Chapa ${activeSheetIndex + 1}: ${sheetConfig.widthMm}×${sheetConfig.heightMm} mm`,
+          `Chapa ${activeSheetIndex + 1}: ${sheetConfig.widthMm}×${sheetConfig.heightMm} mm (ancorada no Home)`,
           bx + 6,
-          by + sh - 6
+          by - 5
         );
 
         ctx.fillStyle = textMuted;
         ctx.font = '10px "JetBrains Mono", monospace';
         ctx.fillText(
-          `Mesa ${machine.name}: ${machine.bedWidthMm}×${machine.bedHeightMm} mm`,
-          bx + 6,
-          by + bedH + 14
+          `Limite Mesa ${machine.name}: ${machine.bedWidthMm}×${machine.bedHeightMm} mm`,
+          homeScreenX + 6,
+          bedTopScreenY - 6
         );
 
         // Layer lookup
@@ -1123,22 +1188,104 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           ctx.restore();
         }
 
-        // 6. Live Laser Head position crosshair if connected
-        if (machineState.connected) {
-          const hx = toScreenX(machineState.wpos.x);
-          const hy = toScreenY(machine.bedHeightMm - machineState.wpos.y);
-          ctx.strokeStyle = accent;
-          ctx.lineWidth = 1.5;
+        // 5b. Real-Time Cutting Trail & Active Line Highlight (shows EXACT line currently being cut!)
+        if (
+          (machineState.jobRunning || machineState.jobPaused) &&
+          gcodeProgram &&
+          gcodeProgram.segments.length > 0 &&
+          machineState.activeLineIndex >= 0
+        ) {
+          const activeLineIdx = machineState.activeLineIndex;
+          const segs = gcodeProgram.segments;
+          let activeSeg = null as (typeof segs)[number] | null;
+
+          // Draw already-cut segments in crisp emerald green
+          ctx.save();
+          ctx.strokeStyle = '#10b981';
+          ctx.lineWidth = 2.2;
+          ctx.lineCap = 'round';
           ctx.beginPath();
-          ctx.arc(hx, hy, 8, 0, Math.PI * 2);
-          ctx.moveTo(hx - 14, hy);
-          ctx.lineTo(hx + 14, hy);
-          ctx.moveTo(hx, hy - 14);
-          ctx.lineTo(hx, hy + 14);
+          for (let i = 0; i < segs.length; i++) {
+            const s = segs[i];
+            if (s.lineIndex > activeLineIdx) break;
+            if (s.lineIndex === activeLineIdx) {
+              activeSeg = s;
+              continue;
+            }
+            if (s.type === 'rapid') continue;
+            activeSeg = s;
+            ctx.moveTo(toScreenX(s.from.x), toScreenY(sheetConfig.heightMm - s.from.y));
+            ctx.lineTo(toScreenX(s.to.x), toScreenY(sheetConfig.heightMm - s.to.y));
+          }
           ctx.stroke();
+
+          // Highlight the EXACT active segment currently being cut in glowing cyan + bright core
+          if (activeSeg) {
+            const ax1 = toScreenX(activeSeg.from.x);
+            const ay1 = toScreenY(sheetConfig.heightMm - activeSeg.from.y);
+            const ax2 = toScreenX(activeSeg.to.x);
+            const ay2 = toScreenY(sheetConfig.heightMm - activeSeg.to.y);
+
+            // Outer glow
+            ctx.strokeStyle = activeSeg.type === 'rapid' ? 'rgba(56, 189, 248, 0.55)' : 'rgba(251, 191, 36, 0.45)';
+            ctx.lineWidth = 7;
+            ctx.setLineDash(activeSeg.type === 'rapid' ? [5, 4] : []);
+            ctx.beginPath();
+            ctx.moveTo(ax1, ay1);
+            ctx.lineTo(ax2, ay2);
+            ctx.stroke();
+
+            // Crisp active beam stroke
+            ctx.strokeStyle = activeSeg.type === 'rapid' ? '#38bdf8' : '#facc15';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(ax1, ay1);
+            ctx.lineTo(ax2, ay2);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            // Endpoint target marker
+            ctx.beginPath();
+            ctx.arc(ax2, ay2, 4.5, 0, Math.PI * 2);
+            ctx.fillStyle = '#fef08a';
+            ctx.fill();
+            ctx.strokeStyle = '#dc2626';
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+          }
+          ctx.restore();
         }
 
-        // 7. Top & Left Millimeter Rulers
+        // 6. Live Laser Head position crosshair if connected (aligned to Home 0,0 at bottom-left of sheet!)
+        if (machineState.connected) {
+          const hx = toScreenX(machineState.wpos.x);
+          const hy = toScreenY(sheetConfig.heightMm - machineState.wpos.y);
+          const laserFiring = machineState.jobRunning && (machineState.liveSpindleS > 0 || machineState.status === 'Run');
+          ctx.save();
+          if (laserFiring) {
+            ctx.beginPath();
+            ctx.arc(hx, hy, 12, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(239, 68, 68, 0.22)';
+            ctx.fill();
+          }
+          ctx.strokeStyle = laserFiring ? '#ef4444' : '#22d3ee';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(hx, hy, 8, 0, Math.PI * 2);
+          ctx.moveTo(hx - 15, hy);
+          ctx.lineTo(hx + 15, hy);
+          ctx.moveTo(hx, hy - 15);
+          ctx.lineTo(hx, hy + 15);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
+          ctx.fillStyle = laserFiring ? '#facc15' : '#22d3ee';
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // 7. Top & Left Millimeter Rulers (Machine Coordinates anchored at Home 0,0!)
         const rulerBg = styles.getPropertyValue('--bg-panel').trim() || '#131924';
         const borderHairline = styles.getPropertyValue('--border-hairline').trim() || '#222b3b';
         ctx.fillStyle = rulerBg;
@@ -1160,9 +1307,9 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           const sx = toScreenX(x);
           if (sx > 34 && sx < w - 10) ctx.fillText(String(x), sx + 2, 14);
         }
-        for (let y = 0; y <= gridMaxH; y += tickStep) {
-          const sy = toScreenY(y);
-          if (sy > 26 && sy < h - 8) ctx.fillText(String(y), 4, sy + 3);
+        for (let my = 0; my <= gridMaxH; my += tickStep) {
+          const sy = toScreenY(sheetConfig.heightMm - my);
+          if (sy > 26 && sy < h - 8) ctx.fillText(String(my), 4, sy + 3);
         }
         ctx.fillText('mm', 8, 14);
       };
@@ -1213,6 +1360,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       cameraVideoElement,
       cameraUrlImageElement,
       snapshotTick,
+      gcodeProgram,
     ]);
 
     const screenToMm = (clientX: number, clientY: number): Point2D | null => {
@@ -2058,11 +2206,39 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
             </div>
           )}
 
+          {/* Real-Time Cutting Line Execution HUD Overlay */}
+          {(machineState.jobRunning || machineState.jobPaused) && (
+            <div className="absolute top-7 left-10 z-20 max-w-[calc(100%-260px)] flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg border border-amber-400/70 bg-slate-950/92 text-[11px] font-mono shadow-xl">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-amber-300">
+                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                {machineState.jobPaused ? 'PAUSADO' : 'CORTANDO'}
+              </span>
+              <span className="text-emerald-300 tabular-nums font-semibold">
+                Linha {machineState.activeLineIndex >= 0 ? machineState.activeLineIndex + 1 : machineState.jobLineCurrent}/
+                {gcodeProgram?.lines.length ?? machineState.jobLineTotal}
+              </span>
+              {machineState.activeLineText && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-amber-200 truncate max-w-[260px]">
+                  {machineState.activeLineText}
+                </span>
+              )}
+              <span className="text-sky-300 tabular-nums">
+                X {machineState.wpos.x.toFixed(1)} · Y {machineState.wpos.y.toFixed(1)} mm
+              </span>
+              <span className="text-slate-300 tabular-nums">
+                F{machineState.liveFeedMmMin} · S{machineState.liveSpindleS}
+              </span>
+            </div>
+          )}
+
           {/* Bottom-right precision CAD controls */}
           <div className="absolute bottom-3 right-3 z-20 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border surface-panel text-xs font-mono shadow-md">
             {cursorMm && (
-              <span className="text-muted pr-2 border-r border-hairline tabular-nums">
-                X {cursorMm.x.toFixed(1)} · Y {cursorMm.y.toFixed(1)} mm
+              <span
+                className="text-muted pr-2 border-r border-hairline tabular-nums"
+                title="Coordenadas da máquina a partir do Home (0,0)"
+              >
+                X {cursorMm.x.toFixed(1)} · Y {(sheetConfig.heightMm - cursorMm.y).toFixed(1)} mm
               </span>
             )}
             <span className="text-muted px-1 tabular-nums">{Math.round(view.scale * 100)}%</span>
@@ -2103,6 +2279,11 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
             <span className="flex items-center gap-1.5">
               <span className="w-2.5 h-0.5 bg-[#10b981] inline-block" /> Risco
             </span>
+            {machineState.jobRunning && (
+              <span className="flex items-center gap-1.5 text-amber-300 font-medium">
+                <span className="w-2.5 h-0.5 bg-[#facc15] inline-block" /> Linha ativa
+              </span>
+            )}
             {lightweightMode && (
               <span className="flex items-center gap-1 text-[var(--accent)]">
                 <Crosshair className="w-3 h-3" /> Modo Leve

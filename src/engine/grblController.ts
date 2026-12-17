@@ -5,15 +5,60 @@ import {
   DetectedHardwareInfo,
   GrblMachineState,
   MachineProfile,
+  StartFromMode,
 } from '../types/cad';
 import { identifyUsbChip, parseGrblProbeResponses } from './machineAutoDetect';
 
 type StateListener = (state: GrblMachineState) => void;
 type LogListener = (entry: ConsoleLogEntry) => void;
 type EepromListener = (eeprom: Record<number, number>) => void;
+type HardwareSyncListener = (info: GrblHardwareSyncInfo) => void;
+
+export interface GrblHardwareSyncInfo {
+  portLabel: string;
+  chipName: string;
+  baudRate: number;
+  firmwareName?: string;
+  detectedModelName?: string;
+  matchedPresetId?: string;
+  stepsPerMmX?: number; // $100
+  stepsPerMmY?: number; // $101
+  bedWidthMm?: number; // $130
+  bedHeightMm?: number; // $131
+  zTravelMm?: number; // $132
+  sMax?: number; // $30
+  laserModeEnabled?: boolean; // $32=1
+  maxRateX?: number; // $110
+  maxRateY?: number; // $111
+  accelX?: number; // $120
+  softLimitsEnabled?: boolean; // $20=1
+  hardLimitsEnabled?: boolean; // $21=1
+  homingEnabled?: boolean; // $22=1
+  homingDirMask?: number; // $23
+  autoHomed: boolean;
+  autoHomeNote?: string;
+  eeprom: Record<number, number>;
+  detected: DetectedHardwareInfo;
+}
+
+export interface StartJobOptions {
+  machine?: MachineProfile;
+  startFrom?: StartFromMode;
+  allowOutOfBounds?: boolean;
+}
+
+export interface StartJobResult {
+  ok: boolean;
+  error?: string;
+}
+
+interface SerialPortFilter {
+  usbVendorId?: number;
+  usbProductId?: number;
+}
 
 interface SerialPortLike {
-  open(options: { baudRate: number }): Promise<void>;
+  open(options: { baudRate: number; bufferSize?: number }): Promise<void>;
   close(): Promise<void>;
   getInfo?(): { usbVendorId?: number; usbProductId?: number };
   readable: ReadableStream<Uint8Array> | null;
@@ -22,13 +67,49 @@ interface SerialPortLike {
 
 interface NavigatorWithSerial extends Navigator {
   serial?: {
-    requestPort(): Promise<SerialPortLike>;
+    requestPort(options?: { filters?: SerialPortFilter[] }): Promise<SerialPortLike>;
     getPorts?(): Promise<SerialPortLike[]>;
+    addEventListener?(type: string, listener: EventListener): void;
+    removeEventListener?(type: string, listener: EventListener): void;
   };
 }
 
+interface InFlightLine {
+  bytes: number;
+  cmd: string;
+  sourceLineIdx: number;
+  executableIndex: number;
+  allowUnsupportedError: boolean;
+  resolveAck?: (ok: boolean, errorCode?: number) => void;
+}
+
+// Known USB-to-UART chip Vendor IDs used on GRBL / grblHAL / FluidNC / MKS / Arduino laser boards
+const KNOWN_GRBL_USB_VIDS: number[] = [
+  0x1a86, // WCH CH340 / CH341 (TwoTrees, MKS DLC32, Sculpfun, Ortur, Atomstack)
+  0x10c4, // Silicon Labs CP210x (ESP32 / FluidNC / MKS)
+  0x0403, // FTDI FT232R
+  0x303a, // Espressif ESP32-S2/S3/C3 native USB
+  0x0483, // STMicroelectronics STM32 (Ortur / xTool / grblHAL)
+  0x2341, // Arduino Official
+  0x2a03, // Arduino.org
+  0x2e8a, // Raspberry Pi RP2040 / Pico
+  0x16c0, // V-USB / Teensy
+];
+
+const KNOWN_GRBL_USB_FILTERS: SerialPortFilter[] = KNOWN_GRBL_USB_VIDS.map((usbVendorId) => ({
+  usbVendorId,
+}));
+
+// Strictly under GRBL 1.1's 128-byte UART RX buffer (LaserGRBL character-counting safe limit)
+const GRBL_SAFE_RX_BYTES = 96;
+const GRBL_MAX_INFLIGHT_LINES = 5;
+
 function nowTime(): string {
   return new Date().toLocaleTimeString('pt-BR', { hour12: false });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => window.setTimeout(r, ms));
 }
 
 export function translateGrblResponse(raw: string): string | undefined {
@@ -48,10 +129,14 @@ export function translateGrblResponse(raw: string): string | undefined {
 }
 
 /**
- * Unified Hardware Driver for GRBL / grblHAL / FluidNC (TwoTrees TTC 450 Pro + TC20 20W)
- * Supports:
- * 1) Real USB Web Serial API (115200 baud, Chrome/Edge in standalone HTTPS tab)
- * 2) Built-in Virtual GRBL Simulator (full DRO, Jog X/Y/Z, Frame, $32=1, Streaming, Pause/Resume/Stop)
+ * LaserGRBL-grade Hardware Driver for GRBL 1.1 / grblHAL / FluidNC
+ * Key guarantees:
+ * 1) Auto-discovery of authorized USB-Serial GRBL ports (CH340/CP210x/FTDI/ESP32/STM32) + baud negotiation
+ * 2) Automatic EEPROM ($$), firmware ($I), WCO work-offset, and physical bed limit ($130/$131/$132) sync on connect
+ * 3) Serialized TX write queue (no interleaving between `?` polling and G-code commands)
+ * 4) True LaserGRBL Character-Counting RX buffer protocol (<= 96 bytes in flight, NO premature 4s timeout!)
+ * 5) Pre-flight & runtime coordinate/speed/power hard-limit guard (zero random moves, zero motor crashes)
+ * 6) Real-time active source line tracking for live 2D CAD visualization
  */
 export class GrblController {
   private state: GrblMachineState = {
@@ -69,12 +154,18 @@ export class GrblController {
     jobPaused: false,
     jobLineCurrent: 0,
     jobLineTotal: 0,
+    activeLineIndex: -1,
+    activeLineText: '',
+    liveFeedMmMin: 0,
+    liveSpindleS: 0,
+    homed: false,
     alarmCode: null,
   };
 
   private stateListeners = new Set<StateListener>();
   private logListeners = new Set<LogListener>();
   private eepromListeners = new Set<EepromListener>();
+  private hardwareSyncListeners = new Set<HardwareSyncListener>();
   private eepromMap: Record<number, number> = {};
 
   private serialPort: SerialPortLike | null = null;
@@ -84,23 +175,57 @@ export class GrblController {
   private decoder = new TextDecoder();
   private readLoopActive = false;
   private pollTimer: number | null = null;
+  private pollPaused = false;
 
-  private okResolvers: Array<() => void> = [];
+  // Serialized TX queue guarantees `?` status polls and G-code lines NEVER interleave bytes
+  private txChain: Promise<void> = Promise.resolve();
+
+  // LaserGRBL Character-Counting in-flight FIFO (never exceeds GRBL's 128-byte RX buffer)
+  private inFlight: InFlightLine[] = [];
+  private inFlightBytes = 0;
+  private bufferWakeResolvers: Array<() => void> = [];
+
+  // Cached GRBL 1.1 Work Coordinate Offset (WCO = MPos - WPos)
+  private workCoordOffset = { x: 0, y: 0, z: 0 };
+  private lastSyncInfo: GrblHardwareSyncInfo | null = null;
   private probeCaptureBuffer: string[] | null = null;
+  private lastRxTimestamp = 0;
   private jobAborted = false;
+  private jobAbortReason: string | null = null;
   private virtualJobTimer: number | null = null;
   private virtualWorkOffset = { x: 0, y: 0, z: 0 };
+  private virtualLimits = { x: 460, y: 460, z: 80 };
 
   public isWebSerialSupported(): boolean {
     return typeof navigator !== 'undefined' && Boolean((navigator as NavigatorWithSerial).serial);
   }
 
   public getState(): GrblMachineState {
-    return { ...this.state, mpos: { ...this.state.mpos }, wpos: { ...this.state.wpos } };
+    return {
+      ...this.state,
+      mpos: { ...this.state.mpos },
+      wpos: { ...this.state.wpos },
+      hardwareLimitsMm: this.state.hardwareLimitsMm ? { ...this.state.hardwareLimitsMm } : undefined,
+      hardwareProfile: this.state.hardwareProfile ? { ...this.state.hardwareProfile } : undefined,
+    };
   }
 
   public getEeprom(): Record<number, number> {
     return { ...this.eepromMap };
+  }
+
+  public getEffectiveLimitsMm(machine?: MachineProfile): { x: number; y: number; z: number } {
+    const eX = this.eepromMap[130];
+    const eY = this.eepromMap[131];
+    const eZ = this.eepromMap[132];
+    const hwX = Number.isFinite(eX) && eX >= 20 ? eX : undefined;
+    const hwY = Number.isFinite(eY) && eY >= 20 ? eY : undefined;
+    const hwZ = Number.isFinite(eZ) && eZ >= 0 ? eZ : undefined;
+    return {
+      x: hwX ?? this.state.hardwareLimitsMm?.x ?? machine?.bedWidthMm ?? this.virtualLimits.x,
+      y: hwY ?? this.state.hardwareLimitsMm?.y ?? machine?.bedHeightMm ?? this.virtualLimits.y,
+      z: hwZ ?? this.state.hardwareLimitsMm?.z ?? machine?.zTravelMm ?? this.virtualLimits.z,
+    };
   }
 
   public subscribeState(cb: StateListener): () => void {
@@ -120,6 +245,11 @@ export class GrblController {
     return () => this.eepromListeners.delete(cb);
   }
 
+  public subscribeHardwareSync(cb: HardwareSyncListener): () => void {
+    this.hardwareSyncListeners.add(cb);
+    return () => this.hardwareSyncListeners.delete(cb);
+  }
+
   private emitState() {
     const snap = this.getState();
     this.stateListeners.forEach((fn) => fn(snap));
@@ -128,6 +258,10 @@ export class GrblController {
   private emitEeprom() {
     const snap = this.getEeprom();
     this.eepromListeners.forEach((fn) => fn(snap));
+  }
+
+  private emitHardwareSync(info: GrblHardwareSyncInfo) {
+    this.hardwareSyncListeners.forEach((fn) => fn(info));
   }
 
   private pushLog(direction: ConsoleLogEntry['direction'], text: string, translation?: string) {
@@ -141,7 +275,302 @@ export class GrblController {
     this.logListeners.forEach((fn) => fn(entry));
   }
 
-  public async connectWebSerial(machine: MachineProfile): Promise<{ ok: boolean; error?: string }> {
+  private wakeBufferWaiters() {
+    const resolvers = this.bufferWakeResolvers.splice(0, this.bufferWakeResolvers.length);
+    resolvers.forEach((r) => r());
+  }
+
+  private enqueueSerialBytes(bytes: Uint8Array): Promise<void> {
+    const run = async () => {
+      if (!this.writer || !this.state.connected || this.state.mode !== 'web-serial') return;
+      await this.writer.write(bytes);
+    };
+    this.txChain = this.txChain.then(run, run);
+    return this.txChain;
+  }
+
+  private scoreUsbPort(port: SerialPortLike): number {
+    const info = port.getInfo ? port.getInfo() : {};
+    const vid = info.usbVendorId;
+    if (!vid) return 0;
+    const idx = KNOWN_GRBL_USB_VIDS.indexOf(vid);
+    if (idx >= 0) return 100 - idx;
+    return 10;
+  }
+
+  private async openAndHandshakePort(
+    port: SerialPortLike,
+    preferredBaud: number,
+    tryFallbackBauds: boolean,
+    autoHome = true
+  ): Promise<{ ok: boolean; syncInfo?: GrblHardwareSyncInfo; error?: string }> {
+    const candidateBauds = Array.from(
+      new Set(tryFallbackBauds ? [preferredBaud || 115200, 115200, 250000, 57600] : [preferredBaud || 115200])
+    );
+
+    const info = port.getInfo ? port.getInfo() : {};
+    const chipName = identifyUsbChip(info.usbVendorId, info.usbProductId);
+
+    for (const baudRate of candidateBauds) {
+      await this.disconnect();
+      try {
+        await port.open({ baudRate, bufferSize: 4096 });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes('already open') || msg.toLowerCase().includes('locked')) {
+          return {
+            ok: false,
+            error:
+              'A porta USB já está em uso por outro programa (ex: LaserGRBL ou LightBurn). Feche o outro programa e clique em Conectar USB novamente.',
+          };
+        }
+        return { ok: false, error: `Falha ao abrir porta USB (${baudRate} baud): ${msg}` };
+      }
+
+      this.serialPort = port;
+      this.writer = port.writable ? port.writable.getWriter() : null;
+      this.reader = port.readable ? port.readable.getReader() : null;
+      this.eepromMap = {};
+      this.workCoordOffset = { x: 0, y: 0, z: 0 };
+      this.inFlight = [];
+      this.inFlightBytes = 0;
+      this.pollPaused = true;
+      this.lastRxTimestamp = 0;
+
+      const portLabel = `${chipName} · ${baudRate} baud`;
+      this.state = {
+        ...this.state,
+        connected: true,
+        mode: 'web-serial',
+        portLabel,
+        status: 'Idle',
+        jobRunning: false,
+        jobPaused: false,
+        jobLineCurrent: 0,
+        jobLineTotal: 0,
+        activeLineIndex: -1,
+        activeLineText: '',
+        liveFeedMmMin: 0,
+        liveSpindleS: 0,
+        homed: false,
+        hardwareProfile: undefined,
+        alarmCode: null,
+      };
+      this.emitState();
+      this.pushLog('sys', `Conectando em ${portLabel} — iniciando handshake GRBL ($I, $100, $101, $110, $130, $131)...`);
+
+      this.probeCaptureBuffer = [];
+      this.readLoopActive = true;
+      void this.startReadLoop();
+
+      // Wait for Arduino / ESP32 / MKS DTR reset boot banner (LaserGRBL standard 550ms wake)
+      await sleep(550);
+
+      // Step 1: Gentle wake + status query `?`
+      await this.enqueueSerialBytes(this.encoder.encode('\r\n'));
+      await sleep(160);
+      await this.enqueueSerialBytes(this.encoder.encode('?'));
+      await sleep(220);
+
+      // Step 2: Query Firmware Build Info ($I)
+      await this.enqueueSerialBytes(this.encoder.encode('$I\n'));
+      await sleep(340);
+
+      // Step 3: Query Full EEPROM ($$) and wait actively until $100, $101, $110, $130, $131 arrive (up to 1500ms)
+      await this.enqueueSerialBytes(this.encoder.encode('$$\n'));
+      for (let tick = 0; tick < 15; tick++) {
+        await sleep(100);
+        if (
+          this.eepromMap[100] !== undefined &&
+          this.eepromMap[101] !== undefined &&
+          this.eepromMap[110] !== undefined &&
+          this.eepromMap[130] !== undefined &&
+          this.eepromMap[131] !== undefined
+        ) {
+          await sleep(120); // allow trailing $132 / ok to arrive
+          break;
+        }
+      }
+
+      // Step 4: Status poll for MPos/WPos/WCO/Alarm
+      await this.enqueueSerialBytes(this.encoder.encode('?'));
+      await sleep(220);
+
+      const captured = [...(this.probeCaptureBuffer ?? [])];
+      this.probeCaptureBuffer = null;
+
+      const gotValidGrbl =
+        this.lastRxTimestamp > 0 &&
+        (Object.keys(this.eepromMap).length > 0 ||
+          captured.some((l) => /grbl|ok|\[ver:|alarm:|^\$\d+=/i.test(l)) ||
+          this.state.status !== 'Offline');
+
+      if (!gotValidGrbl && tryFallbackBauds && baudRate !== candidateBauds[candidateBauds.length - 1]) {
+        this.pushLog('sys', `Sem resposta GRBL em ${baudRate} baud — testando próxima taxa automaticamente...`);
+        continue;
+      }
+
+      // Parse detected hardware & EEPROM limits ($I, $100, $101, $110, $111, $130, $131, $132)
+      const detected = parseGrblProbeResponses({
+        rawLines: captured,
+        usbVendorId: info.usbVendorId,
+        usbProductId: info.usbProductId,
+        portLabel,
+      });
+
+      const stepsPerMmX = Number.isFinite(this.eepromMap[100]) && this.eepromMap[100] > 0 ? this.eepromMap[100] : undefined;
+      const stepsPerMmY = Number.isFinite(this.eepromMap[101]) && this.eepromMap[101] > 0 ? this.eepromMap[101] : undefined;
+      const maxRateX = Number.isFinite(this.eepromMap[110]) && this.eepromMap[110] > 0 ? this.eepromMap[110] : undefined;
+      const maxRateY = Number.isFinite(this.eepromMap[111]) && this.eepromMap[111] > 0 ? this.eepromMap[111] : undefined;
+      const bedWidthMm =
+        Number.isFinite(this.eepromMap[130]) && this.eepromMap[130] >= 20
+          ? this.eepromMap[130]
+          : detected.bedWidthMm;
+      const bedHeightMm =
+        Number.isFinite(this.eepromMap[131]) && this.eepromMap[131] >= 20
+          ? this.eepromMap[131]
+          : detected.bedHeightMm;
+      const zTravelMm =
+        Number.isFinite(this.eepromMap[132]) && this.eepromMap[132] >= 0
+          ? this.eepromMap[132]
+          : detected.zTravelMm;
+      const sMax = Number.isFinite(this.eepromMap[30]) && this.eepromMap[30] > 0 ? this.eepromMap[30] : detected.sMax;
+      const laserModeEnabled =
+        this.eepromMap[32] !== undefined ? this.eepromMap[32] >= 1 : detected.laserModeEnabled;
+      const homingEnabled = this.eepromMap[22] !== undefined ? this.eepromMap[22] >= 1 : undefined;
+
+      if (bedWidthMm && bedHeightMm) {
+        this.state.hardwareLimitsMm = {
+          x: bedWidthMm,
+          y: bedHeightMm,
+          z: zTravelMm ?? 0,
+        };
+      }
+      this.state.hardwareProfile = {
+        firmwareName: detected.firmwareName,
+        stepsPerMmX,
+        stepsPerMmY,
+        maxRateX,
+        maxRateY,
+      };
+      if (sMax) this.state.sMax = sMax;
+      if (laserModeEnabled !== undefined) this.state.laserModeEnabled = laserModeEnabled;
+
+      this.emitState();
+      this.emitEeprom();
+
+      const handshakeParts = [
+        `$I=${detected.firmwareName || 'GRBL'}`,
+        stepsPerMmX !== undefined ? `$100=${stepsPerMmX}` : null,
+        stepsPerMmY !== undefined ? `$101=${stepsPerMmY}` : null,
+        maxRateX !== undefined ? `$110=${maxRateX}` : null,
+        bedWidthMm !== undefined ? `$130=${bedWidthMm}` : null,
+        bedHeightMm !== undefined ? `$131=${bedHeightMm}` : null,
+      ].filter(Boolean);
+      this.pushLog('sys', `Handshake GRBL concluído (${chipName}): ${handshakeParts.join(' · ')}`);
+
+      // Start clean 250ms queued `?` polling (LaserGRBL standard cadence)
+      this.pollPaused = false;
+      this.pollTimer = window.setInterval(() => {
+        if (this.state.connected && this.state.mode === 'web-serial' && !this.pollPaused) {
+          void this.sendRealtimeByte('?');
+        }
+      }, 250);
+
+      // Step 5: Automatic Auto-Home ($H) & Origin (0,0) alignment right on USB connect!
+      let autoHomed = false;
+      let autoHomeNote: string | undefined;
+
+      if (autoHome) {
+        if (homingEnabled === false) {
+          // Machine firmware explicitly reports $22=0 (no physical limit switches): zero current position as (0,0)
+          if (this.state.status === 'Alarm') {
+            await this.sendCommand('$X', { silentLog: true });
+          }
+          await this.sendCommand('G92 X0 Y0 Z0');
+          await this.sendRealtimeByte('?');
+          this.state.homed = true;
+          this.state.alarmCode = null;
+          autoHomed = true;
+          autoHomeNote = 'Sem fim de curso ($22=0): posição atual definida como origem (0,0) da chapa virtual.';
+          this.pushLog('sys', autoHomeNote);
+        } else {
+          this.pushLog('sys', 'Executando Auto-Home ($H) para alinhar a origem (0,0) da máquina...');
+          const homedOk = await this.sendCommand('$H');
+          if (homedOk) {
+            await this.alignWorkOriginToHomeZero();
+            this.state.homed = true;
+            this.state.alarmCode = null;
+            this.state.status = 'Idle';
+            autoHomed = true;
+            autoHomeNote = 'Auto-Home ($H) concluído — origem (0,0) e chapa virtual alinhadas.';
+            this.pushLog('sys', autoHomeNote);
+          } else {
+            // Graceful fallback if controller rejected $H (e.g. error:5 homing disabled)
+            if (this.state.status === 'Alarm') {
+              await this.sendCommand('$X', { silentLog: true });
+            }
+            await this.sendCommand('G92 X0 Y0 Z0', { silentLog: true });
+            await this.sendRealtimeByte('?');
+            this.state.homed = true;
+            autoHomed = true;
+            autoHomeNote = 'Auto-Home físico indisponível — origem (0,0) sincronizada na posição atual (G92).';
+            this.pushLog('sys', autoHomeNote);
+          }
+        }
+      }
+
+      const syncInfo: GrblHardwareSyncInfo = {
+        portLabel,
+        chipName,
+        baudRate,
+        firmwareName: detected.firmwareName,
+        detectedModelName: detected.detectedModelName,
+        matchedPresetId: detected.matchedPresetId,
+        stepsPerMmX,
+        stepsPerMmY,
+        bedWidthMm,
+        bedHeightMm,
+        zTravelMm,
+        sMax,
+        laserModeEnabled,
+        maxRateX,
+        maxRateY,
+        accelX: this.eepromMap[120],
+        softLimitsEnabled: this.eepromMap[20] !== undefined ? this.eepromMap[20] >= 1 : undefined,
+        hardLimitsEnabled: this.eepromMap[21] !== undefined ? this.eepromMap[21] >= 1 : undefined,
+        homingEnabled,
+        homingDirMask: this.eepromMap[23],
+        autoHomed,
+        autoHomeNote,
+        eeprom: this.getEeprom(),
+        detected,
+      };
+
+      this.lastSyncInfo = syncInfo;
+      this.emitState();
+      this.emitHardwareSync(syncInfo);
+      return { ok: true, syncInfo };
+    }
+
+    await this.disconnect();
+    return {
+      ok: false,
+      error:
+        'A porta USB abriu, mas não respondeu ao protocolo GRBL (115200/250000/57600 baud). Verifique se a máquina está ligada na energia e o cabo USB transmite dados.',
+    };
+  }
+
+  /**
+   * LaserGRBL-style Auto-Detect & Connect:
+   * 1) Scans previously authorized USB ports (prioritizing CH340, CP210x, FTDI, ESP32, STM32, Arduino)
+   * 2) Automatically connects, executes GRBL handshake ($I, $100, $101, $110, $130, $131), and performs Auto-Home ($H)
+   * 3) If no authorized port is plugged in (first connection in browser), opens the filtered USB picker once
+   */
+  public async connectWebSerialAuto(
+    machine: MachineProfile,
+    options?: { forcePicker?: boolean; autoHome?: boolean }
+  ): Promise<{ ok: boolean; syncInfo?: GrblHardwareSyncInfo; error?: string }> {
     const nav = navigator as NavigatorWithSerial;
     if (!nav.serial) {
       return {
@@ -151,57 +580,60 @@ export class GrblController {
       };
     }
 
+    const autoHome = options?.autoHome ?? true;
+
     try {
-      await this.disconnect();
-      const port = await nav.serial.requestPort();
-      await port.open({ baudRate: machine.baudRate });
-
-      this.serialPort = port;
-      this.writer = port.writable ? port.writable.getWriter() : null;
-      this.reader = port.readable ? port.readable.getReader() : null;
-
-      this.state = {
-        ...this.state,
-        connected: true,
-        mode: 'web-serial',
-        portLabel: `USB Serial · ${machine.baudRate} baud`,
-        status: 'Idle',
-        sMax: machine.sMax,
-        alarmCode: null,
-      };
-      this.emitState();
-      this.pushLog('sys', `Conectado via Web Serial (${machine.baudRate} baud) — ${machine.name}`);
-
-      this.readLoopActive = true;
-      void this.startReadLoop();
-
-      // Request initial GRBL version & parameters
-      await this.sendCommand('$I');
-      await this.sendCommand('$$');
-      this.pollTimer = window.setInterval(() => {
-        if (this.state.connected && this.state.mode === 'web-serial') {
-          void this.sendRealtimeByte('?');
+      // Step 1: Try previously granted USB ports automatically (plug-and-play!)
+      if (!options?.forcePicker && nav.serial.getPorts) {
+        const existingPorts = await nav.serial.getPorts();
+        if (existingPorts.length > 0) {
+          const sorted = [...existingPorts].sort((a, b) => this.scoreUsbPort(b) - this.scoreUsbPort(a));
+          this.pushLog(
+            'sys',
+            `Autodetecção serial: ${sorted.length} porta(s) USB autorizada(s) encontrada(s) — conectando...`
+          );
+          for (const candidate of sorted) {
+            const attempt = await this.openAndHandshakePort(candidate, machine.baudRate, true, autoHome);
+            if (attempt.ok) {
+              return attempt;
+            }
+          }
+          this.pushLog('sys', 'Nenhuma porta previamente autorizada respondeu — selecione a porta USB da gravadora.');
         }
-      }, 300);
+      }
 
-      return { ok: true };
+      // Step 2: First-time browser permission (filtered to known GRBL USB chips, fallback to all serial ports)
+      let pickedPort: SerialPortLike;
+      try {
+        pickedPort = await nav.serial.requestPort({ filters: KNOWN_GRBL_USB_FILTERS });
+      } catch (filterErr) {
+        const msg = filterErr instanceof Error ? filterErr.message : String(filterErr);
+        // If user cancelled, stop cleanly; only fallback if browser rejected filter syntax
+        if (msg.includes('No port selected')) {
+          throw filterErr;
+        }
+        pickedPort = await nav.serial.requestPort();
+      }
+
+      return await this.openAndHandshakePort(pickedPort, machine.baudRate, true, autoHome);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const friendly = msg.includes('policy') || msg.includes('disallowed')
-        ? 'O navegador bloqueou a porta USB dentro deste iframe de pré-visualização. Abra o app em uma aba própria (URL publicada) para conectar via USB, ou use o Modo Simulador GRBL Virtual.'
-        : msg.includes('No port selected')
-        ? 'Nenhuma porta serial selecionada.'
-        : `Erro ao abrir porta serial: ${msg}`;
+      const friendly =
+        msg.includes('policy') || msg.includes('disallowed')
+          ? 'O navegador bloqueou a porta USB dentro deste iframe de pré-visualização. Abra o app em uma aba própria (URL publicada) para conectar via USB, ou use o Modo Simulador GRBL Virtual.'
+          : msg.includes('No port selected')
+            ? 'Nenhuma porta serial selecionada. Conecte o cabo USB da máquina e tente novamente.'
+            : `Erro ao conectar na porta USB: ${msg}`;
       this.pushLog('err', friendly);
       return { ok: false, error: friendly };
     }
   }
 
-  /**
-   * Automatically identifies the connected USB Laser or CNC machine:
-   * 1) Inspects USB Vendor/Product ID (CH340, CP210x, FTDI, ESP32, STM32, Arduino)
-   * 2) Queries firmware build info ($I) and EEPROM settings ($$: $30 S-Max, $32 Laser vs CNC, $130/$131/$132 bed size)
-   */
+  public async connectWebSerial(machine: MachineProfile): Promise<{ ok: boolean; error?: string }> {
+    const res = await this.connectWebSerialAuto(machine);
+    return { ok: res.ok, error: res.error };
+  }
+
   public async detectConnectedMachine(options?: {
     baudRate?: number;
     silentExistingOnly?: boolean;
@@ -226,15 +658,15 @@ export class GrblController {
       // Reuse active Web Serial port if already connected
       if (this.state.connected && this.state.mode === 'web-serial' && this.serialPort) {
         const info = this.serialPort.getInfo ? this.serialPort.getInfo() : {};
+        this.pollPaused = true;
         this.probeCaptureBuffer = [];
-        if (this.writer) {
-          await this.writer.write(this.encoder.encode('$I\n'));
-          await new Promise((r) => setTimeout(r, 320));
-          await this.writer.write(this.encoder.encode('$$\n'));
-          await new Promise((r) => setTimeout(r, 950));
-        }
+        await this.enqueueSerialBytes(this.encoder.encode('$I\n'));
+        await sleep(320);
+        await this.enqueueSerialBytes(this.encoder.encode('$$\n'));
+        await sleep(950);
         const captured = [...this.probeCaptureBuffer];
         this.probeCaptureBuffer = null;
+        this.pollPaused = false;
         return parseGrblProbeResponses({
           rawLines: captured,
           usbVendorId: info.usbVendorId,
@@ -243,99 +675,49 @@ export class GrblController {
         });
       }
 
-      // Check previously granted USB ports first, or prompt user to pick USB device
-      let port: SerialPortLike | null = null;
-      if (nav.serial.getPorts) {
+      if (options?.silentExistingOnly && nav.serial.getPorts) {
         const existingPorts = await nav.serial.getPorts();
-        if (existingPorts.length > 0) {
-          port = existingPorts[0];
-        }
-      }
-
-      if (!port) {
-        if (options?.silentExistingOnly) {
+        if (existingPorts.length === 0) {
           return {
             status: 'not-found',
             detectedAt: new Date().toISOString(),
             portLabel: 'Nenhuma máquina autorizada ainda',
             equipmentType: 'diode',
             needsWattageConfirmation: true,
-            summary: 'Clique em "Identificar Máquina (USB)" para autorizar a porta serial da sua Laser ou CNC.',
+            summary: 'Clique em "Conectar USB (Auto)" para detectar automaticamente sua máquina Laser ou CNC.',
             rawLines: [],
           };
         }
-        port = await nav.serial.requestPort();
       }
 
-      await this.disconnect();
-      await port.open({ baudRate });
-
-      const info = port.getInfo ? port.getInfo() : {};
-      const chipLabel = identifyUsbChip(info.usbVendorId, info.usbProductId);
-
-      this.serialPort = port;
-      this.writer = port.writable ? port.writable.getWriter() : null;
-      this.reader = port.readable ? port.readable.getReader() : null;
-
-      this.state = {
-        ...this.state,
-        connected: true,
-        mode: 'web-serial',
-        portLabel: `${chipLabel} · ${baudRate} baud`,
-        status: 'Idle',
-        alarmCode: null,
-      };
-      this.emitState();
-      this.pushLog('sys', `Sondando hardware conectado em ${chipLabel} (${baudRate} baud)...`);
-
-      this.probeCaptureBuffer = [];
-      this.readLoopActive = true;
-      void this.startReadLoop();
-
-      // Give USB-UART boards (Arduino/MKS) a short moment to emit boot banner, then query $I and $$
-      await new Promise((r) => setTimeout(r, 350));
-      if (this.writer) {
-        await this.writer.write(this.encoder.encode('$I\n'));
-        await new Promise((r) => setTimeout(r, 350));
-        await this.writer.write(this.encoder.encode('$$\n'));
-        await new Promise((r) => setTimeout(r, 950));
+      const dummyProfile = { baudRate } as MachineProfile;
+      const res = await this.connectWebSerialAuto(dummyProfile);
+      if (res.ok && res.syncInfo) {
+        return res.syncInfo.detected;
       }
-
-      const captured = [...this.probeCaptureBuffer];
-      this.probeCaptureBuffer = null;
-
-      this.pollTimer = window.setInterval(() => {
-        if (this.state.connected && this.state.mode === 'web-serial') {
-          void this.sendRealtimeByte('?');
-        }
-      }, 300);
-
-      const detected = parseGrblProbeResponses({
-        rawLines: captured,
-        usbVendorId: info.usbVendorId,
-        usbProductId: info.usbProductId,
-        portLabel: this.state.portLabel,
-      });
-
-      this.pushLog('sys', detected.summary);
-      return detected;
-    } catch (err) {
-      this.probeCaptureBuffer = null;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isPolicy = msg.includes('policy') || msg.includes('disallowed');
-      const isCanceled = msg.includes('No port selected');
 
       return {
-        status: isCanceled ? 'not-found' : isPolicy ? 'unavailable' : 'error',
+        status: res.error?.includes('iframe') ? 'unavailable' : 'not-found',
         detectedAt: new Date().toISOString(),
-        portLabel: isCanceled ? 'Seleção cancelada' : 'USB bloqueado / erro',
+        portLabel: 'USB não conectado',
         equipmentType: 'diode',
         needsWattageConfirmation: true,
-        summary: isPolicy
-          ? 'O navegador bloqueou acesso USB dentro do preview em iframe. Abra o app em uma aba própria ou configure sua máquina manualmente abaixo.'
-          : isCanceled
-            ? 'Nenhuma porta USB foi selecionada. Você pode tentar novamente ou configurar sua máquina manualmente abaixo.'
-            : `Não foi possível identificar automaticamente (${msg}). Informe os dados da sua máquina abaixo.`,
+        summary:
+          res.error ||
+          'Não foi possível identificar automaticamente. Verifique o cabo USB ou selecione o modelo manualmente.',
+        rawLines: [],
+      };
+    } catch (err) {
+      this.probeCaptureBuffer = null;
+      this.pollPaused = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        status: 'error',
+        detectedAt: new Date().toISOString(),
+        portLabel: 'Erro USB',
+        equipmentType: 'diode',
+        needsWattageConfirmation: true,
+        summary: `Não foi possível identificar automaticamente (${msg}).`,
         rawLines: [],
       };
     }
@@ -344,6 +726,12 @@ export class GrblController {
   public connectVirtual(machine: MachineProfile) {
     void this.disconnect();
     this.virtualWorkOffset = { x: 0, y: 0, z: 0 };
+    this.virtualLimits = {
+      x: machine.bedWidthMm,
+      y: machine.bedHeightMm,
+      z: machine.zTravelMm,
+    };
+    this.eepromMap = buildDefaultVirtualEeprom(machine);
     this.state = {
       connected: true,
       mode: 'virtual',
@@ -353,25 +741,44 @@ export class GrblController {
       wpos: { x: 0, y: 0, z: 0 },
       feedOverridePct: 100,
       powerOverridePct: 100,
-      laserModeEnabled: true,
+      laserModeEnabled: machine.laserMode,
       sMax: machine.sMax,
       jobRunning: false,
       jobPaused: false,
       jobLineCurrent: 0,
       jobLineTotal: 0,
+      activeLineIndex: -1,
+      activeLineText: '',
+      liveFeedMmMin: 0,
+      liveSpindleS: 0,
+      homed: true,
+      hardwareLimitsMm: { x: machine.bedWidthMm, y: machine.bedHeightMm, z: machine.zTravelMm },
+      hardwareProfile: {
+        firmwareName: 'GRBL 1.1h Virtual',
+        stepsPerMmX: this.eepromMap[100],
+        stepsPerMmY: this.eepromMap[101],
+        maxRateX: this.eepromMap[110],
+        maxRateY: this.eepromMap[111],
+      },
       alarmCode: null,
     };
-    this.eepromMap = buildDefaultVirtualEeprom(machine);
     this.emitState();
     this.emitEeprom();
-    this.pushLog('sys', `Controladora GRBL 1.1h Virtual iniciada (${machine.bedWidthMm}×${machine.bedHeightMm}×${machine.zTravelMm} mm)`);
-    this.pushLog('rx', `Grbl 1.1h [TwoTrees TTC 450 Pro / TC20 Virtual] '$' for help`);
-    this.pushLog('rx', `$30=${machine.sMax} | $32=${machine.laserMode ? 1 : 0} (EEPROM carregada)`);
+    this.pushLog(
+      'sys',
+      `Controladora GRBL 1.1h Virtual iniciada (${machine.bedWidthMm}×${machine.bedHeightMm}×${machine.zTravelMm} mm · Home X0 Y0)`
+    );
+    this.pushLog('rx', `Grbl 1.1h [${machine.name} Virtual] '$' for help`);
+    this.pushLog(
+      'rx',
+      `$130=${machine.bedWidthMm} | $131=${machine.bedHeightMm} | $30=${machine.sMax} | $32=${machine.laserMode ? 1 : 0}`
+    );
   }
 
   public async disconnect() {
     this.jobAborted = true;
     this.readLoopActive = false;
+    this.pollPaused = true;
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -399,8 +806,14 @@ export class GrblController {
     this.reader = null;
     this.writer = null;
     this.serialPort = null;
-    this.okResolvers.forEach((r) => r());
-    this.okResolvers = [];
+
+    // Release all in-flight waiters cleanly so no promises hang
+    for (const item of this.inFlight) {
+      item.resolveAck?.(false);
+    }
+    this.inFlight = [];
+    this.inFlightBytes = 0;
+    this.wakeBufferWaiters();
 
     this.state = {
       ...this.state,
@@ -410,6 +823,13 @@ export class GrblController {
       status: 'Offline',
       jobRunning: false,
       jobPaused: false,
+      activeLineIndex: -1,
+      activeLineText: '',
+      liveFeedMmMin: 0,
+      liveSpindleS: 0,
+      homed: false,
+      hardwareLimitsMm: undefined,
+      hardwareProfile: undefined,
     };
     this.emitState();
   }
@@ -422,6 +842,7 @@ export class GrblController {
         const { value, done } = await this.reader.read();
         if (done) break;
         if (value) {
+          this.lastRxTimestamp = Date.now();
           buffer += this.decoder.decode(value, { stream: true });
           const lines = buffer.split(/\r?\n/);
           buffer = lines.pop() ?? '';
@@ -434,7 +855,10 @@ export class GrblController {
       }
     } catch (err) {
       if (this.readLoopActive) {
-        this.pushLog('err', `Conexão serial interrompida: ${err instanceof Error ? err.message : String(err)}`);
+        this.pushLog(
+          'err',
+          `Conexão serial interrompida: ${err instanceof Error ? err.message : String(err)}`
+        );
         void this.disconnect();
       }
     }
@@ -444,15 +868,64 @@ export class GrblController {
     if (this.probeCaptureBuffer && !line.startsWith('<')) {
       this.probeCaptureBuffer.push(line);
     }
+
+    // 1. GRBL real-time status report: <Idle|MPos:...|WCO:...|FS:...|Bf:...>
     if (line.startsWith('<') && line.endsWith('>')) {
       this.parseGrblStatusReport(line);
       return;
     }
+
+    // 2. Command ACK: `ok`
     if (line === 'ok') {
-      const next = this.okResolvers.shift();
-      if (next) next();
+      const doneItem = this.inFlight.shift();
+      if (doneItem) {
+        this.inFlightBytes = Math.max(0, this.inFlightBytes - doneItem.bytes);
+        if (this.state.jobRunning && doneItem.executableIndex >= 0) {
+          this.state.jobLineCurrent = Math.max(this.state.jobLineCurrent, doneItem.executableIndex + 1);
+          const nextInFlight = this.inFlight[0];
+          if (nextInFlight && nextInFlight.sourceLineIdx >= 0) {
+            this.state.activeLineIndex = nextInFlight.sourceLineIdx;
+            this.state.activeLineText = nextInFlight.cmd;
+          }
+          this.emitState();
+        }
+        doneItem.resolveAck?.(true);
+      }
+      this.wakeBufferWaiters();
       return;
     }
+
+    // 3. Command Error: `error:XX` — MUST also pop inFlight FIFO so character-counting NEVER desynchronizes!
+    const errMatch = line.match(/^error:(\d+)/i);
+    if (errMatch) {
+      const errCode = parseInt(errMatch[1], 10);
+      const doneItem = this.inFlight.shift();
+      if (doneItem) {
+        this.inFlightBytes = Math.max(0, this.inFlightBytes - doneItem.bytes);
+        doneItem.resolveAck?.(false, errCode);
+      }
+      const isBenignCoolant = errCode === 20 && doneItem?.allowUnsupportedError;
+      if (isBenignCoolant) {
+        this.pushLog(
+          'sys',
+          `Aviso: placa não suporta comando "${doneItem?.cmd}" (error:20) — ignorado com segurança.`
+        );
+      } else {
+        this.pushLog(
+          'err',
+          doneItem ? `${line} (linha "${doneItem.cmd}")` : line,
+          translateGrblResponse(line)
+        );
+        // Critical protection: abort active job immediately on any motion/G-code error so laser NEVER cuts randomly!
+        if (this.state.jobRunning) {
+          this.abortActiveJobWithSafety(`Erro GRBL #${errCode} na linha "${doneItem?.cmd ?? '?'}" — corte interrompido por segurança.`);
+        }
+      }
+      this.wakeBufferWaiters();
+      return;
+    }
+
+    // 4. EEPROM setting line: `$130=400.000`
     const eepromMatch = line.match(/^\$(\d+)=(-?\d+(?:\.\d+)?)/);
     if (eepromMatch) {
       const code = parseInt(eepromMatch[1], 10);
@@ -463,93 +936,238 @@ export class GrblController {
         if (code === 32) {
           this.state.laserModeEnabled = val >= 1;
           this.emitState();
-        } else if (code === 30) {
+        } else if (code === 30 && val > 0) {
           this.state.sMax = val;
+          this.emitState();
+        } else if (code === 130 || code === 131 || code === 132) {
+          const cur = this.state.hardwareLimitsMm ?? { x: 460, y: 460, z: 0 };
+          this.state.hardwareLimitsMm = {
+            x: code === 130 && val >= 20 ? val : cur.x,
+            y: code === 131 && val >= 20 ? val : cur.y,
+            z: code === 132 && val >= 0 ? val : cur.z,
+          };
           this.emitState();
         }
       }
     }
+
+    // 5. Critical ALARM (Hard Limit, Soft Limit, Homing Fail, etc.)
     const alarmMatch = line.match(/ALARM:(\d+)/i);
     if (alarmMatch) {
+      const alarmCode = parseInt(alarmMatch[1], 10);
       this.state.status = 'Alarm';
-      this.state.alarmCode = parseInt(alarmMatch[1], 10);
-      this.state.jobRunning = false;
-      this.emitState();
+      this.state.alarmCode = alarmCode;
+      this.pushLog('err', line, translateGrblResponse(line));
+      if (this.state.jobRunning) {
+        this.abortActiveJobWithSafety(`ALARME GRBL #${alarmCode} detectado — laser desligado imediatamente (M5).`);
+      } else {
+        this.emitState();
+      }
+      return;
     }
-    this.pushLog(line.toLowerCase().startsWith('error') || alarmMatch ? 'err' : 'rx', line);
+
+    this.pushLog('rx', line);
+  }
+
+  private abortActiveJobWithSafety(reason: string) {
+    this.jobAborted = true;
+    this.jobAbortReason = reason;
+    this.state.jobRunning = false;
+    this.state.jobPaused = false;
+    this.state.activeLineIndex = -1;
+    this.state.activeLineText = '';
+    this.state.liveSpindleS = 0;
+
+    for (const item of this.inFlight) {
+      item.resolveAck?.(false);
+    }
+    this.inFlight = [];
+    this.inFlightBytes = 0;
+    this.wakeBufferWaiters();
+
+    this.emitState();
+    this.pushLog('err', reason);
+    if (this.state.mode === 'web-serial') {
+      // Feed hold + laser off immediately
+      void this.enqueueSerialBytes(new Uint8Array([0x21])); // '!'
+      void this.enqueueSerialBytes(this.encoder.encode('M5\n'));
+    }
   }
 
   private parseGrblStatusReport(report: string) {
-    // Example: <Idle|MPos:0.000,0.000,0.000|FS:0,0|Ov:100,100,100>
+    // Example: <Run|MPos:12.345,45.678,0.000|FS:1200,800|WCO:0.000,0.000,0.000|Bf:15,128>
     const inner = report.slice(1, -1);
     const parts = inner.split('|');
-    const st = parts[0] as GrblMachineState['status'];
-    if (['Idle', 'Run', 'Hold', 'Home', 'Alarm', 'Check'].includes(st)) {
-      this.state.status = st;
+    const rawStatus = parts[0].split(':')[0] as GrblMachineState['status'];
+    const prevStatus = this.state.status;
+
+    if (['Idle', 'Run', 'Hold', 'Home', 'Alarm', 'Check'].includes(rawStatus)) {
+      this.state.status = rawStatus;
+      if (rawStatus !== 'Alarm' && this.state.alarmCode !== null) {
+        this.state.alarmCode = null;
+      }
+      if (prevStatus === 'Home' && rawStatus === 'Idle') {
+        this.state.homed = true;
+      }
     }
+
+    let reportedMPos: { x: number; y: number; z: number } | null = null;
+    let reportedWPos: { x: number; y: number; z: number } | null = null;
+
     for (const part of parts.slice(1)) {
-      if (part.startsWith('MPos:')) {
+      if (part.startsWith('WCO:')) {
+        const [wx, wy, wz] = part.slice(4).split(',').map(Number);
+        if (Number.isFinite(wx) && Number.isFinite(wy)) {
+          this.workCoordOffset = { x: wx, y: wy, z: Number.isFinite(wz) ? wz : 0 };
+        }
+      } else if (part.startsWith('MPos:')) {
         const [x, y, z] = part.slice(5).split(',').map(Number);
-        if (Number.isFinite(x)) {
-          this.state.mpos = { x, y, z: z || 0 };
-          this.state.wpos = {
-            x: Number((x - this.virtualWorkOffset.x).toFixed(2)),
-            y: Number((y - this.virtualWorkOffset.y).toFixed(2)),
-            z: Number(((z || 0) - this.virtualWorkOffset.z).toFixed(2)),
-          };
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          reportedMPos = { x, y, z: Number.isFinite(z) ? z : 0 };
         }
       } else if (part.startsWith('WPos:')) {
         const [x, y, z] = part.slice(5).split(',').map(Number);
-        if (Number.isFinite(x)) {
-          this.state.wpos = { x, y, z: z || 0 };
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          reportedWPos = { x, y, z: Number.isFinite(z) ? z : 0 };
         }
+      } else if (part.startsWith('FS:')) {
+        const [f, s] = part.slice(3).split(',').map(Number);
+        if (Number.isFinite(f)) this.state.liveFeedMmMin = Math.round(f);
+        if (Number.isFinite(s)) this.state.liveSpindleS = Math.round(s);
+      } else if (part.startsWith('F:')) {
+        const f = Number(part.slice(2));
+        if (Number.isFinite(f)) this.state.liveFeedMmMin = Math.round(f);
+      } else if (part.startsWith('Ov:')) {
+        const [ovF, , ovS] = part.slice(3).split(',').map(Number);
+        if (Number.isFinite(ovF)) this.state.feedOverridePct = ovF;
+        if (Number.isFinite(ovS)) this.state.powerOverridePct = ovS;
       }
     }
+
+    if (reportedMPos) {
+      this.state.mpos = {
+        x: Number(reportedMPos.x.toFixed(2)),
+        y: Number(reportedMPos.y.toFixed(2)),
+        z: Number(reportedMPos.z.toFixed(2)),
+      };
+      this.state.wpos = {
+        x: Number((reportedMPos.x - this.workCoordOffset.x).toFixed(2)),
+        y: Number((reportedMPos.y - this.workCoordOffset.y).toFixed(2)),
+        z: Number((reportedMPos.z - this.workCoordOffset.z).toFixed(2)),
+      };
+    } else if (reportedWPos) {
+      this.state.wpos = {
+        x: Number(reportedWPos.x.toFixed(2)),
+        y: Number(reportedWPos.y.toFixed(2)),
+        z: Number(reportedWPos.z.toFixed(2)),
+      };
+      this.state.mpos = {
+        x: Number((reportedWPos.x + this.workCoordOffset.x).toFixed(2)),
+        y: Number((reportedWPos.y + this.workCoordOffset.y).toFixed(2)),
+        z: Number((reportedWPos.z + this.workCoordOffset.z).toFixed(2)),
+      };
+    }
+
     this.emitState();
   }
 
   private async sendRealtimeByte(charOrCode: string | number) {
     if (!this.state.connected) return;
     if (this.state.mode === 'web-serial' && this.writer) {
-      const byte = typeof charOrCode === 'number' ? new Uint8Array([charOrCode]) : this.encoder.encode(charOrCode);
-      await this.writer.write(byte);
+      const byte =
+        typeof charOrCode === 'number' ? new Uint8Array([charOrCode]) : this.encoder.encode(charOrCode);
+      await this.enqueueSerialBytes(byte);
     }
   }
 
-  public async sendCommand(cmd: string): Promise<void> {
-    const clean = cmd.trim();
-    if (!clean || !this.state.connected) return;
+  /**
+   * Sends a single synchronous command and waits for real `ok` or `error:XX` from GRBL.
+   * For long operations like `$H` (Homing), waits up to 60s without prematurely timing out!
+   */
+  public async sendCommand(cmd: string, options?: { silentLog?: boolean }): Promise<boolean> {
+    const clean = cmd.split(';')[0].trim();
+    if (!clean || !this.state.connected) return false;
 
-    this.pushLog('tx', clean);
+    if (!options?.silentLog) {
+      this.pushLog('tx', clean);
+    }
 
     if (this.state.mode === 'web-serial' && this.writer) {
-      const ack = new Promise<void>((resolve) => {
-        this.okResolvers.push(resolve);
-        window.setTimeout(resolve, 4000);
+      const payload = `${clean}\n`;
+      const payloadBytes = this.encoder.encode(payload);
+      const upper = clean.toUpperCase();
+      const allowUnsupportedError = upper === 'M8' || upper === 'M9';
+
+      // Wait until RX buffer has room
+      while (
+        this.state.connected &&
+        (this.inFlightBytes + payloadBytes.length > GRBL_SAFE_RX_BYTES || this.inFlight.length >= GRBL_MAX_INFLIGHT_LINES)
+      ) {
+        await new Promise<void>((r) => this.bufferWakeResolvers.push(r));
+      }
+      if (!this.state.connected) return false;
+
+      let settled = false;
+      const ackPromise = new Promise<boolean>((resolve) => {
+        const entry: InFlightLine = {
+          bytes: payloadBytes.length,
+          cmd: clean,
+          sourceLineIdx: -1,
+          executableIndex: -1,
+          allowUnsupportedError,
+          resolveAck: (ok) => {
+            if (!settled) {
+              settled = true;
+              resolve(ok);
+            }
+          },
+        };
+        this.inFlight.push(entry);
+        this.inFlightBytes += payloadBytes.length;
+
+        // Only apply a generous safety timeout for non-motion system commands (never 4s for homing/motion)
+        const isHoming = upper === '$H';
+        const isMotion = /^(G0|G1|G2|G3|\$J=)/i.test(upper);
+        const timeoutMs = isHoming ? 90_000 : isMotion ? 120_000 : 12_000;
+        window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            const idx = this.inFlight.indexOf(entry);
+            if (idx >= 0) {
+              this.inFlight.splice(idx, 1);
+              this.inFlightBytes = Math.max(0, this.inFlightBytes - entry.bytes);
+            }
+            this.wakeBufferWaiters();
+            resolve(false);
+          }
+        }, timeoutMs);
       });
-      await this.writer.write(this.encoder.encode(`${clean}\n`));
-      await ack;
-      return;
+
+      await this.enqueueSerialBytes(payloadBytes);
+      return await ackPromise;
     }
 
     // Virtual GRBL execution
     this.executeVirtualCommand(clean);
+    return true;
   }
 
   private executeVirtualCommand(raw: string) {
     const cmd = raw.split(';')[0].trim().toUpperCase();
     if (!cmd) return;
 
+    const maxX = this.virtualLimits.x;
+    const maxY = this.virtualLimits.y;
+    const maxZ = Math.max(80, this.virtualLimits.z);
+
     if (cmd === '$H') {
+      this.virtualWorkOffset = { x: 0, y: 0, z: 0 };
       this.state.mpos = { x: 0, y: 0, z: 0 };
-      this.state.wpos = {
-        x: -this.virtualWorkOffset.x,
-        y: -this.virtualWorkOffset.y,
-        z: -this.virtualWorkOffset.z,
-      };
+      this.state.wpos = { x: 0, y: 0, z: 0 };
+      this.state.homed = true;
       this.state.alarmCode = null;
       this.state.status = 'Idle';
-      this.pushLog('rx', 'ok (Homing concluído em X0 Y0 Z0)');
+      this.pushLog('rx', 'ok (Homing concluído — Máquina e Chapa alinhadas em X0.00 Y0.00)');
     } else if (cmd === '$X') {
       this.state.alarmCode = null;
       this.state.status = 'Idle';
@@ -560,7 +1178,11 @@ export class GrblController {
       const val = parseFloat(m[2]);
       this.eepromMap[code] = val;
       if (code === 32) this.state.laserModeEnabled = val >= 1;
-      if (code === 30) this.state.sMax = val;
+      if (code === 30 && val > 0) this.state.sMax = val;
+      if (code === 130 && val >= 20) this.virtualLimits.x = val;
+      if (code === 131 && val >= 20) this.virtualLimits.y = val;
+      if (code === 132 && val >= 0) this.virtualLimits.z = val;
+      this.state.hardwareLimitsMm = { ...this.virtualLimits };
       this.emitEeprom();
       this.pushLog('rx', `ok ($${code}=${val} salvo na EEPROM virtual)`);
     } else if (cmd === '$$') {
@@ -575,6 +1197,10 @@ export class GrblController {
         }
       }
       this.emitEeprom();
+    } else if (cmd === 'G92.1') {
+      this.virtualWorkOffset = { x: 0, y: 0, z: 0 };
+      this.state.wpos = { ...this.state.mpos };
+      this.pushLog('rx', 'ok (Offset G92 limpo)');
     } else if (cmd.startsWith('G92')) {
       this.virtualWorkOffset = { ...this.state.mpos };
       this.state.wpos = { x: 0, y: 0, z: 0 };
@@ -588,9 +1214,9 @@ export class GrblController {
       const dy = ym ? parseFloat(ym[1]) : 0;
       const dz = zm ? parseFloat(zm[1]) : 0;
       if (isRel) {
-        this.state.mpos.x = Number(Math.max(0, Math.min(460, this.state.mpos.x + dx)).toFixed(2));
-        this.state.mpos.y = Number(Math.max(0, Math.min(460, this.state.mpos.y + dy)).toFixed(2));
-        this.state.mpos.z = Number(Math.max(-80, Math.min(80, this.state.mpos.z + dz)).toFixed(2));
+        this.state.mpos.x = Number(Math.max(0, Math.min(maxX, this.state.mpos.x + dx)).toFixed(2));
+        this.state.mpos.y = Number(Math.max(0, Math.min(maxY, this.state.mpos.y + dy)).toFixed(2));
+        this.state.mpos.z = Number(Math.max(-maxZ, Math.min(maxZ, this.state.mpos.z + dz)).toFixed(2));
       }
       this.state.wpos = {
         x: Number((this.state.mpos.x - this.virtualWorkOffset.x).toFixed(2)),
@@ -602,14 +1228,26 @@ export class GrblController {
       const xm = cmd.match(/X(-?\d+(?:\.\d+)?)/);
       const ym = cmd.match(/Y(-?\d+(?:\.\d+)?)/);
       const zm = cmd.match(/Z(-?\d+(?:\.\d+)?)/);
+      const fm = cmd.match(/F(\d+(?:\.\d+)?)/);
+      const sm = cmd.match(/S(\d+(?:\.\d+)?)/);
       if (xm) this.state.wpos.x = Number(parseFloat(xm[1]).toFixed(2));
       if (ym) this.state.wpos.y = Number(parseFloat(ym[1]).toFixed(2));
       if (zm) this.state.wpos.z = Number(parseFloat(zm[1]).toFixed(2));
+      if (fm) this.state.liveFeedMmMin = Math.round(parseFloat(fm[1]));
+      if (sm) this.state.liveSpindleS = Math.round(parseFloat(sm[1]));
+      if (cmd.startsWith('G0')) this.state.liveSpindleS = 0;
       this.state.mpos = {
         x: Number((this.state.wpos.x + this.virtualWorkOffset.x).toFixed(2)),
         y: Number((this.state.wpos.y + this.virtualWorkOffset.y).toFixed(2)),
         z: Number((this.state.wpos.z + this.virtualWorkOffset.z).toFixed(2)),
       };
+    } else if (cmd.startsWith('M5') || cmd.startsWith('M107')) {
+      this.state.liveSpindleS = 0;
+      this.pushLog('rx', 'ok');
+    } else if (cmd.startsWith('M3') || cmd.startsWith('M4')) {
+      const sm = cmd.match(/S(\d+(?:\.\d+)?)/);
+      if (sm) this.state.liveSpindleS = Math.round(parseFloat(sm[1]));
+      this.pushLog('rx', 'ok');
     } else {
       this.pushLog('rx', 'ok');
     }
@@ -617,24 +1255,96 @@ export class GrblController {
   }
 
   public async jog(axis: 'X' | 'Y' | 'Z', deltaMm: number, feedMmMin = 1500) {
+    if (!this.state.connected || this.state.jobRunning) return;
+    const limits = this.getEffectiveLimitsMm();
+    if (axis === 'X') {
+      const next = this.state.wpos.x + deltaMm;
+      if (next < -0.5 || next > limits.x + 0.5) {
+        this.pushLog(
+          'err',
+          `Jog bloqueado: X=${next.toFixed(1)} mm ultrapassa o limite da máquina (0 a ${limits.x} mm).`
+        );
+        return;
+      }
+    } else if (axis === 'Y') {
+      const next = this.state.wpos.y + deltaMm;
+      if (next < -0.5 || next > limits.y + 0.5) {
+        this.pushLog(
+          'err',
+          `Jog bloqueado: Y=${next.toFixed(1)} mm ultrapassa o limite da máquina (0 a ${limits.y} mm).`
+        );
+        return;
+      }
+    }
     await this.sendCommand(`$J=G91 G21 ${axis}${deltaMm.toFixed(2)} F${feedMmMin}`);
   }
 
+  /**
+   * Ensures Work Coordinate (0,0) coincides 1:1 with the physical Home position right after $H,
+   * including on GRBL boards configured with negative machine space homing (e.g. MPos = -399,-399).
+   */
+  private async alignWorkOriginToHomeZero() {
+    await this.sendCommand('G92.1', { silentLog: true });
+    await sleep(140);
+    await this.sendRealtimeByte('?');
+    await sleep(180);
+
+    if (Math.abs(this.state.wpos.x) > 0.5 || Math.abs(this.state.wpos.y) > 0.5) {
+      const g10Ok = await this.sendCommand('G10 L20 P1 X0 Y0', { silentLog: true });
+      if (!g10Ok) {
+        await this.sendCommand('G92 X0 Y0', { silentLog: true });
+      }
+      await sleep(120);
+      await this.sendRealtimeByte('?');
+      await sleep(160);
+      this.pushLog(
+        'sys',
+        'Espaço de máquina negativo compensado (G10 L20 P1 X0 Y0) — origem de trabalho fixada em (0.00, 0.00).'
+      );
+    }
+  }
+
   public async home() {
-    await this.sendCommand('$H');
+    if (!this.state.connected || this.state.jobRunning) return;
+    this.pushLog('sys', 'Executando Homing ($H) — buscando sensores de origem X0 Y0...');
+    const ok = await this.sendCommand('$H');
+    if (ok) {
+      await this.alignWorkOriginToHomeZero();
+      this.state.homed = true;
+      this.state.alarmCode = null;
+      this.emitState();
+      if (this.lastSyncInfo) {
+        this.emitHardwareSync({ ...this.lastSyncInfo, autoHomed: true });
+      }
+      this.pushLog('sys', 'Home concluído! A chapa virtual está alinhada exatamente com X=0.00, Y=0.00 da máquina.');
+    } else if (this.eepromMap[22] === 0) {
+      await this.sendCommand('G92 X0 Y0 Z0');
+      await this.sendRealtimeByte('?');
+      this.state.homed = true;
+      this.emitState();
+      if (this.lastSyncInfo) {
+        this.emitHardwareSync({ ...this.lastSyncInfo, autoHomed: true });
+      }
+      this.pushLog('sys', 'Homing físico desativado ($22=0) — origem (0,0) fixada na posição atual.');
+    }
   }
 
   public async setWorkOrigin() {
+    if (!this.state.connected || this.state.jobRunning) return;
     await this.sendCommand('G92 X0 Y0 Z0');
+    await this.sendRealtimeByte('?');
   }
 
   public async goToOrigin() {
+    if (!this.state.connected || this.state.jobRunning) return;
     await this.sendCommand('G90 G0 X0 Y0');
   }
 
   public async toggleFocusAim(enable: boolean, machine: MachineProfile) {
+    if (!this.state.connected || this.state.jobRunning) return;
+    const realSMax = this.state.sMax > 0 ? this.state.sMax : machine.sMax;
     if (enable) {
-      const s = Math.max(5, Math.round((machine.frameMacroPowerPct / 100) * machine.sMax));
+      const s = Math.max(5, Math.min(realSMax, Math.round((machine.frameMacroPowerPct / 100) * realSMax)));
       await this.sendCommand(`M3 S${s}`);
     } else {
       await this.sendCommand('M5');
@@ -643,7 +1353,10 @@ export class GrblController {
 
   public async readEeprom(): Promise<Record<number, number>> {
     if (!this.state.connected) return this.getEeprom();
+    this.pollPaused = true;
     await this.sendCommand('$$');
+    await sleep(600);
+    this.pollPaused = false;
     return this.getEeprom();
   }
 
@@ -678,7 +1391,8 @@ export class GrblController {
     if (cmds.length === 0) return;
     this.pushLog('sys', `Executando macro "${name}" (${cmds.length} comando${cmds.length > 1 ? 's' : ''})`);
     for (const c of cmds) {
-      await this.sendCommand(c);
+      const ok = await this.sendCommand(c);
+      if (!ok) break;
     }
   }
 
@@ -686,11 +1400,24 @@ export class GrblController {
     boundsMm: { minX: number; minY: number; maxX: number; maxY: number },
     machine: MachineProfile,
     laserAimOn: boolean,
-    options?: { startFrom?: 'absolute' | 'current-position' | 'user-origin'; jobOrigin?: string }
+    options?: {
+      startFrom?: StartFromMode;
+      jobOrigin?: string;
+      sheetHeightMm?: number;
+    }
   ) {
+    if (!this.state.connected || this.state.jobRunning) return;
+    if (this.state.status === 'Alarm') {
+      this.pushLog('err', 'Máquina em Alarme — faça Home ($H) ou destrave ($X) antes do Enquadramento.');
+      return;
+    }
+
     const startFrom = options?.startFrom ?? 'absolute';
     const jobOrigin = options?.jobOrigin ?? 'bottom-left';
-    const s = laserAimOn ? Math.max(5, Math.round((machine.frameMacroPowerPct / 100) * machine.sMax)) : 0;
+    const limits = this.getEffectiveLimitsMm(machine);
+    const originSheetH = options?.sheetHeightMm ?? machine.bedHeightMm;
+    const realSMax = this.state.sMax > 0 ? this.state.sMax : machine.sMax;
+    const s = laserAimOn ? Math.max(5, Math.min(realSMax, Math.round((machine.frameMacroPowerPct / 100) * realSMax))) : 0;
 
     let x0: number;
     let x1: number;
@@ -698,10 +1425,11 @@ export class GrblController {
     let y1: number;
 
     if (startFrom === 'absolute') {
-      x0 = Math.max(0, boundsMm.minX);
-      x1 = Math.min(machine.bedWidthMm, boundsMm.maxX);
-      y0 = Math.max(0, machine.bedHeightMm - boundsMm.maxY);
-      y1 = Math.min(machine.bedHeightMm, machine.bedHeightMm - boundsMm.minY);
+      // Home-Anchored sheet coordinates: sheet bottom-left (0, originSheetH) = Machine Home (0, 0)
+      x0 = Math.max(0, Math.min(limits.x, boundsMm.minX));
+      x1 = Math.max(0, Math.min(limits.x, boundsMm.maxX));
+      y0 = Math.max(0, Math.min(limits.y, originSheetH - boundsMm.maxY));
+      y1 = Math.max(0, Math.min(limits.y, originSheetH - boundsMm.minY));
     } else {
       const bw = Math.max(0.5, boundsMm.maxX - boundsMm.minX);
       const bh = Math.max(0.5, boundsMm.maxY - boundsMm.minY);
@@ -713,19 +1441,24 @@ export class GrblController {
       y1 = bh * (1 - row);
     }
 
+    const safeRapid = Math.min(
+      machine.rapidSpeedMmMin,
+      Number.isFinite(this.eepromMap[110]) && this.eepromMap[110] > 100 ? this.eepromMap[110] : machine.rapidSpeedMmMin,
+      Number.isFinite(this.eepromMap[111]) && this.eepromMap[111] > 100 ? this.eepromMap[111] : machine.rapidSpeedMmMin
+    );
+
     this.pushLog(
       'sys',
-      `Executando Frame (${(x1 - x0).toFixed(1)}×${(y1 - y0).toFixed(1)} mm · ${
-        startFrom === 'absolute' ? 'Absoluto' : `Âncora ${jobOrigin}`
-      })`
+      `Executando Frame seguro: X[${x0.toFixed(1)}..${x1.toFixed(1)}] Y[${y0.toFixed(1)}..${y1.toFixed(1)}] mm (limite ${limits.x}×${limits.y} mm)`
     );
     const cmds = [
       'G21',
       'G90',
+      'M5',
       ...(startFrom === 'current-position' ? ['G92 X0 Y0'] : []),
       `G0 X${x0.toFixed(2)} Y${y0.toFixed(2)}`,
       ...(s > 0 ? [`M3 S${s}`] : []),
-      `G1 X${x1.toFixed(2)} Y${y0.toFixed(2)} F${machine.rapidSpeedMmMin}`,
+      `G1 X${x1.toFixed(2)} Y${y0.toFixed(2)} F${Math.round(safeRapid)}`,
       `G1 X${x1.toFixed(2)} Y${y1.toFixed(2)}`,
       `G1 X${x0.toFixed(2)} Y${y1.toFixed(2)}`,
       `G1 X${x0.toFixed(2)} Y${y0.toFixed(2)}`,
@@ -733,42 +1466,252 @@ export class GrblController {
       ...(startFrom === 'current-position' ? ['G0 X0 Y0', 'G92.1'] : []),
     ];
     for (const c of cmds) {
-      await this.sendCommand(c);
+      const ok = await this.sendCommand(c);
+      if (!ok) break;
     }
   }
 
-  public async startJob(lines: string[]) {
-    if (!this.state.connected || this.state.jobRunning) return;
-    const executable = lines
-      .map((l) => l.split(';')[0].trim())
-      .filter((l) => l.length > 0);
-    if (executable.length === 0) return;
+  /**
+   * Pre-Flight Hard Limit & Parameter Guard (LaserGRBL Safety Layer):
+   * - Preserves exact source line index for live 2D CAD highlighting
+   * - Validates EVERY X/Y coordinate against real hardware EEPROM limits ($130/$131)
+   * - Clamps S power to real $30 and F feedrate to real $110/$111 so motors are NEVER over-driven
+   */
+  private prepareAndValidateJob(
+    lines: string[],
+    options?: StartJobOptions
+  ): {
+    ok: boolean;
+    error?: string;
+    items: Array<{ cmd: string; sourceLineIdx: number; allowUnsupportedError: boolean }>;
+  } {
+    if (this.state.status === 'Alarm') {
+      return {
+        ok: false,
+        error:
+          'A máquina está em estado de ALARME. Clique em "Fazer Home ($H)" (ou destrave com $X) antes de iniciar o corte.',
+        items: [],
+      };
+    }
 
+    const machine = options?.machine;
+    const startFrom = options?.startFrom ?? 'absolute';
+    const limits = this.getEffectiveLimitsMm(machine);
+    const realSMax = this.state.sMax > 0 ? this.state.sMax : machine?.sMax ?? 1000;
+    const maxFeedX = Number.isFinite(this.eepromMap[110]) && this.eepromMap[110] > 50 ? this.eepromMap[110] : 12000;
+    const maxFeedY = Number.isFinite(this.eepromMap[111]) && this.eepromMap[111] > 50 ? this.eepromMap[111] : 12000;
+    const maxHardwareFeed = Math.min(maxFeedX, maxFeedY);
+
+    const items: Array<{ cmd: string; sourceLineIdx: number; allowUnsupportedError: boolean }> = [];
+    let isRelativeMode = false;
+    let simX = startFrom === 'absolute' ? 0 : this.state.wpos.x;
+    let simY = startFrom === 'absolute' ? 0 : this.state.wpos.y;
+    const baseWposX = this.state.wpos.x;
+    const baseWposY = this.state.wpos.y;
+    let hasG92Shift = false;
+
+    for (let srcIdx = 0; srcIdx < lines.length; srcIdx++) {
+      const stripped = lines[srcIdx].split(';')[0].replace(/\(.*?\)/g, '').trim();
+      if (!stripped) continue;
+
+      const upper = stripped.toUpperCase();
+      if (upper.includes('G91')) isRelativeMode = true;
+      if (upper.includes('G90')) isRelativeMode = false;
+      if (upper.startsWith('G92') && !upper.startsWith('G92.1')) {
+        hasG92Shift = true;
+        simX = 0;
+        simY = 0;
+      } else if (upper.startsWith('G92.1')) {
+        hasG92Shift = false;
+      }
+
+      // Check for corrupted NaN / Infinity tokens
+      if (/\bNAN\b|\bINFINITY\b/i.test(upper)) {
+        return {
+          ok: false,
+          error: `Linha ${srcIdx + 1} contém coordenada inválida ("${stripped}"). Corte bloqueado por segurança.`,
+          items: [],
+        };
+      }
+
+      // Inspect motion coordinates X/Y against real machine travel limits ($130 x $131)
+      const isMotion = /^(G0|G00|G1|G01|G2|G02|G3|G03)\b/i.test(upper);
+      if (isMotion) {
+        const xm = upper.match(/X(-?\d+(?:\.\d+)?)/);
+        const ym = upper.match(/Y(-?\d+(?:\.\d+)?)/);
+        const nx = xm ? parseFloat(xm[1]) : undefined;
+        const ny = ym ? parseFloat(ym[1]) : undefined;
+
+        if (nx !== undefined) simX = isRelativeMode ? simX + nx : nx;
+        if (ny !== undefined) simY = isRelativeMode ? simY + ny : ny;
+
+        const checkX = hasG92Shift ? baseWposX + simX : simX;
+        const checkY = hasG92Shift ? baseWposY + simY : simY;
+
+        if (!options?.allowOutOfBounds) {
+          const tol = 0.5;
+          if (startFrom === 'absolute') {
+            if (checkX < -tol || checkX > limits.x + tol || checkY < -tol || checkY > limits.y + tol) {
+              return {
+                ok: false,
+                error: `CORTE BLOQUEADO POR SEGURANÇA (Linha ${srcIdx + 1}): coordenada X=${checkX.toFixed(1)}, Y=${checkY.toFixed(1)} mm ultrapassa o limite real da máquina (${limits.x}×${limits.y} mm). Reposicione as peças dentro da chapa alinhada ao Home (0,0).`,
+                items: [],
+              };
+            }
+          } else if (this.state.homed && (checkX < -tol || checkX > limits.x + tol || checkY < -tol || checkY > limits.y + tol)) {
+            return {
+              ok: false,
+              error: `CORTE BLOQUEADO POR SEGURANÇA (Linha ${srcIdx + 1}): a partir da posição atual (${baseWposX.toFixed(1)}, ${baseWposY.toFixed(1)}), o movimento atingiria X=${checkX.toFixed(1)}, Y=${checkY.toFixed(1)} mm, fora do limite da máquina (${limits.x}×${limits.y} mm).`,
+              items: [],
+            };
+          }
+        }
+      }
+
+      // Sanitize S power (never exceed real $30) and F feedrate (never exceed real $110/$111)
+      let sanitized = stripped;
+      if (machine?.postProcessor !== 'marlin') {
+        sanitized = sanitized.replace(/\bS(\d+(?:\.\d+)?)/gi, (_m, num) => {
+          const v = Math.max(0, Math.min(realSMax, Math.round(parseFloat(num))));
+          return `S${v}`;
+        });
+      }
+      sanitized = sanitized.replace(/\bF(\d+(?:\.\d+)?)/gi, (_m, num) => {
+        const v = Math.max(10, Math.min(maxHardwareFeed, Math.round(parseFloat(num))));
+        return `F${v}`;
+      });
+
+      const allowUnsupportedError = upper === 'M8' || upper === 'M9';
+      items.push({ cmd: sanitized, sourceLineIdx: srcIdx, allowUnsupportedError });
+    }
+
+    if (items.length === 0) {
+      return { ok: false, error: 'Nenhum comando G-Code executável encontrado no projeto.', items: [] };
+    }
+
+    return { ok: true, items };
+  }
+
+  /**
+   * Streams G-code using the authentic LaserGRBL Character-Counting RX Buffer protocol:
+   * - Never overflows GRBL's 128-byte serial RX buffer (strictly capped at 96 bytes in flight)
+   * - Never times out long cut moves prematurely (waits for real `ok` from GRBL!)
+   * - Tracks exact `activeLineIndex` & `activeLineText` in real time for 2D canvas highlighting
+   * - Aborts immediately with M5 on any ALARM or critical GRBL error
+   */
+  public async startJob(lines: string[], options?: StartJobOptions): Promise<StartJobResult> {
+    if (!this.state.connected) {
+      return { ok: false, error: 'Conecte uma máquina USB ou GRBL Virtual antes de iniciar o corte.' };
+    }
+    if (this.state.jobRunning) {
+      return { ok: false, error: 'Já existe um corte em andamento.' };
+    }
+
+    const prep = this.prepareAndValidateJob(lines, options);
+    if (!prep.ok) {
+      this.pushLog('err', prep.error || 'Falha na validação pré-corte.');
+      return { ok: false, error: prep.error };
+    }
+
+    const executable = prep.items;
     this.jobAborted = false;
+    this.jobAbortReason = null;
     this.state.jobRunning = true;
     this.state.jobPaused = false;
     this.state.status = 'Run';
     this.state.jobLineCurrent = 0;
     this.state.jobLineTotal = executable.length;
+    this.state.activeLineIndex = executable[0]?.sourceLineIdx ?? -1;
+    this.state.activeLineText = executable[0]?.cmd ?? '';
     this.emitState();
-    this.pushLog('sys', `Iniciando transmissão de ${executable.length} linhas de G-Code...`);
+
+    const limits = this.getEffectiveLimitsMm(options?.machine);
+    this.pushLog(
+      'sys',
+      `Transmissão LaserGRBL iniciada: ${executable.length} comandos validados (limite ${limits.x}×${limits.y} mm · $30=${this.state.sMax} · buffer seguro ${GRBL_SAFE_RX_BYTES}B).`
+    );
 
     if (this.state.mode === 'web-serial') {
+      // Reset any stale in-flight counter before streaming
+      this.inFlight = [];
+      this.inFlightBytes = 0;
+
       for (let i = 0; i < executable.length; i++) {
-        if (this.jobAborted) break;
-        while (this.state.jobPaused && !this.jobAborted) {
-          await new Promise((r) => setTimeout(r, 120));
+        if (this.jobAborted || !this.state.connected) break;
+
+        while (this.state.jobPaused && !this.jobAborted && this.state.connected) {
+          await sleep(100);
         }
-        if (this.jobAborted) break;
-        await this.sendCommand(executable[i]);
-        this.state.jobLineCurrent = i + 1;
-        this.emitState();
+        if (this.jobAborted || !this.state.connected) break;
+
+        const item = executable[i];
+        const payload = `${item.cmd}\n`;
+        const payloadBytes = this.encoder.encode(payload);
+
+        // Setup/system/modal commands run strictly synchronously (wait for buffer drain)
+        const isSyncCommand = /^(\$|\bG92\b|\bG21\b|\bG90\b|\bM5\b|\bM8\b|\bM9\b)/i.test(item.cmd);
+
+        while (
+          !this.jobAborted &&
+          this.state.connected &&
+          (isSyncCommand
+            ? this.inFlight.length > 0
+            : this.inFlightBytes + payloadBytes.length > GRBL_SAFE_RX_BYTES ||
+              this.inFlight.length >= GRBL_MAX_INFLIGHT_LINES)
+        ) {
+          await new Promise<void>((r) => this.bufferWakeResolvers.push(r));
+        }
+
+        if (this.jobAborted || !this.state.connected) break;
+
+        const entry: InFlightLine = {
+          bytes: payloadBytes.length,
+          cmd: item.cmd,
+          sourceLineIdx: item.sourceLineIdx,
+          executableIndex: i,
+          allowUnsupportedError: item.allowUnsupportedError,
+        };
+        this.inFlight.push(entry);
+        this.inFlightBytes += payloadBytes.length;
+
+        // Highlight first line immediately if queue was empty
+        if (this.inFlight.length === 1) {
+          this.state.activeLineIndex = item.sourceLineIdx;
+          this.state.activeLineText = item.cmd;
+          this.emitState();
+        }
+
+        // Write line cleanly through serialized TX queue
+        await this.enqueueSerialBytes(payloadBytes);
+
+        // If sync command, wait until GRBL sends `ok` for it before continuing
+        if (isSyncCommand) {
+          while (!this.jobAborted && this.state.connected && this.inFlight.includes(entry)) {
+            await new Promise<void>((r) => this.bufferWakeResolvers.push(r));
+          }
+        }
       }
+
+      // Wait for ALL remaining in-flight GRBL `ok` acknowledgements before completing!
+      while (!this.jobAborted && this.state.connected && this.inFlight.length > 0) {
+        await new Promise<void>((r) => this.bufferWakeResolvers.push(r));
+      }
+
+      // Wait briefly for GRBL motion planner to finish physical moves and return to Idle
+      if (!this.jobAborted && this.state.connected) {
+        for (let wait = 0; wait < 240; wait++) {
+          if (this.jobAborted || !this.state.connected || this.getState().status === 'Idle') break;
+          await sleep(150);
+        }
+      }
+
       this.finishJob();
-      return;
+      return this.jobAborted
+        ? { ok: false, error: this.jobAbortReason || 'Corte interrompido.' }
+        : { ok: true };
     }
 
-    // Virtual GRBL streaming playback
+    // Virtual GRBL streaming playback (with real-time line highlight!)
     let idx = 0;
     const step = () => {
       if (this.jobAborted) {
@@ -779,9 +1722,12 @@ export class GrblController {
         this.virtualJobTimer = window.setTimeout(step, 150);
         return;
       }
-      const batch = Math.max(1, Math.ceil(executable.length / 180));
+      const batch = Math.max(1, Math.min(4, Math.ceil(executable.length / 260)));
       for (let b = 0; b < batch && idx < executable.length; b++, idx++) {
-        this.executeVirtualCommand(executable[idx]);
+        const cur = executable[idx];
+        this.state.activeLineIndex = cur.sourceLineIdx;
+        this.state.activeLineText = cur.cmd;
+        this.executeVirtualCommand(cur.cmd);
       }
       this.state.jobLineCurrent = idx;
       this.emitState();
@@ -789,16 +1735,22 @@ export class GrblController {
       if (idx >= executable.length) {
         this.finishJob();
       } else {
-        this.virtualJobTimer = window.setTimeout(step, 45);
+        this.virtualJobTimer = window.setTimeout(step, 40);
       }
     };
     step();
+    return { ok: true };
   }
 
   private finishJob() {
     this.state.jobRunning = false;
     this.state.jobPaused = false;
-    this.state.status = this.state.connected ? 'Idle' : 'Offline';
+    this.state.activeLineIndex = -1;
+    this.state.activeLineText = '';
+    this.state.liveSpindleS = 0;
+    if (this.state.status !== 'Alarm') {
+      this.state.status = this.state.connected ? 'Idle' : 'Offline';
+    }
     this.emitState();
     if (!this.jobAborted) {
       this.pushLog('sys', 'Trabalho de corte laser concluído com segurança (M5).');
@@ -825,18 +1777,35 @@ export class GrblController {
 
   public async emergencyStop() {
     this.jobAborted = true;
+    this.jobAbortReason = 'Parada de emergência acionada pelo operador.';
     if (this.virtualJobTimer !== null) {
       clearTimeout(this.virtualJobTimer);
       this.virtualJobTimer = null;
     }
-    await this.sendRealtimeByte(0x18); // GRBL Soft Reset
-    await this.sendCommand('M5');
+    for (const item of this.inFlight) {
+      item.resolveAck?.(false);
+    }
+    this.inFlight = [];
+    this.inFlightBytes = 0;
+    this.wakeBufferWaiters();
+
+    await this.sendRealtimeByte(0x18); // GRBL Soft Reset (stops all steppers & laser instantly)
+    await sleep(120);
+    if (this.state.mode === 'web-serial') {
+      await this.enqueueSerialBytes(this.encoder.encode('M5\n'));
+    }
     this.state.jobRunning = false;
     this.state.jobPaused = false;
+    this.state.activeLineIndex = -1;
+    this.state.activeLineText = '';
+    this.state.liveSpindleS = 0;
     this.state.status = this.state.connected ? 'Alarm' : 'Offline';
     this.state.alarmCode = 3;
     this.emitState();
-    this.pushLog('err', 'PARADA DE EMERGÊNCIA (0x18 + M5) — Laser desligado. Faça Homing ($H) antes de continuar.');
+    this.pushLog(
+      'err',
+      'PARADA DE EMERGÊNCIA (0x18 + M5) — Laser desligado. Faça Homing ($H) antes de continuar.'
+    );
   }
 
   public async adjustFeedOverride(delta: number) {

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import {
   AiAuditReport,
+  AppAccessConfig,
   CadArtworkElement,
   CadPanel,
   CadTextElement,
@@ -127,6 +128,7 @@ import {
 } from './lib/localStore';
 import {
   clearDriveAccessToken,
+  DEFAULT_APP_ACCESS_CONFIG,
   DEFAULT_SAAS_PLANS,
   deleteCloudProject,
   dispatchRemoteCutJob,
@@ -138,11 +140,13 @@ import {
   listSaasPlans,
   logUserActivity,
   publishMonitorSessionDoc,
+  saveAppAccessConfig,
   saveCloudProject,
   sendRemoteJobControlCommand,
   signInWithGoogle,
   signOutGoogle,
   stopMonitorSessionDoc,
+  subscribeAppAccessConfig,
   subscribeAuth,
   subscribeMyRemoteJobs,
   subscribeMyRemoteStations,
@@ -168,6 +172,7 @@ import { RemoteMonitorStandaloneView } from './components/RemoteMonitorStandalon
 import { FloatingMonitorPip } from './components/FloatingMonitorPip';
 import { AccountAuthModal } from './components/AccountAuthModal';
 import { AdminDashboardView } from './components/AdminDashboardView';
+import { LoginGateScreen } from './components/LoginGateScreen';
 import { CutsLayersBar } from './components/CutsLayersBar';
 import { ExportModal } from './components/ExportModal';
 import { QuoteModal } from './components/QuoteModal';
@@ -328,6 +333,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   // Hybrid Persistence (Local + Firebase Cloud + Google Drive in-memory token + SaaS Account)
   const [user, setUser] = useState<User | null>(null);
+  const [authInitialized, setAuthInitialized] = useState(false);
+  const [accessConfig, setAccessConfig] = useState<AppAccessConfig>(DEFAULT_APP_ACCESS_CONFIG);
+  const [accessConfigReady, setAccessConfigReady] = useState(false);
   const [userProfile, setUserProfile] = useState<SaasUserProfile | null>(null);
   const [saasPlans, setSaasPlans] = useState<SaasPlanConfig[]>(DEFAULT_SAAS_PLANS);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -415,15 +423,155 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     saveThemePreference(theme);
   }, [theme]);
 
-  // Subscribe to GRBL Controller & Console
+  const sheetConfigRef = useRef(sheetConfig);
+  sheetConfigRef.current = sheetConfig;
+  const panelsRef = useRef(panels);
+  panelsRef.current = panels;
+
+  // Subscribe to GRBL Controller, Console, & Real-Hardware Auto-Sync ($I/$100/$101/$110/$130/$131/Auto-Home)
   useEffect(() => {
     const unsubState = grblController.subscribeState(setMachineState);
     const unsubLog = grblController.subscribeLog((entry) => {
       setConsoleLogs((prev) => [...prev.slice(-120), entry]);
     });
+    const unsubHwSync = grblController.subscribeHardwareSync((sync) => {
+      setDetectedHardware(sync.detected);
+      setStartFrom('absolute');
+
+      setMachine((prev) => {
+        const nextBedW = sync.bedWidthMm && sync.bedWidthMm >= 20 ? sync.bedWidthMm : prev.bedWidthMm;
+        const nextBedH = sync.bedHeightMm && sync.bedHeightMm >= 20 ? sync.bedHeightMm : prev.bedHeightMm;
+        const nextZ = sync.zTravelMm !== undefined && sync.zTravelMm >= 0 ? sync.zTravelMm : prev.zTravelMm;
+        const nextSMax = sync.sMax && sync.sMax > 0 ? sync.sMax : prev.sMax;
+        const nextLaserMode = sync.laserModeEnabled !== undefined ? sync.laserModeEnabled : prev.laserMode;
+        const nextRapid =
+          sync.maxRateX && sync.maxRateY
+            ? Math.min(prev.rapidSpeedMmMin, Math.round(Math.min(sync.maxRateX, sync.maxRateY)))
+            : sync.maxRateX
+              ? Math.min(prev.rapidSpeedMmMin, Math.round(sync.maxRateX))
+              : prev.rapidSpeedMmMin;
+        const nextAccel = sync.accelX && sync.accelX >= 50 ? Math.round(sync.accelX) : prev.accelMmS2;
+        return {
+          ...prev,
+          bedWidthMm: nextBedW,
+          bedHeightMm: nextBedH,
+          zTravelMm: nextZ,
+          sMax: nextSMax,
+          laserMode: nextLaserMode,
+          rapidSpeedMmMin: nextRapid,
+          accelMmS2: nextAccel,
+          baudRate: sync.baudRate || prev.baudRate,
+        };
+      });
+
+      // Align the virtual cutting sheet directly onto the machine's Home (0,0) origin & real physical limits ($130 x $131)
+      const hwW = sync.bedWidthMm && sync.bedWidthMm >= 20 ? sync.bedWidthMm : undefined;
+      const hwH = sync.bedHeightMm && sync.bedHeightMm >= 20 ? sync.bedHeightMm : undefined;
+      const curSheet = sheetConfigRef.current;
+      const nextSheetW = hwW ? Math.min(curSheet.widthMm, hwW) : curSheet.widthMm;
+      const nextSheetH = hwH ? Math.min(curSheet.heightMm, hwH) : curSheet.heightMm;
+
+      if (nextSheetW !== curSheet.widthMm || nextSheetH !== curSheet.heightMm) {
+        setSheetConfig((prevSheet) => ({
+          ...prevSheet,
+          widthMm: nextSheetW,
+          heightMm: nextSheetH,
+        }));
+      }
+
+      // Compute Home (0,0) alignment shifts synchronously across panels, texts, and artworks
+      const margin = Math.max(0, Math.min(curSheet.marginMm, 10));
+      const curPanels = panelsRef.current;
+      const sheetShiftMap = new Map<number, { dx: number; dy: number }>();
+
+      if (curPanels.length > 0) {
+        const bySheet = new Map<number, typeof curPanels>();
+        for (const p of curPanels) {
+          const sIdx = p.sheetIndex ?? 0;
+          const list = bySheet.get(sIdx) ?? [];
+          list.push(p);
+          bySheet.set(sIdx, list);
+        }
+
+        for (const [sIdx, sheetPanels] of bySheet) {
+          const minX = Math.min(...sheetPanels.map((p) => p.nestedX));
+          const maxX = Math.max(...sheetPanels.map((p) => p.nestedX + p.widthMm));
+          const minY = Math.min(...sheetPanels.map((p) => p.nestedY));
+          const maxY = Math.max(...sheetPanels.map((p) => p.nestedY + p.heightMm));
+          const groupW = maxX - minX;
+          const groupH = maxY - minY;
+
+          const outOfBounds =
+            minX < 0 || minY < 0 || maxX > nextSheetW + 0.1 || maxY > nextSheetH + 0.1;
+
+          if (sync.autoHomed || outOfBounds) {
+            const targetLeft = Math.max(0, Math.min(margin, Math.max(0, nextSheetW - groupW)));
+            const targetTop = Math.max(0, nextSheetH - margin - groupH);
+            const dx = targetLeft - minX;
+            const dy = targetTop - minY;
+            if (Math.abs(dx) > 0.05 || Math.abs(dy) > 0.05) {
+              sheetShiftMap.set(sIdx, { dx, dy });
+            }
+          }
+        }
+      }
+
+      if (sheetShiftMap.size > 0) {
+        setPanels((prevPanels) =>
+          prevPanels.map((p) => {
+            const shift = sheetShiftMap.get(p.sheetIndex ?? 0);
+            if (!shift) return p;
+            return {
+              ...p,
+              nestedX: Number(Math.max(0, p.nestedX + shift.dx).toFixed(2)),
+              nestedY: Number(Math.max(0, p.nestedY + shift.dy).toFixed(2)),
+            };
+          })
+        );
+
+        setTextElements((prevTexts) =>
+          prevTexts.map((t) => {
+            const shift = sheetShiftMap.get(t.sheetIndex);
+            if (!shift) return t;
+            return {
+              ...t,
+              x: Number(Math.max(0, Math.min(Math.max(0, nextSheetW - t.widthMm), t.x + shift.dx)).toFixed(2)),
+              y: Number(Math.max(0, Math.min(Math.max(0, nextSheetH - t.heightMm), t.y + shift.dy)).toFixed(2)),
+            };
+          })
+        );
+
+        setArtworkElements((prevArts) =>
+          prevArts.map((a) => {
+            const shift = sheetShiftMap.get(a.sheetIndex);
+            if (!shift) return a;
+            return {
+              ...a,
+              x: Number(Math.max(0, Math.min(Math.max(0, nextSheetW - a.widthMm), a.x + shift.dx)).toFixed(2)),
+              y: Number(Math.max(0, Math.min(Math.max(0, nextSheetH - a.heightMm), a.y + shift.dy)).toFixed(2)),
+            };
+          })
+        );
+      }
+
+      window.requestAnimationFrame(() => {
+        canvas2DRef.current?.fitToContent();
+      });
+
+      const details = [
+        sync.firmwareName || 'GRBL',
+        hwW && hwH ? `${hwW}×${hwH}mm` : null,
+        sync.stepsPerMmX ? `$100=${sync.stepsPerMmX}` : null,
+        sync.stepsPerMmY ? `$101=${sync.stepsPerMmY}` : null,
+        sync.maxRateX ? `$110=${sync.maxRateX}` : null,
+        sync.autoHomed ? 'Home (0,0) alinhado' : null,
+      ].filter(Boolean);
+      notify(`USB conectado (${sync.chipName}): ${details.join(' · ')}`);
+    });
     return () => {
       unsubState();
       unsubLog();
+      unsubHwSync();
     };
   }, []);
 
@@ -645,7 +793,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     notify(
       `Corte remoto recebido: "${nextJob.projectName}" (de ${nextJob.senderInstanceLabel}) — iniciando execução!`
     );
-    void grblController.startJob(lines);
+    void grblController.startJob(lines, { machine, startFrom }).then((res) => {
+      if (!res.ok && res.error) notify(res.error);
+    });
   }, [
     user,
     hostStationEnabled,
@@ -748,10 +898,29 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     machineState.jobLineTotal,
   ]);
 
+  // Subscribe to Global Access Gate Config (Admin-controlled mandatory login)
+  useEffect(() => {
+    const fallbackTimer = window.setTimeout(() => {
+      setAccessConfigReady(true);
+    }, 2500);
+    const unsub = subscribeAppAccessConfig(
+      (cfg) => setAccessConfig(cfg),
+      () => {
+        window.clearTimeout(fallbackTimer);
+        setAccessConfigReady(true);
+      }
+    );
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      unsub();
+    };
+  }, []);
+
   // Subscribe to Firebase Auth, SaaS User Profile, Plans, Cloud Projects & Active Sessions
   useEffect(() => {
     return subscribeAuth(async (nextUser) => {
       setUser(nextUser);
+      setAuthInitialized(true);
       setCloudError(null);
       if (nextUser) {
         setCloudLoading(true);
@@ -1171,8 +1340,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   );
 
   const gcodeProgram = useMemo(
-    () => generateGCodeProgram(activeSheetPanelsForGCode, layers, machine, { startFrom, jobOrigin }),
-    [activeSheetPanelsForGCode, layers, machine, startFrom, jobOrigin]
+    () =>
+      generateGCodeProgram(activeSheetPanelsForGCode, layers, machine, {
+        startFrom,
+        jobOrigin,
+        sheetHeightMm: sheetConfig.heightMm,
+      }),
+    [activeSheetPanelsForGCode, layers, machine, startFrom, jobOrigin, sheetConfig.heightMm]
   );
 
   const captureWorkspaceSnapshot = (): WorkspaceSnapshot => ({
@@ -1908,6 +2082,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       handleOpenMachineSetupModal(true);
       return;
     }
+    const runDirect = () => {
+      void grblController.startJob(linesToRun, { machine, startFrom }).then((res) => {
+        if (!res.ok && res.error) {
+          notify(res.error);
+        }
+      });
+    };
     // If logged in and Host Station mode is active, queue via remoteJobs so the iPhone app tracks progress & alerts on completion automatically!
     if (user && hostStationEnabled && machineState.connected && !activeRemoteJobRef.current) {
       void dispatchRemoteCutJob({
@@ -1920,10 +2101,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         gcodeLines: linesToRun,
         estimatedSeconds: gcodeProgram.estimatedSeconds || costMetrics.estimatedSeconds,
       }).catch(() => {
-        void grblController.startJob(linesToRun);
+        runDirect();
       });
     } else {
-      void grblController.startJob(linesToRun);
+      runDirect();
     }
     void logUserActivity({
       category: 'machine',
@@ -1982,8 +2163,11 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       const freshProgram = generateGCodeProgram(activeSheetPanelsForGCode, nextLayers, nextMachine, {
         startFrom,
         jobOrigin,
+        sheetHeightMm: sheetConfig.heightMm,
       });
-      void grblController.startJob(freshProgram.lines);
+      void grblController.startJob(freshProgram.lines, { machine: nextMachine, startFrom }).then((res) => {
+        if (!res.ok && res.error) notify(res.error);
+      });
       notify(`Máquina confirmada (${nextMachine.laserPowerWatts}W) — iniciando gravação seguida de corte!`);
     } else {
       notify(`Máquina salva: ${nextMachine.name} (${nextMachine.laserPowerWatts}W) · ${rec.shortLabel}.`);
@@ -2937,6 +3121,50 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     ...(isAdmin ? ([['admin', 'Admin']] as Array<[WorkspaceTab, string]>) : []),
   ];
 
+  // Wait briefly for Firebase Auth + global access gate policy before revealing workspace
+  if (!authInitialized || !accessConfigReady) {
+    return (
+      <div className="h-screen w-screen surface-app flex flex-col items-center justify-center gap-3 p-6">
+        <div className="font-display font-bold text-lg tracking-tight">Cut And Grave</div>
+        <div className="flex items-center gap-2 text-xs text-muted">
+          <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse" />
+          <span>Verificando acesso...</span>
+        </div>
+      </div>
+    );
+  }
+
+  // Enforce Admin-configured mandatory login before opening the program
+  if (accessConfig.requireLoginToOpen && !user) {
+    return (
+      <>
+        <LoginGateScreen accessConfig={accessConfig} onAuthSuccess={notify} />
+        {toast && (
+          <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-lg border border-[var(--accent)] surface-panel shadow-lg text-xs flex items-center gap-2">
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span>{toast}</span>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  // Block suspended accounts when mandatory login gate is active (never blocks admin)
+  if (accessConfig.requireLoginToOpen && user && !isAdmin && userProfile?.accountStatus === 'suspended') {
+    return (
+      <LoginGateScreen
+        accessConfig={accessConfig}
+        suspendedUserEmail={user.email || userProfile.email}
+        onAuthSuccess={notify}
+        onSignOut={async () => {
+          await signOutGoogle();
+          setDriveAccessToken(null);
+          notify('Sessão encerrada.');
+        }}
+      />
+    );
+  }
+
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden surface-app">
       {/* Hidden media elements powering 2D bed camera overlay & remote live broadcast */}
@@ -2983,10 +3211,17 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
         {/* Zone 3: Strategic Machine Status Green LED, Sound Alert Toggle, App iPhone / PWA Install & Primary CTA */}
         <div className="flex items-center gap-2 shrink-0">
-          {/* Strategic Machine Connection Green LED Indicator */}
+          {/* Strategic Machine Connection Green LED / Quick Conectar USB Trigger */}
           <button
             type="button"
-            onClick={() => setActiveTab('machine')}
+            onClick={() => {
+              setActiveTab('machine');
+              if (!machineState.connected) {
+                void grblController.connectWebSerialAuto(machine, { autoHome: true }).then((res) => {
+                  if (!res.ok && res.error) notify(res.error);
+                });
+              }
+            }}
             className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
               machineState.connected
                 ? machineState.status === 'Alarm'
@@ -2994,12 +3229,12 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                   : machineState.status === 'Hold'
                     ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
                     : 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] hover:border-[var(--accent)]'
             }`}
             title={
               machineState.connected
                 ? `Máquina conectada (${machineState.portLabel}) — clique para abrir o controle`
-                : 'Nenhuma máquina conectada — clique para conectar na aba Máquina'
+                : 'Clique para autodetetar porta USB, executar handshake GRBL ($I/$100/$101/$110/$130), fazer Auto-Home e alinhar a chapa em (0,0)'
             }
           >
             <span className="relative flex h-2.5 w-2.5 shrink-0">
@@ -3033,7 +3268,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     : machineState.status === 'Hold'
                       ? 'Pausada'
                       : 'Online'
-                : 'Offline'}
+                : 'Conectar USB'}
             </span>
           </button>
 
@@ -3060,6 +3295,32 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           >
             <Receipt className="w-3.5 h-3.5" />
             <span className="hidden lg:inline">Orçamento</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAccountOpen(true)}
+            className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+              isAdmin
+                ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                : 'border-hairline surface-elevated text-[var(--text-primary)] hover:border-[var(--accent)]'
+            }`}
+            title={
+              user
+                ? 'Minha conta, plano SaaS e acesso administrativo'
+                : 'Entrar com Google ou E-mail (admin: kakatdb@gmail.com)'
+            }
+          >
+            {isAdmin ? (
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+            ) : (
+              <UserIcon className="w-3.5 h-3.5 text-[var(--accent)]" />
+            )}
+            <span>
+              {user
+                ? (userProfile?.displayName || user.displayName || 'Conta').split(' ')[0]
+                : 'Entrar'}
+            </span>
           </button>
 
           <button
@@ -3275,6 +3536,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           instanceId={instanceId}
           plans={saasPlans}
           onPlansUpdated={setSaasPlans}
+          accessConfig={accessConfig}
+          onSaveAccessConfig={saveAppAccessConfig}
           onNotify={notify}
         />
       ) : (
@@ -3402,6 +3665,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               machine={machine}
               machines={machines}
               material={material}
+              sheetConfig={sheetConfig}
               onSelectMachine={handleSelectMachine}
               machineState={machineState}
               consoleLogs={consoleLogs}
@@ -3617,6 +3881,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     drawRole={drawRole}
                     onToolModeChange={setActiveDrawTool}
                     onAddDrawnPanel={(p) => handleInsertStudioPanel(p)}
+                    gcodeProgram={gcodeProgram}
                   />
                 </div>
               )}

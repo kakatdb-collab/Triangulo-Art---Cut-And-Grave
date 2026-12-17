@@ -475,6 +475,19 @@ export interface GrblMachineState {
   jobPaused: boolean;
   jobLineCurrent: number;
   jobLineTotal: number;
+  activeLineIndex: number; // Exact 0-based index into gcodeProgram.lines (-1 when idle)
+  activeLineText: string;
+  liveFeedMmMin: number;
+  liveSpindleS: number;
+  homed: boolean;
+  hardwareLimitsMm?: { x: number; y: number; z: number };
+  hardwareProfile?: {
+    firmwareName?: string;
+    stepsPerMmX?: number; // $100
+    stepsPerMmY?: number; // $101
+    maxRateX?: number; // $110
+    maxRateY?: number; // $111
+  };
   alarmCode: number | null;
 }
 
@@ -632,3 +645,12 @@ export interface RemoteCutJob {
   updatedAt: string;
   finishedAt?: string;
 }
+
+export interface AppAccessConfig {
+  requireLoginToOpen: boolean;
+  allowNewSignups: boolean;
+  gateHeadline: string;
+  gateMessage: string;
+  updatedAt?: string;
+}
+

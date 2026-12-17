@@ -34,6 +34,7 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   AccountStatus,
+  AppAccessConfig,
   AuditLogCategory,
   AuditLogEntry,
   GrblMachineState,
@@ -1110,5 +1111,86 @@ export async function cancelRemoteJobByAdmin(jobId: string): Promise<void> {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
+
+// ============================================================================
+// Global App Access Gate Configuration (Admin-controlled mandatory login)
+// ============================================================================
+
+export const DEFAULT_APP_ACCESS_CONFIG: AppAccessConfig = {
+  requireLoginToOpen: false,
+  allowNewSignups: true,
+  gateHeadline: 'Acesso Restrito · Cut And Grave',
+  gateMessage:
+    'Faça login com sua conta para abrir o estúdio CAD/CAM e operar suas máquinas laser.',
+};
+
+function mapAppAccessConfig(data: Record<string, unknown>): AppAccessConfig {
+  return {
+    requireLoginToOpen: Boolean(data.requireLoginToOpen),
+    allowNewSignups: data.allowNewSignups === undefined ? true : Boolean(data.allowNewSignups),
+    gateHeadline:
+      typeof data.gateHeadline === 'string' && data.gateHeadline.trim()
+        ? data.gateHeadline.trim().slice(0, 100)
+        : DEFAULT_APP_ACCESS_CONFIG.gateHeadline,
+    gateMessage:
+      typeof data.gateMessage === 'string' && data.gateMessage.trim()
+        ? data.gateMessage.trim().slice(0, 300)
+        : DEFAULT_APP_ACCESS_CONFIG.gateMessage,
+    updatedAt: data.updatedAt ? toIsoDate(data.updatedAt) : undefined,
+  };
+}
+
+export function subscribeAppAccessConfig(
+  cb: (config: AppAccessConfig) => void,
+  onReady?: () => void
+): Unsubscribe {
+  const ref = doc(db, 'appConfig', 'access');
+  let settled = false;
+  const markReady = () => {
+    if (!settled) {
+      settled = true;
+      onReady?.();
+    }
+  };
+
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        cb(mapAppAccessConfig(snap.data() as Record<string, unknown>));
+      } else {
+        cb(DEFAULT_APP_ACCESS_CONFIG);
+      }
+      markReady();
+    },
+    () => {
+      // Fall back safely if offline or rules not yet deployed
+      cb(DEFAULT_APP_ACCESS_CONFIG);
+      markReady();
+    }
+  );
+}
+
+export async function saveAppAccessConfig(
+  config: Omit<AppAccessConfig, 'updatedAt'>
+): Promise<void> {
+  const path = 'appConfig/access';
+  try {
+    const headline =
+      config.gateHeadline.trim().slice(0, 100) || DEFAULT_APP_ACCESS_CONFIG.gateHeadline;
+    const message =
+      config.gateMessage.trim().slice(0, 300) || DEFAULT_APP_ACCESS_CONFIG.gateMessage;
+    await setDoc(doc(db, 'appConfig', 'access'), {
+      requireLoginToOpen: Boolean(config.requireLoginToOpen),
+      allowNewSignups: Boolean(config.allowNewSignups),
+      gateHeadline: headline,
+      gateMessage: message,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
 
 

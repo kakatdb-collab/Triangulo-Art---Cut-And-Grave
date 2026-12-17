@@ -46,6 +46,7 @@ import {
   RemoteControlCommand,
   RemoteCutJob,
   RemoteCutStation,
+  SheetConfig,
   StartFromMode,
 } from '../types/cad';
 import { grblController } from '../engine/grblController';
@@ -74,6 +75,7 @@ interface MachineControlPanelProps {
   machine: MachineProfile;
   machines: MachineProfile[];
   material: MaterialPreset;
+  sheetConfig: SheetConfig;
   onSelectMachine: (machine: MachineProfile) => void;
   machineState: GrblMachineState;
   consoleLogs: ConsoleLogEntry[];
@@ -120,6 +122,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   machine,
   machines,
   material,
+  sheetConfig,
   onSelectMachine,
   machineState,
   consoleLogs,
@@ -150,6 +153,8 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
 }) => {
   const [jogStep, setJogStep] = useState(10);
   const [aimOn, setAimOn] = useState(false);
+  const [connectingUsb, setConnectingUsb] = useState(false);
+  const [autoHomeOnConnect, setAutoHomeOnConnect] = useState(true);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [cmdInput, setCmdInput] = useState('');
   const [dispatchingStationId, setDispatchingStationId] = useState<string | null>(null);
@@ -230,11 +235,19 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
     }
   };
 
-  const handleConnectUsb = async () => {
+  const handleConnectUsb = async (forcePicker = false) => {
     setConnectError(null);
-    const res = await grblController.connectWebSerial(machine);
-    if (!res.ok && res.error) {
-      setConnectError(res.error);
+    setConnectingUsb(true);
+    try {
+      const res = await grblController.connectWebSerialAuto(machine, {
+        forcePicker,
+        autoHome: autoHomeOnConnect,
+      });
+      if (!res.ok && res.error) {
+        setConnectError(res.error);
+      }
+    } finally {
+      setConnectingUsb(false);
     }
   };
 
@@ -338,40 +351,127 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
         </div>
       </div>
 
-      {/* Connection Controls (Web Serial USB + Virtual GRBL Simulator) */}
+      {/* Connection Controls (Auto USB Web Serial + Handshake + Auto-Home + Virtual GRBL) */}
       <div className="space-y-2">
         {!machineState.connected ? (
-          <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              onClick={() => void handleConnectUsb()}
-              className="py-2 px-2.5 rounded-md btn-accent font-medium flex items-center justify-center gap-1.5 whitespace-nowrap"
-            >
-              <Plug className="w-3.5 h-3.5" />
-              USB Web Serial
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setConnectError(null);
-                grblController.connectVirtual(machine);
-              }}
-              className="py-2 px-2.5 rounded-md border border-hairline hover:border-[var(--accent)] font-medium flex items-center justify-center gap-1.5 whitespace-nowrap"
-            >
-              <Power className="w-3.5 h-3.5" />
-              GRBL Virtual
-            </button>
+          <div className="space-y-1.5">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={connectingUsb}
+                onClick={() => void handleConnectUsb(false)}
+                className="py-2 px-2.5 rounded-md btn-accent font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                title="Autodetecta porta serial, executa handshake GRBL ($I, $100, $101, $110, $130, $131), faz Auto-Home e alinha a chapa em (0,0)"
+              >
+                <Plug className="w-3.5 h-3.5" />
+                {connectingUsb ? 'Handshake + Home...' : 'Conectar USB'}
+              </button>
+              <button
+                type="button"
+                disabled={connectingUsb}
+                onClick={() => {
+                  setConnectError(null);
+                  grblController.connectVirtual(machine);
+                }}
+                className="py-2 px-2.5 rounded-md border border-hairline hover:border-[var(--accent)] font-medium flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+              >
+                <Power className="w-3.5 h-3.5" />
+                GRBL Virtual
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2 px-1">
+              <label className="flex items-center gap-1.5 text-[10.5px] text-muted cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoHomeOnConnect}
+                  onChange={(e) => setAutoHomeOnConnect(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Auto-Home ($H) e alinhar chapa em (0,0)</span>
+              </label>
+              <button
+                type="button"
+                disabled={connectingUsb}
+                onClick={() => void handleConnectUsb(true)}
+                className="text-[10px] text-muted hover:text-[var(--accent)] underline underline-offset-2 shrink-0"
+                title="Selecionar manualmente outra porta serial USB"
+              >
+                Trocar porta
+              </button>
+            </div>
           </div>
         ) : (
-          <div className="flex items-center justify-between p-2 rounded-md border border-hairline surface-elevated">
-            <span className="font-mono text-[11px] truncate">{machineState.portLabel}</span>
-            <button
-              type="button"
-              onClick={() => void grblController.disconnect()}
-              className="px-2 py-1 rounded text-[11px] text-[var(--danger)] hover:bg-red-500/10 flex items-center gap-1 whitespace-nowrap"
-            >
-              <Unplug className="w-3 h-3" /> Desconectar
-            </button>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between p-2 rounded-md border border-emerald-500/40 bg-emerald-500/10">
+              <span className="font-mono text-[11px] text-emerald-200 truncate flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                {machineState.portLabel}
+              </span>
+              <button
+                type="button"
+                onClick={() => void grblController.disconnect()}
+                className="px-2 py-1 rounded text-[11px] text-[var(--danger)] hover:bg-red-500/10 flex items-center gap-1 whitespace-nowrap"
+              >
+                <Unplug className="w-3 h-3" /> Desconectar
+              </button>
+            </div>
+
+            {/* Real Synced GRBL Handshake ($I, $100, $101, $110, $130, $131) + Home (0,0) Alignment */}
+            <div className="p-2 rounded-md border border-hairline surface-elevated space-y-1.5 text-[10.5px]">
+              <div className="flex items-center justify-between font-mono text-[10px] text-muted">
+                <span>
+                  $130×$131:{' '}
+                  <strong className="text-[var(--text-primary)]">
+                    {machineState.hardwareLimitsMm?.x ?? machine.bedWidthMm}×
+                    {machineState.hardwareLimitsMm?.y ?? machine.bedHeightMm} mm
+                  </strong>
+                </span>
+                <span>
+                  $30={machineState.sMax} · $32={machineState.laserModeEnabled ? 1 : 0}
+                </span>
+              </div>
+              {machineState.hardwareProfile && (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[9.5px] text-subtle">
+                  {machineState.hardwareProfile.firmwareName && (
+                    <span className="text-cyan-300">$I {machineState.hardwareProfile.firmwareName}</span>
+                  )}
+                  {machineState.hardwareProfile.stepsPerMmX !== undefined && (
+                    <span>$100={machineState.hardwareProfile.stepsPerMmX}</span>
+                  )}
+                  {machineState.hardwareProfile.stepsPerMmY !== undefined && (
+                    <span>$101={machineState.hardwareProfile.stepsPerMmY}</span>
+                  )}
+                  {machineState.hardwareProfile.maxRateX !== undefined && (
+                    <span>$110={machineState.hardwareProfile.maxRateX}</span>
+                  )}
+                </div>
+              )}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={machineState.jobRunning}
+                  onClick={() => void grblController.home()}
+                  className={`flex-1 py-1.5 px-2 rounded font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 ${
+                    machineState.status === 'Alarm' || !machineState.homed
+                      ? 'bg-amber-500/20 border border-amber-400/60 text-amber-200 hover:bg-amber-500/30'
+                      : 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/25'
+                  }`}
+                >
+                  <Home className="w-3.5 h-3.5" />
+                  {machineState.homed ? 'Home (0,0) Alinhado · Refazer ($H)' : 'Fazer Home ($H) e Alinhar Chapa'}
+                </button>
+                {machineState.status === 'Alarm' && (
+                  <button
+                    type="button"
+                    onClick={() => void grblController.sendCommand('$X')}
+                    className="py-1.5 px-2 rounded border border-red-400/50 bg-red-500/15 text-red-200 font-mono text-[10px] hover:bg-red-500/25"
+                    title="Destravar alarme GRBL ($X)"
+                  >
+                    $X
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         )}
 
@@ -392,20 +492,28 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
         )}
       </div>
 
-      {/* Live DRO (X / Y / Z) */}
-      <div className="grid grid-cols-3 gap-1.5 p-2.5 rounded-lg border border-hairline surface-elevated font-mono tabular-nums text-center">
-        <div>
-          <div className="text-[10px] text-subtle">X (mm)</div>
-          <div className="text-sm font-semibold">{machineState.wpos.x.toFixed(2)}</div>
+      {/* Live DRO (X / Y / Z + Feed/Power) */}
+      <div className="p-2.5 rounded-lg border border-hairline surface-elevated font-mono tabular-nums space-y-1.5">
+        <div className="grid grid-cols-3 gap-1.5 text-center">
+          <div>
+            <div className="text-[10px] text-subtle">X (mm)</div>
+            <div className="text-sm font-semibold">{machineState.wpos.x.toFixed(2)}</div>
+          </div>
+          <div>
+            <div className="text-[10px] text-subtle">Y (mm)</div>
+            <div className="text-sm font-semibold">{machineState.wpos.y.toFixed(2)}</div>
+          </div>
+          <div>
+            <div className="text-[10px] text-subtle">Z (mm)</div>
+            <div className="text-sm font-semibold">{machineState.wpos.z.toFixed(2)}</div>
+          </div>
         </div>
-        <div>
-          <div className="text-[10px] text-subtle">Y (mm)</div>
-          <div className="text-sm font-semibold">{machineState.wpos.y.toFixed(2)}</div>
-        </div>
-        <div>
-          <div className="text-[10px] text-subtle">Z (mm)</div>
-          <div className="text-sm font-semibold">{machineState.wpos.z.toFixed(2)}</div>
-        </div>
+        {machineState.connected && (
+          <div className="flex items-center justify-between pt-1 border-t border-hairline text-[10px] text-muted">
+            <span>Vel: {machineState.liveFeedMmMin} mm/min</span>
+            <span>Laser S: {machineState.liveSpindleS}/{machineState.sMax}</span>
+          </div>
+        )}
       </div>
 
       {/* Move / Jog Pad (X, Y, Z) */}
@@ -608,6 +716,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                 void grblController.runFrame(gcodeProgram.boundsMm, machine, aimOn, {
                   startFrom,
                   jobOrigin,
+                  sheetHeightMm: sheetConfig.heightMm,
                 })
               }
               className="w-full py-1.5 px-2.5 rounded border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] font-medium flex items-center justify-center gap-1.5 disabled:opacity-40"
@@ -776,7 +885,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           )}
         </div>
 
-        {/* Progress & Overrides */}
+        {/* Progress, Active G-Code Line & Overrides */}
         {machineState.jobRunning && (
           <div className="space-y-1.5 pt-1">
             <div className="flex justify-between font-mono text-[11px] tabular-nums">
@@ -788,6 +897,14 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             <div className="w-full h-1.5 rounded-full surface-elevated overflow-hidden">
               <div className="h-full bg-[var(--accent)] transition-all" style={{ width: `${pctDone}%` }} />
             </div>
+            {machineState.activeLineText && (
+              <div className="px-2 py-1 rounded border border-amber-400/40 bg-amber-500/10 font-mono text-[10px] text-amber-200 truncate">
+                <span className="text-amber-400 font-semibold">
+                  L{machineState.activeLineIndex >= 0 ? machineState.activeLineIndex + 1 : machineState.jobLineCurrent}:
+                </span>{' '}
+                {machineState.activeLineText}
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-2 pt-1 font-mono text-[10px]">
               <div className="flex items-center justify-between p-1.5 rounded border border-hairline">
                 <span>Vel. {machineState.feedOverridePct}%</span>

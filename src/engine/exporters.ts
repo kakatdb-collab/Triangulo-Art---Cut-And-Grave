@@ -217,11 +217,18 @@ export function generateGCodeProgram(
     startFrom?: StartFromMode;
     jobOrigin?: JobOriginAnchor;
     includeFrameMacro?: boolean;
+    sheetHeightMm?: number;
   }
 ): GCodeProgram {
   const startFrom = options?.startFrom ?? 'absolute';
   const jobOrigin = options?.jobOrigin ?? 'bottom-left';
   const includeFrame = options?.includeFrameMacro ?? false;
+  // Home-Anchored Virtual Sheet: bottom-left corner of the cutting sheet (0, originSheetH)
+  // coincides 1:1 with Machine Home (X=0, Y=0) in GRBL Cartesian space (+X right, +Y up)
+  const originSheetH =
+    options?.sheetHeightMm && options.sheetHeightMm > 0
+      ? options.sheetHeightMm
+      : machine.bedHeightMm;
 
   const b = getGlobalBounds(panels);
 
@@ -239,15 +246,16 @@ export function generateGCodeProgram(
 
   const mapPoint = (panel: CadPanel, pt: Point2D): Point2D => {
     const gx = panel.nestedX + pt.x;
-    // Machine bed Y=0 is bottom-left in GRBL; convert screen Y down to machine Y up
-    const gy = machine.bedHeightMm - (panel.nestedY + pt.y);
+    // Machine Home Y=0 is at the bottom-left of the virtual cutting sheet (screen Y = originSheetH)
+    const gy = originSheetH - (panel.nestedY + pt.y);
+    const cleanZero = (v: number) => (Math.abs(v) < 0.0005 ? 0 : Number(v.toFixed(3)));
     if (startFrom === 'absolute') {
-      return { x: Number(gx.toFixed(3)), y: Number(gy.toFixed(3)) };
+      return { x: cleanZero(gx), y: cleanZero(gy) };
     }
-    const baseY = machine.bedHeightMm - originOffsetY;
+    const baseY = originSheetH - originOffsetY;
     return {
-      x: Number((gx - originOffsetX).toFixed(3)),
-      y: Number((gy - baseY).toFixed(3)),
+      x: cleanZero(gx - originOffsetX),
+      y: cleanZero(gy - baseY),
     };
   };
 
@@ -375,16 +383,16 @@ export function generateGCodeProgram(
 
   // Optional Frame Macro (LightBurn / ioSender bounding box dry-run)
   if (includeFrame) {
-    const fx0 = startFrom === 'absolute' ? b.minX : b.minX - originOffsetX;
-    const fx1 = startFrom === 'absolute' ? b.maxX : b.maxX - originOffsetX;
+    const fx0 = startFrom === 'absolute' ? Math.max(0, b.minX) : b.minX - originOffsetX;
+    const fx1 = startFrom === 'absolute' ? Math.min(machine.bedWidthMm, b.maxX) : b.maxX - originOffsetX;
     const fy0 =
       startFrom === 'absolute'
-        ? machine.bedHeightMm - b.maxY
-        : machine.bedHeightMm - b.maxY - (machine.bedHeightMm - originOffsetY);
+        ? Math.max(0, originSheetH - b.maxY)
+        : originSheetH - b.maxY - (originSheetH - originOffsetY);
     const fy1 =
       startFrom === 'absolute'
-        ? machine.bedHeightMm - b.minY
-        : machine.bedHeightMm - b.minY - (machine.bedHeightMm - originOffsetY);
+        ? Math.min(machine.bedHeightMm, originSheetH - b.minY)
+        : originSheetH - b.minY - (originSheetH - originOffsetY);
     const frameS = Math.round((machine.frameMacroPowerPct / 100) * machine.sMax);
     lines.push('; --- MACRO DE ENQUADRAMENTO (FRAME) ---');
     lines.push(`G0 X${fx0.toFixed(2)} Y${fy0.toFixed(2)}`);

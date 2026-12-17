@@ -472,6 +472,45 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AppAccessConfig": {
+      "title": "AppAccessConfig",
+      "description": "Global application access policy managed by the administrator (zero PII, safe for pre-login gate check)",
+      "type": "object",
+      "properties": {
+        "requireLoginToOpen": {
+          "type": "boolean",
+          "description": "When true, users must authenticate before accessing the CAD/CAM workspace"
+        },
+        "allowNewSignups": {
+          "type": "boolean",
+          "description": "When true, new users can create accounts from the login gate"
+        },
+        "gateHeadline": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Headline shown on the mandatory login gate screen"
+        },
+        "gateMessage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Message shown on the mandatory login gate screen"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last policy change"
+        }
+      },
+      "required": [
+        "requireLoginToOpen",
+        "allowNewSignups",
+        "gateHeadline",
+        "gateMessage",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -510,6 +549,10 @@
     "/remoteJobs/{jobId}": {
       "schema": { "$ref": "#/entities/RemoteCutJob" },
       "description": "User-owned remote G-Code cutting jobs with live progress and completion alerts"
+    },
+    "/appConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AppAccessConfig" },
+      "description": "Global access gate configuration readable by visitors on doc 'access' and writable only by the verified Google admin"
     }
   }
 }
