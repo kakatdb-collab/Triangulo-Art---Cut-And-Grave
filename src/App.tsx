@@ -859,7 +859,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
     const nextStatus = machineState.jobPaused ? 'paused' : 'running';
     const now = Date.now();
-    if (nextStatus !== active.lastStatus || now - active.lastSyncMs >= 2500) {
+    if (nextStatus !== active.lastStatus || now - active.lastSyncMs >= 1500) {
       active.lastSyncMs = now;
       active.lastStatus = nextStatus;
       void updateRemoteJobExecution(active.id, {

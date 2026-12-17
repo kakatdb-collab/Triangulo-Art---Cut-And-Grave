@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
+  Activity,
   AlertTriangle,
   Bell,
   BellRing,
+  Camera,
   CheckCircle2,
   Clock,
   Cpu,
+  Gauge,
   Laptop,
   LogIn,
   LogOut,
@@ -19,16 +22,19 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { RemoteCutJob, RemoteCutStation, RemoteJobStatus } from '../types/cad';
+import { RemoteCutJob, RemoteCutStation, RemoteJobStatus, RemoteMonitorSession } from '../types/cad';
 import {
   sendRemoteJobControlCommand,
   signInWithEmail,
   signInWithGoogle,
   signOutGoogle,
   subscribeAuth,
+  subscribeMyActiveMonitorSessions,
   subscribeMyRemoteJobs,
   subscribeMyRemoteStations,
 } from '../lib/firebase';
+import { IphoneLiveCutSim } from './IphoneLiveCutSim';
+import { IphoneWebcamFeed } from './IphoneWebcamFeed';
 import {
   isSoundMuted,
   playJobAlarmSound,
@@ -79,6 +85,9 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
 
   const [stations, setStations] = useState<RemoteCutStation[]>([]);
   const [jobs, setJobs] = useState<RemoteCutJob[]>([]);
+  const [monitorSessions, setMonitorSessions] = useState<RemoteMonitorSession[]>([]);
+  const [heroView, setHeroView] = useState<'sim' | 'webcam' | 'gauge'>('sim');
+  const [previewJobId, setPreviewJobId] = useState<string | null>(null);
   const [muted, setMuted] = useState(() => isSoundMuted());
   const [alertsArmed, setAlertsArmed] = useState(false);
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() => {
@@ -107,12 +116,14 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     if (!user) {
       setStations([]);
       setJobs([]);
+      setMonitorSessions([]);
       prevJobStatusesRef.current.clear();
       initialJobsLoadedRef.current = false;
       return;
     }
 
     const unsubStations = subscribeMyRemoteStations(user.uid, setStations);
+    const unsubMonitors = subscribeMyActiveMonitorSessions(user.uid, setMonitorSessions);
     const unsubJobs = subscribeMyRemoteJobs(user.uid, (nextJobs) => {
       setJobs(nextJobs);
 
@@ -182,6 +193,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
 
     return () => {
       unsubStations();
+      unsubMonitors();
       unsubJobs();
     };
   }, [user]);
@@ -195,6 +207,14 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     () => jobs.filter((j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled').slice(0, 12),
     [jobs]
   );
+  const simJob = useMemo(() => {
+    if (heroJob) return heroJob;
+    if (previewJobId) {
+      const found = recentJobs.find((j) => j.id === previewJobId);
+      if (found) return found;
+    }
+    return recentJobs[0] ?? null;
+  }, [heroJob, previewJobId, recentJobs]);
 
   const connectedStationsCount = stations.filter((s) => s.connected && isStationFresh(s.updatedAt)).length;
 
@@ -233,6 +253,20 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     }
   };
 
+  const formatMobileAuthError = (err: unknown, fallback: string) => {
+    const code = (err as { code?: string })?.code ?? '';
+    if (code === 'auth/unauthorized-domain') {
+      return `Domínio não autorizado no Firebase (${window.location.hostname}). Adicione este endereço em Firebase Console > Authentication > Settings > Domínios autorizados.`;
+    }
+    if (code === 'auth/popup-blocked') {
+      return 'O navegador bloqueou a janela do Google. Permita pop-ups para este site e tente novamente.';
+    }
+    if (code === 'auth/popup-closed-by-user') {
+      return 'Janela de login do Google fechada antes de concluir.';
+    }
+    return err instanceof Error ? err.message : fallback;
+  };
+
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
@@ -240,7 +274,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     try {
       await signInWithEmail(email.trim(), password);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Falha ao entrar.');
+      setAuthError(formatMobileAuthError(err, 'Falha ao entrar.'));
     } finally {
       setAuthLoading(false);
     }
@@ -252,7 +286,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     try {
       await signInWithGoogle();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Falha no login Google.');
+      setAuthError(formatMobileAuthError(err, 'Falha no login Google.'));
     } finally {
       setAuthLoading(false);
     }
@@ -507,10 +541,58 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
               </span>
             </button>
 
-            {/* Hero Active Cut Progress Card */}
-            {heroJob ? (
-              <div className="rounded-3xl bg-gradient-to-b from-[#131c2e] to-[#0e1524] border border-emerald-500/35 p-5 space-y-4 shadow-2xl">
-                <div className="flex items-center justify-between gap-2">
+            {/* Primary Live View Switcher: Simulação em Tempo Real | Webcam | Progresso */}
+            <div className="rounded-3xl bg-gradient-to-b from-[#131c2e] to-[#0e1524] border border-emerald-500/35 p-4 space-y-4 shadow-2xl">
+              {/* Top Mode Switcher */}
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-slate-950/90 border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setHeroView('sim')}
+                  className={`py-2 px-2 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                    heroView === 'sim'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  Simulação
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHeroView('webcam')}
+                  className={`py-2 px-2 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors relative ${
+                    heroView === 'webcam'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  Webcam
+                  {monitorSessions.length > 0 && (
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        heroView === 'webcam' ? 'bg-red-600' : 'bg-red-500 animate-pulse'
+                      }`}
+                    />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHeroView('gauge')}
+                  className={`py-2 px-2 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                    heroView === 'gauge'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Gauge className="w-3.5 h-3.5" />
+                  Progresso
+                </button>
+              </div>
+
+              {/* Active Status Header */}
+              {heroJob && (
+                <div className="flex items-center justify-between gap-2 px-1">
                   <div className="flex items-center gap-2 min-w-0">
                     <span
                       className={`w-2.5 h-2.5 rounded-full shrink-0 ${
@@ -533,61 +615,124 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                     {heroJob.targetStationName}
                   </span>
                 </div>
+              )}
 
-                {/* Circular Progress Gauge */}
-                <div className="flex flex-col items-center py-1">
-                  <div className="relative w-40 h-40 flex items-center justify-center">
-                    <svg className="w-40 h-40 -rotate-90" viewBox="0 0 148 148">
-                      <circle
-                        cx="74"
-                        cy="74"
-                        r={gaugeRadius}
-                        fill="none"
-                        stroke="rgba(148,163,184,0.16)"
-                        strokeWidth="10"
-                      />
-                      <circle
-                        cx="74"
-                        cy="74"
-                        r={gaugeRadius}
-                        fill="none"
-                        stroke={heroJob.status === 'paused' ? '#f59e0b' : '#34d399'}
-                        strokeWidth="10"
-                        strokeLinecap="round"
-                        strokeDasharray={gaugeCirc}
-                        strokeDashoffset={gaugeOffset}
-                        style={{ transition: 'stroke-dashoffset 0.5s ease' }}
-                      />
-                    </svg>
-                    <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-                      <span className="font-mono font-extrabold text-4xl tracking-tight text-white tabular-nums">
-                        {gaugePct}%
-                      </span>
-                      <span className="text-[11px] text-slate-400 font-mono mt-0.5">
-                        {heroJob.currentLine}/{heroJob.totalLines} lin
-                      </span>
+              {/* VIEW 1: LIVE CUTTING SIMULATION */}
+              {heroView === 'sim' && (
+                simJob ? (
+                  <div className="space-y-3">
+                    <IphoneLiveCutSim job={simJob} />
+                    <div className="text-center space-y-0.5">
+                      <div className="font-display font-bold text-sm text-white truncate">
+                        {simJob.projectName}
+                      </div>
+                      <div className="text-[11px] text-slate-400 flex items-center justify-center gap-2 flex-wrap">
+                        <span>{simJob.materialName}</span>
+                        <span>·</span>
+                        <span>{simJob.machineName}</span>
+                        {!heroJob && <span>· Último corte (replay)</span>}
+                      </div>
+                      {heroJob && remainingSec > 0 && heroJob.status === 'running' && (
+                        <div className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-300 pt-0.5">
+                          <Clock className="w-3.5 h-3.5" />
+                          Restante aprox.: {formatDuration(remainingSec)}
+                        </div>
+                      )}
                     </div>
                   </div>
-                </div>
-
-                <div className="text-center space-y-1">
-                  <div className="font-display font-bold text-base text-white truncate">
-                    {heroJob.projectName}
-                  </div>
-                  <div className="text-xs text-slate-400 flex items-center justify-center gap-2 flex-wrap">
-                    <span>{heroJob.materialName}</span>
-                    <span>·</span>
-                    <span>{heroJob.machineName}</span>
-                  </div>
-                  {remainingSec > 0 && heroJob.status === 'running' && (
-                    <div className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-300 pt-1">
-                      <Clock className="w-3.5 h-3.5" />
-                      Restante aprox.: {formatDuration(remainingSec)}
+                ) : (
+                  <div className="py-8 px-4 text-center space-y-2 rounded-2xl bg-[#0b111d] border border-slate-800/80">
+                    <div className="w-11 h-11 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto">
+                      <Cpu className="w-5 h-5 text-slate-500" />
                     </div>
-                  )}
-                </div>
+                    <div className="font-display font-bold text-sm text-slate-200">
+                      Nenhum corte em andamento
+                    </div>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      Ao iniciar um corte na estação laser, a simulação em tempo real do laser cortando cada vetor aparecerá aqui automaticamente.
+                    </p>
+                  </div>
+                )
+              )}
 
-                {/* Remote Touch Controls */}
+              {/* VIEW 2: LIVE WEBCAM */}
+              {heroView === 'webcam' && (
+                <IphoneWebcamFeed sessions={monitorSessions} />
+              )}
+
+              {/* VIEW 3: CIRCULAR PROGRESS GAUGE */}
+              {heroView === 'gauge' && (
+                heroJob ? (
+                  <div className="space-y-3">
+                    <div className="flex flex-col items-center py-1">
+                      <div className="relative w-40 h-40 flex items-center justify-center">
+                        <svg className="w-40 h-40 -rotate-90" viewBox="0 0 148 148">
+                          <circle
+                            cx="74"
+                            cy="74"
+                            r={gaugeRadius}
+                            fill="none"
+                            stroke="rgba(148,163,184,0.16)"
+                            strokeWidth="10"
+                          />
+                          <circle
+                            cx="74"
+                            cy="74"
+                            r={gaugeRadius}
+                            fill="none"
+                            stroke={heroJob.status === 'paused' ? '#f59e0b' : '#34d399'}
+                            strokeWidth="10"
+                            strokeLinecap="round"
+                            strokeDasharray={gaugeCirc}
+                            strokeDashoffset={gaugeOffset}
+                            style={{ transition: 'stroke-dashoffset 0.5s ease' }}
+                          />
+                        </svg>
+                        <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+                          <span className="font-mono font-extrabold text-4xl tracking-tight text-white tabular-nums">
+                            {gaugePct}%
+                          </span>
+                          <span className="text-[11px] text-slate-400 font-mono mt-0.5">
+                            {heroJob.currentLine}/{heroJob.totalLines} lin
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="text-center space-y-1">
+                      <div className="font-display font-bold text-base text-white truncate">
+                        {heroJob.projectName}
+                      </div>
+                      <div className="text-xs text-slate-400 flex items-center justify-center gap-2 flex-wrap">
+                        <span>{heroJob.materialName}</span>
+                        <span>·</span>
+                        <span>{heroJob.machineName}</span>
+                      </div>
+                      {remainingSec > 0 && heroJob.status === 'running' && (
+                        <div className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-300 pt-1">
+                          <Clock className="w-3.5 h-3.5" />
+                          Restante aprox.: {formatDuration(remainingSec)}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="py-8 px-4 text-center space-y-2 rounded-2xl bg-[#0b111d] border border-slate-800/80">
+                    <div className="w-11 h-11 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto">
+                      <Gauge className="w-5 h-5 text-slate-500" />
+                    </div>
+                    <div className="font-display font-bold text-sm text-slate-200">
+                      Aguardando próximo corte
+                    </div>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      Inicie ou envie um corte remoto para acompanhar o percentual e tempo restante ao vivo.
+                    </p>
+                  </div>
+                )
+              )}
+
+              {/* Remote Touch Controls (always available during an active cut regardless of tab!) */}
+              {heroJob && (
                 <div className="grid grid-cols-2 gap-2.5 pt-1">
                   <button
                     type="button"
@@ -619,21 +764,8 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                     <Square className="w-4 h-4" /> Cancelar Corte
                   </button>
                 </div>
-              </div>
-            ) : (
-              <div className="rounded-3xl bg-[#111827] border border-slate-800 p-6 text-center space-y-2">
-                <div className="w-12 h-12 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto">
-                  <Cpu className="w-6 h-6 text-slate-500" />
-                </div>
-                <div className="font-display font-bold text-sm text-slate-200">
-                  Nenhum corte em andamento
-                </div>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  Quando você iniciar ou enviar um corte remoto na sua estação laser, o progresso aparecerá aqui ao
-                  vivo e avisaremos assim que concluir.
-                </p>
-              </div>
-            )}
+              )}
+            </div>
 
             {/* Stations List with Green LED */}
             <section className="space-y-2">
@@ -703,9 +835,19 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                 </h2>
                 <div className="space-y-2">
                   {recentJobs.map((job) => (
-                    <div
+                    <button
                       key={job.id}
-                      className="rounded-2xl bg-[#111827] border border-slate-800/90 p-3.5 flex items-center justify-between gap-3"
+                      type="button"
+                      onClick={() => {
+                        setPreviewJobId(job.id);
+                        setHeroView('sim');
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className={`w-full text-left rounded-2xl bg-[#111827] border p-3.5 flex items-center justify-between gap-3 transition-colors active:scale-[0.99] ${
+                        !heroJob && simJob?.id === job.id
+                          ? 'border-emerald-500/50'
+                          : 'border-slate-800/90 hover:border-slate-700'
+                      }`}
                     >
                       <div className="min-w-0">
                         <div className="text-xs font-semibold text-slate-100 truncate">
@@ -730,7 +872,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                             ? 'Erro'
                             : 'Cancelado'}
                       </span>
-                    </div>
+                    </button>
                   ))}
                 </div>
               </section>

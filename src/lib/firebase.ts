@@ -570,6 +570,37 @@ export async function listMyActiveMonitorSessions(): Promise<RemoteMonitorSessio
   }
 }
 
+export function subscribeMyActiveMonitorSessions(
+  uid: string,
+  cb: (sessions: RemoteMonitorSession[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = 'monitorSessions';
+  const q = query(
+    collection(db, path),
+    where('ownerId', '==', uid),
+    where('isLive', '==', true),
+    limit(12)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapMonitorSessionDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+      cb(list);
+    },
+    (error) => {
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch {
+        // already logged
+      }
+    }
+  );
+}
+
 export async function listAllActiveMonitorSessionsForAdmin(): Promise<RemoteMonitorSession[]> {
   const path = 'monitorSessions';
   try {

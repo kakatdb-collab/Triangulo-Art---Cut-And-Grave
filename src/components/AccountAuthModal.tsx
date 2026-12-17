@@ -55,6 +55,8 @@ function mapFirebaseAuthError(err: unknown): string {
       return 'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.';
     case 'auth/popup-closed-by-user':
       return 'Janela de login do Google foi fechada antes da conclusão.';
+    case 'auth/unauthorized-domain':
+      return `Domínio não autorizado no Firebase (${window.location.hostname}). Adicione este domínio em Firebase Console > Authentication > Settings > Domínios autorizados.`;
     default:
       return err instanceof Error ? err.message : 'Erro ao autenticar conta.';
   }
