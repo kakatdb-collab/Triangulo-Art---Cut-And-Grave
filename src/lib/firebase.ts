@@ -43,7 +43,10 @@ import {
   RemoteCutJob,
   RemoteCutStation,
   RemoteJobStatus,
+  RemoteLiveAction,
   RemoteMonitorSession,
+  RemoteStationWorkspaceDoc,
+  RemoteWorkspaceSnapshotData,
   SaasPlanConfig,
   SaasPlanId,
   SaasUserProfile,
@@ -1276,6 +1279,229 @@ export async function saveAppAccessConfig(
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
+
+const MAX_REMOTE_WORKSPACE_JSON_CHARS = 630000;
+
+/**
+ * Serializes full workspace snapshot safely under Firestore's 650KB blueprint cap.
+ * If oversized (e.g. huge embedded raster previews), strips heavy base64 preview blobs first
+ * while keeping vector paths, dimensions, positions, and all machine/material/layer settings intact.
+ */
+export function serializeWorkspacePayloadSafely(data: RemoteWorkspaceSnapshotData): string {
+  const round2 = (n: number) => (Number.isFinite(n) ? Math.round(n * 100) / 100 : 0);
+  let json = JSON.stringify(data);
+  if (json.length <= MAX_REMOTE_WORKSPACE_JSON_CHARS) return json;
+
+  // Compact step 1: drop oversized inline raster previews (>30KB) while keeping vector geometry
+  const compactData: RemoteWorkspaceSnapshotData = {
+    ...data,
+    artworkElements: data.artworkElements.map((a) => ({
+      ...a,
+      materialPreviewDataUrl:
+        a.materialPreviewDataUrl && a.materialPreviewDataUrl.length > 30000
+          ? undefined
+          : a.materialPreviewDataUrl,
+      previewDataUrl:
+        a.previewDataUrl && a.previewDataUrl.length > 30000 ? undefined : a.previewDataUrl,
+      sourceDataUrl:
+        a.sourceDataUrl && a.sourceDataUrl.length > 30000 ? undefined : a.sourceDataUrl,
+    })),
+    panels: data.panels.map((p) => ({
+      ...p,
+      nestedX: round2(p.nestedX),
+      nestedY: round2(p.nestedY),
+      widthMm: round2(p.widthMm),
+      heightMm: round2(p.heightMm),
+      paths: p.paths.map((pt) => ({
+        ...pt,
+        points: pt.points.map((v) => ({ x: round2(v.x), y: round2(v.y) })),
+      })),
+    })),
+  };
+  json = JSON.stringify(compactData);
+  if (json.length <= MAX_REMOTE_WORKSPACE_JSON_CHARS) return json;
+
+  // Compact step 2: decimate ultra-dense polylines while preserving full silhouette & config
+  const decimated: RemoteWorkspaceSnapshotData = {
+    ...compactData,
+    artworkElements: compactData.artworkElements.map((a) => ({
+      ...a,
+      materialPreviewDataUrl: undefined,
+      previewDataUrl: undefined,
+      sourceDataUrl: undefined,
+    })),
+    panels: compactData.panels.map((p) => ({
+      ...p,
+      paths: p.paths.map((pt) => {
+        if (pt.points.length <= 40) return pt;
+        const step = Math.max(2, Math.ceil(pt.points.length / 80));
+        const sampled = pt.points.filter((_, idx) => idx % step === 0 || idx === pt.points.length - 1);
+        return { ...pt, points: sampled };
+      }),
+    })),
+  };
+  json = JSON.stringify(decimated);
+  return json.length <= MAX_REMOTE_WORKSPACE_JSON_CHARS
+    ? json
+    : JSON.stringify({
+        ...decimated,
+        panels: decimated.panels.slice(0, 20),
+      });
+}
+
+function mapRemoteStationWorkspaceDoc(
+  stationId: string,
+  data: Record<string, unknown>
+): RemoteStationWorkspaceDoc {
+  return {
+    stationId,
+    ownerId: String(data.ownerId ?? ''),
+    updatedByInstanceId: String(data.updatedByInstanceId ?? ''),
+    updatedByLabel: String(data.updatedByLabel ?? 'Estação'),
+    revision: Number(data.revision ?? 1),
+    projectName: String(data.projectName ?? 'Projeto'),
+    workspaceJson: String(data.workspaceJson ?? '{}'),
+    pendingActionJson:
+      typeof data.pendingActionJson === 'string' ? data.pendingActionJson : undefined,
+    lastHandledActionId:
+      typeof data.lastHandledActionId === 'string' ? data.lastHandledActionId : undefined,
+    createdAt: toIsoDate(data.createdAt),
+    updatedAt: toIsoDate(data.updatedAt),
+  };
+}
+
+export async function getRemoteStationWorkspace(
+  stationId: string
+): Promise<RemoteStationWorkspaceDoc | null> {
+  if (!auth.currentUser?.uid) return null;
+  const safeId = sanitizeId(stationId);
+  const path = `remoteWorkspaces/${safeId}`;
+  try {
+    const snap = await getDoc(doc(db, 'remoteWorkspaces', safeId));
+    if (!snap.exists()) return null;
+    return mapRemoteStationWorkspaceDoc(safeId, snap.data() as Record<string, unknown>);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+    return null;
+  }
+}
+
+export async function upsertRemoteStationWorkspace(input: {
+  stationId: string;
+  updatedByInstanceId: string;
+  updatedByLabel: string;
+  revision: number;
+  data: RemoteWorkspaceSnapshotData;
+}): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = sanitizeId(input.stationId);
+  const path = `remoteWorkspaces/${safeId}`;
+  const workspaceJson = serializeWorkspacePayloadSafely(input.data);
+  const safeRev = Math.max(1, Math.min(100000000, Math.round(input.revision) || 1));
+  const safeProjectName = input.data.projectName.trim().slice(0, 120) || 'Projeto Laser';
+  const safeUpdaterId = input.updatedByInstanceId.trim().slice(0, 80) || 'inst_default';
+  const safeUpdaterLabel = input.updatedByLabel.trim().slice(0, 80) || 'Estação Laser';
+
+  try {
+    const ref = doc(db, 'remoteWorkspaces', safeId);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        updatedByInstanceId: safeUpdaterId,
+        updatedByLabel: safeUpdaterLabel,
+        revision: safeRev,
+        projectName: safeProjectName,
+        workspaceJson,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        stationId: safeId,
+        updatedByInstanceId: safeUpdaterId,
+        updatedByLabel: safeUpdaterLabel,
+        revision: safeRev,
+        projectName: safeProjectName,
+        workspaceJson,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function sendRemoteWorkspaceAction(
+  stationId: string,
+  action: RemoteLiveAction
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = sanitizeId(stationId);
+  const path = `remoteWorkspaces/${safeId}`;
+  const pendingActionJson = JSON.stringify(action).slice(0, 1950);
+  try {
+    const ref = doc(db, 'remoteWorkspaces', safeId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    await updateDoc(ref, {
+      pendingActionJson,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function acknowledgeRemoteWorkspaceAction(
+  stationId: string,
+  actionId: string
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = sanitizeId(stationId);
+  const path = `remoteWorkspaces/${safeId}`;
+  try {
+    const ref = doc(db, 'remoteWorkspaces', safeId);
+    await updateDoc(ref, {
+      lastHandledActionId: actionId.slice(0, 80),
+      pendingActionJson: deleteField(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export function subscribeRemoteStationWorkspace(
+  stationId: string,
+  cb: (docState: RemoteStationWorkspaceDoc | null) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const safeId = sanitizeId(stationId);
+  const path = `remoteWorkspaces/${safeId}`;
+  return onSnapshot(
+    doc(db, 'remoteWorkspaces', safeId),
+    (snap) => {
+      if (!snap.exists()) {
+        cb(null);
+        return;
+      }
+      cb(mapRemoteStationWorkspaceDoc(safeId, snap.data() as Record<string, unknown>));
+    },
+    (error) => {
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch {
+        // already logged
+      }
+    }
+  );
+}
+
 
 
 

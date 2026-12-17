@@ -701,3 +701,69 @@ export interface AppAccessConfig {
   updatedAt?: string;
 }
 
+export interface RemoteWorkspaceSnapshotData {
+  projectName: string;
+  sourceType: SavedLaserProject['sourceType'];
+  boxSpec: ParametricBoxSpec;
+  panels: CadPanel[];
+  textElements: CadTextElement[];
+  artworkElements: CadArtworkElement[];
+  patternConfig: PatternOverlayConfig;
+  sheetConfig: SheetConfig;
+  activeSheetIndex: number;
+  material: MaterialPreset;
+  machine: MachineProfile;
+  layers: CutLayerConfig[];
+  laserPresetMode: LaserPresetMode;
+  startFrom: StartFromMode;
+  jobOrigin: JobOriginAnchor;
+  alignmentConfig: LaserAlignmentConfig;
+  webcamCalibration?: WebcamSheetCalibration;
+}
+
+export type RemoteLiveActionType =
+  | 'focus_on'
+  | 'focus_off'
+  | 'frame_run'
+  | 'frame_stop'
+  | 'home';
+
+export interface RemoteLiveAction {
+  id: string;
+  type: RemoteLiveActionType;
+  mode?: LaserFrameMode;
+  powerPct?: number;
+  speedMmMin?: number;
+  withLaser?: boolean;
+  requestedByInstanceId: string;
+  requestedByLabel: string;
+  issuedAt: string;
+}
+
+export interface RemoteStationWorkspaceDoc {
+  stationId: string;
+  ownerId: string;
+  updatedByInstanceId: string;
+  updatedByLabel: string;
+  revision: number;
+  projectName: string;
+  workspaceJson: string;
+  pendingActionJson?: string;
+  lastHandledActionId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AutosaveRecoveryEntry {
+  id: string;
+  savedAt: string;
+  reason: 'interval-10m' | 'page-hide' | 'manual-backup' | 'pre-remote-switch';
+  projectName: string;
+  panelCount: number;
+  sheetCount: number;
+  materialName: string;
+  fingerprint: string;
+  data: RemoteWorkspaceSnapshotData;
+}
+
+

@@ -363,14 +363,6 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                               type="button"
                               onClick={() => {
                                 onAssumeRemoteStation(st);
-                                setStatusFeedback({
-                                  type: 'ok',
-                                  text: `Configurações de "${st.stationName}" (${st.machineName}${
-                                    st.bedWidthMm && st.bedHeightMm
-                                      ? ` · ${st.bedWidthMm}×${st.bedHeightMm} mm`
-                                      : ''
-                                  }) assumidas no seu estúdio!`,
-                                });
                               }}
                               className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
                                 isAssumed
@@ -380,8 +372,8 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                             >
                               <Settings2 className="w-3.5 h-3.5" />
                               {isAssumed
-                                ? 'Reaplicar Configurações da Máquina'
-                                : 'Conectar e Assumir Configurações'}
+                                ? 'Sincronizado ao Vivo (Re-sincronizar)'
+                                : 'Conectar e Sincronizar ao Vivo'}
                             </button>
 
                             <button

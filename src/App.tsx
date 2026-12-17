@@ -7,6 +7,7 @@ import {
   FolderKanban,
   Frame,
   Gauge,
+  History,
   Keyboard,
   Laptop,
   Layers,
@@ -14,6 +15,8 @@ import {
   Radio,
   Receipt,
   Redo2,
+  RefreshCw,
+  Save,
   ShieldCheck,
   SlidersHorizontal,
   Square,
@@ -26,6 +29,7 @@ import {
 import {
   AiAuditReport,
   AppAccessConfig,
+  AutosaveRecoveryEntry,
   CadArtworkElement,
   CadPanel,
   CadTextElement,
@@ -52,7 +56,9 @@ import {
   RemoteControlCommand,
   RemoteCutJob,
   RemoteCutStation,
+  RemoteLiveAction,
   RemoteMonitorSession,
+  RemoteWorkspaceSnapshotData,
   SaasPlanConfig,
   SaasUserProfile,
   SavedLaserProject,
@@ -126,15 +132,23 @@ import {
   unlockAudioEngine,
 } from './engine/soundAlerts';
 import {
+  AUTOSAVE_INTERVAL_MS,
+  clearAllAutosaveHistory,
   deleteLocalProject,
+  dismissPendingCrashRecovery,
+  getPendingCrashRecovery,
+  loadAutosaveRecoveryHistory,
   loadCustomMaterials,
   loadLocalProjects,
   loadSavedTheme,
+  markSessionDirtyState,
+  saveAutosaveRecoverySnapshot,
   saveCustomMaterial,
   saveLocalProject,
   saveThemePreference,
 } from './lib/localStore';
 import {
+  acknowledgeRemoteWorkspaceAction,
   clearDriveAccessToken,
   DEFAULT_APP_ACCESS_CONFIG,
   DEFAULT_SAAS_PLANS,
@@ -142,6 +156,7 @@ import {
   dispatchRemoteCutJob,
   ensureUserProfile,
   getDriveAccessToken,
+  getRemoteStationWorkspace,
   isStrictGoogleAdminUser,
   listCloudProjects,
   listMyActiveMonitorSessions,
@@ -151,6 +166,7 @@ import {
   saveAppAccessConfig,
   saveCloudProject,
   sendRemoteJobControlCommand,
+  sendRemoteWorkspaceAction,
   signInWithGoogle,
   signOutGoogle,
   stopMonitorSessionDoc,
@@ -158,9 +174,11 @@ import {
   subscribeAuth,
   subscribeMyRemoteJobs,
   subscribeMyRemoteStations,
+  subscribeRemoteStationWorkspace,
   updateMonitorSessionStatusDoc,
   updateRemoteJobExecution,
   upsertRemoteStation,
+  upsertRemoteStationWorkspace,
 } from './lib/firebase';
 import { getInstanceId, getInstanceLabel, setInstanceLabel } from './lib/instanceIdentity';
 import { DriveAuthExpiredError, uploadReviewedProjectToDrive } from './lib/googleDrive';
@@ -197,6 +215,8 @@ import { ProjectInfoModal } from './components/ProjectInfoModal';
 import { IphonePairModal } from './components/IphonePairModal';
 import { IphoneCompanionView } from './components/IphoneCompanionView';
 import { RemoteStationConnectModal } from './components/RemoteStationConnectModal';
+import { UnsavedProjectPromptModal } from './components/UnsavedProjectPromptModal';
+import { AutosaveRecoveryModal } from './components/AutosaveRecoveryModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -475,6 +495,31 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [remoteJobs, setRemoteJobs] = useState<RemoteCutJob[]>([]);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [activeRemoteStationId, setActiveRemoteStationId] = useState<string | null>(null);
+
+  // Live Bidirectional Remote Workspace Sync, Unsaved-Changes Guard & 10-Min Crash Recovery Autosave
+  const [remoteSyncLastAt, setRemoteSyncLastAt] = useState<string | null>(null);
+  const [remoteSyncLastBy, setRemoteSyncLastBy] = useState<string | null>(null);
+  const [autosaveHistory, setAutosaveHistory] = useState<AutosaveRecoveryEntry[]>(() =>
+    loadAutosaveRecoveryHistory()
+  );
+  const [lastAutosaveAt, setLastAutosaveAt] = useState<string | null>(
+    () => loadAutosaveRecoveryHistory()[0]?.savedAt ?? null
+  );
+  const [nextAutosaveSeconds, setNextAutosaveSeconds] = useState<number>(
+    Math.round(AUTOSAVE_INTERVAL_MS / 1000)
+  );
+  const [autosaveModalOpen, setAutosaveModalOpen] = useState(false);
+  const [autosaveCrashPrompt, setAutosaveCrashPrompt] = useState(false);
+  const [lastSavedFingerprint, setLastSavedFingerprint] = useState<string>('');
+  const [unsavedPrompt, setUnsavedPrompt] = useState<{
+    targetDescription: string;
+    onProceed: () => void | Promise<void>;
+  } | null>(null);
+
+  const isApplyingRemoteSyncRef = useRef(false);
+  const lastSyncedRevisionRef = useRef(0);
+  const lastSyncedFingerprintRef = useRef('');
+  const lastHandledRemoteActionIdRef = useRef('');
 
   const prevConnectedRef = useRef<boolean>(machineState.connected);
   const prevJobRunningRef = useRef<boolean>(machineState.jobRunning);
@@ -1258,15 +1303,31 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleToggleFocus = async () => {
-    if (machineState.jobRunning) {
+    const isRemoteRelay =
+      Boolean(activeRemoteStationId) &&
+      activeRemoteStationId !== instanceId &&
+      !machineState.connected;
+
+    if (machineState.jobRunning && !isRemoteRelay) {
       notify('Não é possível acionar o Ponto de Foco durante um corte ativo.');
       return;
     }
     if (focusActive) {
       setFocusActive(false);
       setFocusRemainingSec(alignmentConfig.autoOffSeconds);
-      await grblController.toggleFocusAim(false, machine);
-      notify('Ponto de foco desligado (M5).');
+      if (isRemoteRelay && activeRemoteStationId) {
+        void sendRemoteWorkspaceAction(activeRemoteStationId, {
+          id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          type: 'focus_off',
+          requestedByInstanceId: instanceId,
+          requestedByLabel: instanceLabel,
+          issuedAt: new Date().toISOString(),
+        }).catch(() => {});
+        notify('Comando enviado: Ponto de foco desligado na máquina remota (M5).');
+      } else {
+        await grblController.toggleFocusAim(false, machine);
+        notify('Ponto de foco desligado (M5).');
+      }
       return;
     }
     if (framingActive) {
@@ -1276,6 +1337,20 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     }
     setFocusRemainingSec(alignmentConfig.autoOffSeconds);
     setFocusActive(true);
+    if (isRemoteRelay && activeRemoteStationId) {
+      void sendRemoteWorkspaceAction(activeRemoteStationId, {
+        id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        type: 'focus_on',
+        powerPct: alignmentConfig.focusPowerPct,
+        requestedByInstanceId: instanceId,
+        requestedByLabel: instanceLabel,
+        issuedAt: new Date().toISOString(),
+      }).catch(() => {});
+      notify(
+        `Ponto de foco acionado na máquina remota (${alignmentConfig.focusPowerPct.toFixed(1)}%) — auto-off em ${alignmentConfig.autoOffSeconds}s.`
+      );
+      return;
+    }
     await grblController.toggleFocusAim(true, machine, alignmentConfig.focusPowerPct);
     if (machineState.connected) {
       notify(
@@ -1283,12 +1358,29 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       );
     } else {
       notify(
-        `Modo Ponto de Foco ativo (${alignmentConfig.focusPowerPct.toFixed(1)}%). Conecte a máquina USB para emitir o feixe real.`
+        `Modo Ponto de Foco ativo (${alignmentConfig.focusPowerPct.toFixed(1)}%). Conecte a máquina USB ou um PC Remoto para emitir o feixe real.`
       );
     }
   };
 
   const handleStopFrame = () => {
+    const isRemoteRelay =
+      Boolean(activeRemoteStationId) &&
+      activeRemoteStationId !== instanceId &&
+      !machineState.connected;
+    if (isRemoteRelay && activeRemoteStationId) {
+      void sendRemoteWorkspaceAction(activeRemoteStationId, {
+        id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        type: 'frame_stop',
+        requestedByInstanceId: instanceId,
+        requestedByLabel: instanceLabel,
+        issuedAt: new Date().toISOString(),
+      }).catch(() => {});
+      setFramingActive(false);
+      setFramingCornerIndex(null);
+      notify('Parada imediata de Framing enviada à máquina remota (M5).');
+      return;
+    }
     grblController.stopFraming();
     setFramingActive(false);
     setFramingCornerIndex(null);
@@ -1296,17 +1388,49 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleRunFrame = async (modeOverride?: LaserFrameMode) => {
-    if (machineState.jobRunning) {
+    const isRemoteRelay =
+      Boolean(activeRemoteStationId) &&
+      activeRemoteStationId !== instanceId &&
+      !machineState.connected;
+
+    if (machineState.jobRunning && !isRemoteRelay) {
       notify('Aguarde o término do corte antes de iniciar o Framing.');
       return;
     }
-    if (!machineState.connected) {
-      notify('Conecte a máquina USB primeiro para executar o Framing Laser na mesa.');
+    if (!machineState.connected && !isRemoteRelay) {
+      notify('Conecte a máquina USB ou um PC Remoto para executar o Framing Laser na mesa.');
       return;
     }
     const mode = modeOverride ?? alignmentConfig.frameMode;
     if (modeOverride && modeOverride !== alignmentConfig.frameMode) {
       setAlignmentConfig((prev) => ({ ...prev, frameMode: modeOverride }));
+    }
+
+    const modeLabels: Record<LaserFrameMode, string> = {
+      rect: 'Retangular',
+      contour: 'Contorno Real',
+      corners: '4 Cantos',
+    };
+
+    if (isRemoteRelay && activeRemoteStationId) {
+      if (focusActive) setFocusActive(false);
+      setFramingActive(true);
+      void sendRemoteWorkspaceAction(activeRemoteStationId, {
+        id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        type: 'frame_run',
+        mode,
+        powerPct: alignmentConfig.focusPowerPct,
+        speedMmMin: alignmentConfig.frameSpeedMmMin,
+        withLaser: alignmentConfig.frameWithLaser,
+        requestedByInstanceId: instanceId,
+        requestedByLabel: instanceLabel,
+        issuedAt: new Date().toISOString(),
+      }).catch(() => {});
+      notify(
+        `Framing ${modeLabels[mode]} enviado ao PC remoto (${alignmentConfig.focusPowerPct.toFixed(1)}% · ${alignmentConfig.frameSpeedMmMin} mm/min).`
+      );
+      window.setTimeout(() => setFramingActive(false), 4500);
+      return;
     }
 
     if (focusActive) {
@@ -1349,11 +1473,6 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       }
     }
 
-    const modeLabels: Record<LaserFrameMode, string> = {
-      rect: 'Retangular',
-      contour: 'Contorno Real',
-      corners: '4 Cantos',
-    };
     setFramingActive(true);
     setFramingCornerIndex(null);
     notify(
@@ -2425,51 +2544,106 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     );
   };
 
-  const handleAssumeRemoteStation = (station: RemoteCutStation) => {
+  const executeConnectAndSyncRemoteStation = async (station: RemoteCutStation) => {
+    // Always store a local pre-switch safety backup before replacing local workspace
+    createRecoveryBackup('pre-remote-switch', true);
+
     setActiveRemoteStationId(station.id);
-    const nextBedW = station.bedWidthMm ?? machine.bedWidthMm;
-    const nextBedH = station.bedHeightMm ?? machine.bedHeightMm;
-    const nextMachine: MachineProfile = {
-      ...machine,
-      name: station.machineName || machine.name,
-      laserPowerWatts: station.laserPowerWatts || machine.laserPowerWatts,
-      bedWidthMm: nextBedW,
-      bedHeightMm: nextBedH,
-      sMax: station.sMax ?? machine.sMax,
-      postProcessor: station.postProcessor ?? machine.postProcessor,
-    };
-    setMachine(nextMachine);
-    if (station.bedWidthMm && station.bedHeightMm) {
-      setSheetConfig((prev) => ({
-        ...prev,
-        widthMm: Math.min(prev.widthMm, station.bedWidthMm!),
-        heightMm: Math.min(prev.heightMm, station.bedHeightMm!),
-      }));
+    setRemoteModalOpen(false);
+
+    // 1. Try pulling the full live workspace currently open & configured on the remote PC
+    let pulledFullWorkspace = false;
+    try {
+      const remoteDoc = await getRemoteStationWorkspace(station.id);
+      if (remoteDoc && remoteDoc.workspaceJson && remoteDoc.workspaceJson.length > 2) {
+        const parsed = JSON.parse(remoteDoc.workspaceJson) as RemoteWorkspaceSnapshotData;
+        if (parsed && Array.isArray(parsed.panels) && parsed.machine && parsed.material) {
+          isApplyingRemoteSyncRef.current = true;
+          applyFullWorkspaceSnapshotData(parsed);
+          const nextFp = computeSnapshotFingerprint(parsed);
+          lastSyncedRevisionRef.current = remoteDoc.revision;
+          lastSyncedFingerprintRef.current = nextFp;
+          setLastSavedFingerprint(nextFp);
+          markSessionDirtyState(false, nextFp);
+          setRemoteSyncLastBy(remoteDoc.updatedByLabel || station.stationName);
+          setRemoteSyncLastAt(
+            new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+          );
+          pulledFullWorkspace = true;
+          window.setTimeout(() => {
+            isApplyingRemoteSyncRef.current = false;
+          }, 250);
+        }
+      }
+    } catch {
+      // Fallback to applying station hardware/material summary below
     }
-    if (station.materialName) {
-      const matchedMat = materials.find(
-        (m) => m.name.toLowerCase() === station.materialName!.toLowerCase()
-      );
-      if (matchedMat) {
-        handleSelectMaterial(matchedMat);
-      } else {
-        setMaterial((prev) => ({
+
+    if (!pulledFullWorkspace) {
+      const nextBedW = station.bedWidthMm ?? machine.bedWidthMm;
+      const nextBedH = station.bedHeightMm ?? machine.bedHeightMm;
+      const nextMachine: MachineProfile = {
+        ...machine,
+        name: station.machineName || machine.name,
+        laserPowerWatts: station.laserPowerWatts || machine.laserPowerWatts,
+        bedWidthMm: nextBedW,
+        bedHeightMm: nextBedH,
+        sMax: station.sMax ?? machine.sMax,
+        postProcessor: station.postProcessor ?? machine.postProcessor,
+      };
+      setMachine(nextMachine);
+      if (station.bedWidthMm && station.bedHeightMm) {
+        setSheetConfig((prev) => ({
           ...prev,
-          name: station.materialName!,
-          thicknessMm: station.thicknessMm ?? prev.thicknessMm,
-          kerfMm: station.kerfMm ?? prev.kerfMm,
+          widthMm: Math.min(prev.widthMm, station.bedWidthMm!),
+          heightMm: Math.min(prev.heightMm, station.bedHeightMm!),
         }));
       }
+      if (station.materialName) {
+        const matchedMat = materials.find(
+          (m) => m.name.toLowerCase() === station.materialName!.toLowerCase()
+        );
+        if (matchedMat) {
+          handleSelectMaterial(matchedMat);
+        } else {
+          setMaterial((prev) => ({
+            ...prev,
+            name: station.materialName!,
+            thicknessMm: station.thicknessMm ?? prev.thicknessMm,
+            kerfMm: station.kerfMm ?? prev.kerfMm,
+          }));
+        }
+      }
     }
+
     notify(
-      `Conectado ao PC remoto "${station.stationName}" — configurações de ${nextMachine.name} (${nextMachine.laserPowerWatts}W · ${nextBedW}×${nextBedH} mm) assumidas!`
+      pulledFullWorkspace
+        ? `Conectado ao PC remoto "${station.stationName}" — projeto e configurações sincronizados ao vivo!`
+        : `Conectado ao PC remoto "${station.stationName}" — sincronização bidirecional ativada!`
     );
     void logUserActivity({
       category: 'machine',
       action: 'machine.remote_assume',
-      summary: `Assumiu configurações da estação remota "${station.stationName}" (${nextMachine.name})`,
+      summary: `Conectou e sincronizou ao vivo com estação remota "${station.stationName}" (${station.machineName})`,
       instanceId,
     });
+  };
+
+  const handleAssumeRemoteStation = (station: RemoteCutStation) => {
+    if (station.id === instanceId) {
+      notify('Esta já é a estação local deste computador.');
+      return;
+    }
+    if (hasUnsavedChanges) {
+      setUnsavedPrompt({
+        targetDescription: `Ao conectar em "${station.stationName}", o sistema irá carregar e sincronizar em tempo real o projeto e todas as configurações que estão abertos lá. Salve seu projeto local agora para não perder nada.`,
+        onProceed: () => {
+          void executeConnectAndSyncRemoteStation(station);
+        },
+      });
+      return;
+    }
+    void executeConnectAndSyncRemoteStation(station);
   };
 
   const handleDispatchRemoteJob = async (targetStation: RemoteCutStation) => {
@@ -3290,9 +3464,436 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     reviewNotes: reviewMeta?.reviewNotes,
   });
 
+  const computeSnapshotFingerprint = (data: RemoteWorkspaceSnapshotData): string => {
+    try {
+      return JSON.stringify({
+        projectName: data.projectName,
+        sourceType: data.sourceType,
+        boxSpec: data.boxSpec,
+        panels: data.panels.map((p) => ({
+          id: p.id,
+          x: Math.round(p.nestedX * 100),
+          y: Math.round(p.nestedY * 100),
+          w: Math.round(p.widthMm * 100),
+          h: Math.round(p.heightMm * 100),
+          s: p.sheetIndex ?? 0,
+          hd: Boolean(p.hidden),
+          lk: Boolean(p.locked),
+          pc: p.paths.length,
+          pt0: p.paths[0]?.points[0],
+        })),
+        texts: data.textElements.map((t) => ({
+          id: t.id,
+          t: t.text,
+          x: Math.round(t.x * 10),
+          y: Math.round(t.y * 10),
+          w: Math.round(t.widthMm * 10),
+          h: Math.round(t.heightMm * 10),
+          fs: t.fontStyle,
+          ff: t.fontFamily,
+          sw: t.strokeWeightMm,
+          fm: t.fillMode,
+          en: t.enabled,
+          sh: t.sheetIndex,
+        })),
+        arts: data.artworkElements.map((a) => ({
+          id: a.id,
+          x: Math.round(a.x * 10),
+          y: Math.round(a.y * 10),
+          w: Math.round(a.widthMm * 10),
+          h: Math.round(a.heightMm * 10),
+          en: a.enabled,
+          sh: a.sheetIndex,
+        })),
+        patternConfig: data.patternConfig,
+        sheetConfig: data.sheetConfig,
+        activeSheetIndex: data.activeSheetIndex,
+        material: {
+          id: data.material.id,
+          name: data.material.name,
+          t: data.material.thicknessMm,
+          k: data.material.kerfMm,
+        },
+        machine: {
+          id: data.machine.id,
+          name: data.machine.name,
+          w: data.machine.bedWidthMm,
+          h: data.machine.bedHeightMm,
+          p: data.machine.laserPowerWatts,
+          pp: data.machine.postProcessor,
+          sMax: data.machine.sMax,
+        },
+        layers: data.layers,
+        laserPresetMode: data.laserPresetMode,
+        startFrom: data.startFrom,
+        jobOrigin: data.jobOrigin,
+        alignmentConfig: data.alignmentConfig,
+      });
+    } catch {
+      return `${data.projectName}_${data.panels.length}_${Date.now()}`;
+    }
+  };
+
+  const currentWorkspaceSnapshot: RemoteWorkspaceSnapshotData = useMemo(
+    () => ({
+      projectName,
+      sourceType,
+      boxSpec,
+      panels,
+      textElements,
+      artworkElements,
+      patternConfig,
+      sheetConfig,
+      activeSheetIndex,
+      material,
+      machine,
+      layers,
+      laserPresetMode,
+      startFrom,
+      jobOrigin,
+      alignmentConfig,
+      webcamCalibration,
+    }),
+    [
+      projectName,
+      sourceType,
+      boxSpec,
+      panels,
+      textElements,
+      artworkElements,
+      patternConfig,
+      sheetConfig,
+      activeSheetIndex,
+      material,
+      machine,
+      layers,
+      laserPresetMode,
+      startFrom,
+      jobOrigin,
+      alignmentConfig,
+      webcamCalibration,
+    ]
+  );
+
+  const currentWorkspaceFingerprint = useMemo(
+    () => computeSnapshotFingerprint(currentWorkspaceSnapshot),
+    [currentWorkspaceSnapshot]
+  );
+
+  // Initialize baseline clean fingerprint once on mount
+  useEffect(() => {
+    setLastSavedFingerprint((prev) => (prev ? prev : currentWorkspaceFingerprint));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const hasUnsavedChanges =
+    Boolean(lastSavedFingerprint) && currentWorkspaceFingerprint !== lastSavedFingerprint;
+
+  const latestWorkspaceSnapshotRef = useRef(currentWorkspaceSnapshot);
+  latestWorkspaceSnapshotRef.current = currentWorkspaceSnapshot;
+  const latestFingerprintRef = useRef(currentWorkspaceFingerprint);
+  latestFingerprintRef.current = currentWorkspaceFingerprint;
+  const hasUnsavedChangesRef = useRef(hasUnsavedChanges);
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
+  const latestSheetCountRef = useRef(sheetCount);
+  latestSheetCountRef.current = sheetCount;
+
+  const applyFullWorkspaceSnapshotData = (data: RemoteWorkspaceSnapshotData) => {
+    if (data.projectName) setProjectName(data.projectName);
+    if (data.sourceType) setSourceType(data.sourceType);
+    if (data.boxSpec) setBoxSpec(data.boxSpec);
+    if (Array.isArray(data.panels)) setPanels(data.panels);
+    if (Array.isArray(data.textElements)) setTextElements(data.textElements);
+    if (Array.isArray(data.artworkElements)) setArtworkElements(data.artworkElements);
+    if (data.patternConfig) setPatternConfig(data.patternConfig);
+    if (data.sheetConfig) setSheetConfig(data.sheetConfig);
+    if (typeof data.activeSheetIndex === 'number') setActiveSheetIndex(data.activeSheetIndex);
+    if (data.material) setMaterial(data.material);
+    if (data.machine) setMachine(data.machine);
+    if (Array.isArray(data.layers) && data.layers.length > 0) setLayers(data.layers);
+    if (data.laserPresetMode) setLaserPresetMode(data.laserPresetMode);
+    if (data.startFrom) setStartFrom(data.startFrom);
+    if (data.jobOrigin) setJobOrigin(data.jobOrigin);
+    if (data.alignmentConfig) setAlignmentConfig(data.alignmentConfig);
+    if (data.webcamCalibration) setWebcamCalibration(data.webcamCalibration);
+  };
+
+  const createRecoveryBackup = (
+    reason: AutosaveRecoveryEntry['reason'],
+    silent = false
+  ): AutosaveRecoveryEntry => {
+    const snap = latestWorkspaceSnapshotRef.current;
+    const fp = latestFingerprintRef.current;
+    const entry: AutosaveRecoveryEntry = {
+      id: `as_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      savedAt: new Date().toISOString(),
+      reason,
+      projectName: snap.projectName || 'Projeto Laser',
+      panelCount: snap.panels.length,
+      sheetCount: latestSheetCountRef.current,
+      materialName: snap.material.name,
+      fingerprint: fp,
+      data: snap,
+    };
+    const updated = saveAutosaveRecoverySnapshot(entry);
+    setAutosaveHistory(updated);
+    setLastAutosaveAt(entry.savedAt);
+    setNextAutosaveSeconds(Math.round(AUTOSAVE_INTERVAL_MS / 1000));
+    if (!silent) {
+      notify(
+        reason === 'interval-10m'
+          ? `Backup automático salvo (${entry.projectName}) — proteção contra queda de energia.`
+          : `Backup de segurança criado para "${entry.projectName}".`
+      );
+    }
+    return entry;
+  };
+
+  // 1. Track dirty state for crash detection
+  useEffect(() => {
+    if (!lastSavedFingerprint) return;
+    markSessionDirtyState(hasUnsavedChanges, hasUnsavedChanges ? undefined : lastSavedFingerprint);
+  }, [hasUnsavedChanges, lastSavedFingerprint]);
+
+  // 2. Startup check: offer automatic recovery if previous session closed unexpectedly or had unsaved autosave
+  useEffect(() => {
+    const recovery = getPendingCrashRecovery();
+    if (recovery.shouldPrompt && recovery.latest) {
+      setAutosaveHistory(recovery.history);
+      setLastAutosaveAt(recovery.latest.savedAt);
+      setAutosaveCrashPrompt(true);
+      setAutosaveModalOpen(true);
+    }
+  }, []);
+
+  // 3. Automatic 10-minute rolling backup timer (protects against crashes & power loss)
+  useEffect(() => {
+    const intervalSec = Math.round(AUTOSAVE_INTERVAL_MS / 1000);
+    const timer = window.setInterval(() => {
+      setNextAutosaveSeconds((prev) => {
+        if (prev <= 1) {
+          createRecoveryBackup('interval-10m', !hasUnsavedChangesRef.current);
+          return intervalSec;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 4. Ask to save before closing browser tab & persist emergency backup on pagehide / hidden
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (hasUnsavedChangesRef.current) {
+        createRecoveryBackup('page-hide', true);
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    const onVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden' && hasUnsavedChangesRef.current) {
+        createRecoveryBackup('page-hide', true);
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', onVisibilityOrHide);
+    document.addEventListener('visibilitychange', onVisibilityOrHide);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onVisibilityOrHide);
+      document.removeEventListener('visibilitychange', onVisibilityOrHide);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 5. Live Bidirectional Remote Workspace Sync (Firestore remoteWorkspaces/{syncStationId})
+  const remoteActionExecutorsRef = useRef({
+    toggleFocusOn: async (powerPct?: number) => {
+      const p = powerPct ?? alignmentConfig.focusPowerPct;
+      setFocusRemainingSec(alignmentConfig.autoOffSeconds);
+      setFocusActive(true);
+      await grblController.toggleFocusAim(true, machine, p);
+    },
+    toggleFocusOff: async () => {
+      setFocusActive(false);
+      await grblController.toggleFocusAim(false, machine);
+    },
+    runFrame: async (action: RemoteLiveAction) => {
+      if (action.powerPct !== undefined || action.speedMmMin !== undefined || action.mode) {
+        handleChangeAlignmentConfig({
+          ...(action.powerPct !== undefined ? { focusPowerPct: action.powerPct } : {}),
+          ...(action.speedMmMin !== undefined ? { frameSpeedMmMin: action.speedMmMin } : {}),
+          ...(action.mode ? { frameMode: action.mode } : {}),
+          ...(action.withLaser !== undefined ? { frameWithLaser: action.withLaser } : {}),
+        });
+      }
+      await handleRunFrame(action.mode);
+    },
+    stopFrame: () => handleStopFrame(),
+    home: async () => {
+      await grblController.sendCommand('$H');
+    },
+  });
+  remoteActionExecutorsRef.current = {
+    toggleFocusOn: async (powerPct?: number) => {
+      const p = powerPct ?? alignmentConfig.focusPowerPct;
+      setFocusRemainingSec(alignmentConfig.autoOffSeconds);
+      setFocusActive(true);
+      await grblController.toggleFocusAim(true, machine, p);
+    },
+    toggleFocusOff: async () => {
+      setFocusActive(false);
+      await grblController.toggleFocusAim(false, machine);
+    },
+    runFrame: async (action: RemoteLiveAction) => {
+      if (action.powerPct !== undefined || action.speedMmMin !== undefined || action.mode) {
+        handleChangeAlignmentConfig({
+          ...(action.powerPct !== undefined ? { focusPowerPct: action.powerPct } : {}),
+          ...(action.speedMmMin !== undefined ? { frameSpeedMmMin: action.speedMmMin } : {}),
+          ...(action.mode ? { frameMode: action.mode } : {}),
+          ...(action.withLaser !== undefined ? { frameWithLaser: action.withLaser } : {}),
+        });
+      }
+      await handleRunFrame(action.mode);
+    },
+    stopFrame: () => handleStopFrame(),
+    home: async () => {
+      await grblController.sendCommand('$H');
+    },
+  };
+
+  const syncStationId =
+    activeRemoteStationId && activeRemoteStationId !== instanceId
+      ? activeRemoteStationId
+      : hostStationEnabled || machineState.connected
+        ? instanceId
+        : null;
+
+  // Incoming live listener (both Controller PC & Host PC receive real-time mutations from the other side)
+  useEffect(() => {
+    if (!user || !syncStationId) return;
+    const unsub = subscribeRemoteStationWorkspace(syncStationId, (docState) => {
+      if (!docState) return;
+
+      // Host PC: execute live remote hardware actions (Focus, Framing, Stop, Home)
+      if (syncStationId === instanceId && docState.pendingActionJson) {
+        try {
+          const action = JSON.parse(docState.pendingActionJson) as RemoteLiveAction;
+          if (
+            action?.id &&
+            action.requestedByInstanceId !== instanceId &&
+            action.id !== lastHandledRemoteActionIdRef.current
+          ) {
+            lastHandledRemoteActionIdRef.current = action.id;
+            void acknowledgeRemoteWorkspaceAction(instanceId, action.id).catch(() => {});
+            const exec = remoteActionExecutorsRef.current;
+            if (action.type === 'focus_on') {
+              void exec.toggleFocusOn(action.powerPct);
+              notify(`Comando remoto (${action.requestedByLabel}): Ponto de Foco ligado.`);
+            } else if (action.type === 'focus_off') {
+              void exec.toggleFocusOff();
+              notify(`Comando remoto (${action.requestedByLabel}): Ponto de Foco desligado.`);
+            } else if (action.type === 'frame_run') {
+              void exec.runFrame(action);
+              notify(`Comando remoto (${action.requestedByLabel}): Framing iniciado.`);
+            } else if (action.type === 'frame_stop') {
+              exec.stopFrame();
+              notify(`Comando remoto (${action.requestedByLabel}): Framing parado (M5).`);
+            } else if (action.type === 'home') {
+              void exec.home();
+              notify(`Comando remoto (${action.requestedByLabel}): Home ($H) iniciado.`);
+            }
+          }
+        } catch {
+          // ignore malformed action json
+        }
+      }
+
+      // Skip own echoes
+      if (docState.updatedByInstanceId === instanceId) {
+        lastSyncedRevisionRef.current = Math.max(lastSyncedRevisionRef.current, docState.revision);
+        return;
+      }
+
+      if (docState.revision <= lastSyncedRevisionRef.current) return;
+
+      try {
+        const parsed = JSON.parse(docState.workspaceJson) as RemoteWorkspaceSnapshotData;
+        if (!parsed || !Array.isArray(parsed.panels)) return;
+        const incomingFp = computeSnapshotFingerprint(parsed);
+        lastSyncedRevisionRef.current = docState.revision;
+        if (incomingFp === latestFingerprintRef.current) {
+          lastSyncedFingerprintRef.current = incomingFp;
+          return;
+        }
+        isApplyingRemoteSyncRef.current = true;
+        lastSyncedFingerprintRef.current = incomingFp;
+        applyFullWorkspaceSnapshotData(parsed);
+        setRemoteSyncLastBy(docState.updatedByLabel || 'PC Remoto');
+        setRemoteSyncLastAt(
+          new Date().toLocaleTimeString('pt-BR', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          })
+        );
+        window.setTimeout(() => {
+          isApplyingRemoteSyncRef.current = false;
+        }, 250);
+      } catch {
+        // ignore invalid json
+      }
+    });
+    return () => unsub();
+  }, [user, syncStationId, instanceId]);
+
+  // Outgoing live debounced push (1.1s debounce; zero echo loops & zero no-op writes)
+  useEffect(() => {
+    if (!user || !syncStationId) return;
+    if (isApplyingRemoteSyncRef.current) return;
+    if (currentWorkspaceFingerprint === lastSyncedFingerprintRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      if (isApplyingRemoteSyncRef.current) return;
+      const fp = latestFingerprintRef.current;
+      if (fp === lastSyncedFingerprintRef.current) return;
+      lastSyncedFingerprintRef.current = fp;
+      const nextRev = lastSyncedRevisionRef.current + 1;
+      lastSyncedRevisionRef.current = nextRev;
+      void upsertRemoteStationWorkspace({
+        stationId: syncStationId,
+        updatedByInstanceId: instanceId,
+        updatedByLabel: instanceLabel,
+        revision: nextRev,
+        data: latestWorkspaceSnapshotRef.current,
+      })
+        .then(() => {
+          setRemoteSyncLastBy(instanceLabel);
+          setRemoteSyncLastAt(
+            new Date().toLocaleTimeString('pt-BR', {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+            })
+          );
+        })
+        .catch(() => {});
+    }, 1100);
+
+    return () => window.clearTimeout(timer);
+  }, [user, syncStationId, instanceId, instanceLabel, currentWorkspaceFingerprint]);
+
+  const markWorkspaceClean = () => {
+    const fp = latestFingerprintRef.current;
+    setLastSavedFingerprint(fp);
+    markSessionDirtyState(false, fp);
+  };
+
   const handleSaveLocal = () => {
     const snap = buildCurrentSavedSnapshot('local');
     setLocalProjects(saveLocalProject(snap));
+    markWorkspaceClean();
     notify(`"${snap.name}" salvo localmente.`);
     void logUserActivity({
       category: 'project',
@@ -3310,6 +3911,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setProjectId(saved.id);
       const updated = await listCloudProjects();
       setCloudProjects(updated);
+      markWorkspaceClean();
       notify(`"${saved.name}" sincronizado na nuvem Firebase.`);
       void logUserActivity({
         category: 'project',
@@ -3471,7 +4073,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setViewportMode('2d');
   };
 
-  const handleLoadProject = (proj: SavedLaserProject) => {
+  const applyLoadedProject = (proj: SavedLaserProject) => {
     setProjectId(proj.id);
     setProjectName(proj.name);
     setSourceType(proj.sourceType);
@@ -3500,7 +4102,19 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setRawSvgSource(proj.svgSource);
     }
     setActiveSheetIndex(0);
+    window.setTimeout(() => markWorkspaceClean(), 50);
     notify(`Projeto "${proj.name}" carregado.`);
+  };
+
+  const handleLoadProject = (proj: SavedLaserProject) => {
+    if (hasUnsavedChanges) {
+      setUnsavedPrompt({
+        targetDescription: `Ao abrir o projeto "${proj.name}", as alterações não salvas do projeto atual serão substituídas.`,
+        onProceed: () => applyLoadedProject(proj),
+      });
+      return;
+    }
+    applyLoadedProject(proj);
   };
 
   const handleDeleteProject = async (proj: SavedLaserProject) => {
@@ -3905,7 +4519,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           ) : (
             <button
               type="button"
-              disabled={!machineState.connected || machineState.jobRunning}
+              disabled={(!machineState.connected && !activeRemoteStationId) || machineState.jobRunning}
               onClick={() => void handleRunFrame()}
               className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-200 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap disabled:opacity-40 transition-colors"
               title="Executar Framing Laser em baixa potência para conferir o posicionamento na chapa antes de gravar"
@@ -3956,6 +4570,42 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
         {/* Utility Controls */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Quick Save & 10-Min Crash-Recovery Autosave */}
+          <div className="flex items-center gap-0.5 p-0.5 rounded-md border border-hairline surface-panel">
+            <button
+              type="button"
+              onClick={() => {
+                handleSaveLocal();
+                if (user) void handleSaveCloud();
+              }}
+              className={`px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap ${
+                hasUnsavedChanges
+                  ? 'bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                  : 'text-emerald-300 hover:bg-emerald-500/15'
+              }`}
+              title={
+                hasUnsavedChanges
+                  ? 'Você tem alterações não salvas — clique para salvar agora (Ctrl+S)'
+                  : 'Projeto salvo — clique para salvar novamente (Ctrl+S)'
+              }
+            >
+              <Save className="w-3 h-3" />
+              <span>{hasUnsavedChanges ? 'Salvar*' : 'Salvo'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAutosaveCrashPrompt(false);
+                setAutosaveModalOpen(true);
+              }}
+              className="px-1.5 py-0.5 rounded text-[10px] font-mono text-muted hover:text-[var(--text-primary)] flex items-center gap-1 whitespace-nowrap"
+              title="Backup automático a cada 10 minutos (clique para ver/restaurar pontos de recuperação)"
+            >
+              <History className="w-3 h-3 text-emerald-400" />
+              <span>{Math.ceil(nextAutosaveSeconds / 60)}m</span>
+            </button>
+          </div>
+
           {/* Global Undo / Redo */}
           <div className="flex items-center gap-0.5 p-0.5 rounded-md border border-hairline surface-panel">
             <button
@@ -4070,6 +4720,49 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           </button>
         </div>
       </div>
+
+      {activeRemoteStationId && (() => {
+        const activeSt = remoteStations.find((s) => s.id === activeRemoteStationId);
+        return (
+          <div className="px-4 py-1.5 bg-cyan-500/12 border-b border-cyan-500/35 text-cyan-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <RefreshCw className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" style={{ animationDuration: '6s' }} />
+              <span className="font-semibold truncate">
+                Sincronização ao vivo com {activeSt?.stationName || 'PC Remoto'}
+              </span>
+              <span className="hidden md:inline text-cyan-200/75">
+                — Toda alteração feita aqui (peças, camadas, material, foco, framing) atualiza o PC remoto automaticamente.
+              </span>
+              {remoteSyncLastAt && (
+                <span className="font-mono text-[10px] text-cyan-300/80 shrink-0">
+                  Último sync: {remoteSyncLastAt} ({remoteSyncLastBy})
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setRemoteModalOpen(true)}
+                className="px-2 py-0.5 rounded border border-cyan-400/40 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-100 font-medium"
+              >
+                Painel Remoto
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveRemoteStationId(null);
+                  lastSyncedRevisionRef.current = 0;
+                  lastSyncedFingerprintRef.current = '';
+                  notify('Sincronização remota encerrada — trabalhando localmente.');
+                }}
+                className="px-2 py-0.5 rounded border border-hairline surface-panel text-muted hover:text-white"
+              >
+                Desconectar
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {userProfile?.accountStatus === 'suspended' && (
         <div className="px-4 py-2 bg-red-500/15 border-b border-red-500/30 text-red-200 text-xs flex items-center justify-between">
@@ -4815,12 +5508,69 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         onAssumeRemoteStation={handleAssumeRemoteStation}
         onDisconnectRemoteStation={() => {
           setActiveRemoteStationId(null);
+          lastSyncedRevisionRef.current = 0;
+          lastSyncedFingerprintRef.current = '';
           notify('Desvinculado do computador remoto.');
         }}
         onSendCurrentProjectToStation={handleDispatchRemoteJob}
         onSendRemoteJobCommand={handleSendRemoteJobCommand}
         projectName={projectName}
         gcodeLineCount={gcodeProgram.lines.length}
+      />
+
+      <UnsavedProjectPromptModal
+        open={Boolean(unsavedPrompt)}
+        projectName={projectName}
+        panelCount={panels.length}
+        sheetCount={sheetCount}
+        targetDescription={unsavedPrompt?.targetDescription ?? ''}
+        isSignedIn={Boolean(user)}
+        onSaveAndContinue={async (alsoCloud) => {
+          handleSaveLocal();
+          if (alsoCloud && user) {
+            await handleSaveCloud();
+          }
+          const proceed = unsavedPrompt?.onProceed;
+          setUnsavedPrompt(null);
+          if (proceed) await proceed();
+        }}
+        onDiscardAndContinue={() => {
+          const proceed = unsavedPrompt?.onProceed;
+          setUnsavedPrompt(null);
+          if (proceed) void proceed();
+        }}
+        onCancel={() => setUnsavedPrompt(null)}
+      />
+
+      <AutosaveRecoveryModal
+        open={autosaveModalOpen}
+        isCrashPrompt={autosaveCrashPrompt}
+        entries={autosaveHistory}
+        lastAutosaveAt={lastAutosaveAt}
+        nextAutosaveSeconds={nextAutosaveSeconds}
+        onRestoreEntry={(entry) => {
+          pushHistory();
+          applyFullWorkspaceSnapshotData(entry.data);
+          dismissPendingCrashRecovery(entry.fingerprint);
+          setLastSavedFingerprint(entry.fingerprint);
+          setAutosaveModalOpen(false);
+          setAutosaveCrashPrompt(false);
+          notify(`Backup "${entry.projectName}" restaurado com sucesso!`);
+        }}
+        onCreateManualBackupNow={() => {
+          createRecoveryBackup('manual-backup', false);
+        }}
+        onClearHistory={() => {
+          clearAllAutosaveHistory();
+          setAutosaveHistory([]);
+          setLastAutosaveAt(null);
+          notify('Histórico local de backups automáticos limpo.');
+        }}
+        onDismiss={() => {
+          dismissPendingCrashRecovery(latestFingerprintRef.current);
+          setAutosaveModalOpen(false);
+          setAutosaveCrashPrompt(false);
+        }}
       />
 
       {/* Floating PiP monitor when watching another computer on the same account */}

@@ -308,6 +308,31 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidRemoteStationWorkspace(data, stationId) {
+      return data.keys().hasAll([
+          'ownerId', 'stationId', 'updatedByInstanceId', 'updatedByLabel',
+          'revision', 'projectName', 'workspaceJson', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'stationId', 'updatedByInstanceId', 'updatedByLabel',
+          'revision', 'projectName', 'workspaceJson',
+          'pendingActionJson', 'lastHandledActionId',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && isValidId(data.stationId)
+        && data.stationId == stationId
+        && data.updatedByInstanceId is string && data.updatedByInstanceId.size() >= 4 && data.updatedByInstanceId.size() <= 80
+        && data.updatedByLabel is string && data.updatedByLabel.size() >= 1 && data.updatedByLabel.size() <= 80
+        && data.revision is number && data.revision >= 1 && data.revision <= 100000000
+        && data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 120
+        && data.workspaceJson is string && data.workspaceJson.size() >= 2 && data.workspaceJson.size() <= 650000
+        && (!('pendingActionJson' in data) || (data.pendingActionJson is string && data.pendingActionJson.size() <= 2000))
+        && (!('lastHandledActionId' in data) || (data.lastHandledActionId is string && data.lastHandledActionId.size() <= 80))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /projects/{projectId} {
       allow get: if isValidId(projectId) && ((isVerified() && existing().ownerId == request.auth.uid) || isAdmin());
       allow list: if (isVerified() && resource.data.ownerId == request.auth.uid) || isAdmin();
@@ -626,6 +651,37 @@ service cloud.firestore {
           'requireLoginToOpen', 'allowNewSignups', 'gateHeadline', 'gateMessage', 'updatedAt'
         ]);
       allow delete: if false;
+    }
+
+    // Live Bidirectional Remote Station Workspace Sync (owner-scoped real-time CAD/machine state)
+    match /remoteWorkspaces/{stationId} {
+      allow get: if isValidId(stationId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow list: if (isSignedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(stationId)
+        && isValidRemoteStationWorkspace(incoming(), stationId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(stationId)
+        && isValidRemoteStationWorkspace(incoming(), stationId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().stationId == existing().stationId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'updatedByInstanceId', 'updatedByLabel', 'revision',
+              'projectName', 'workspaceJson',
+              'pendingActionJson', 'lastHandledActionId', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(stationId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
     }
   }
 }
