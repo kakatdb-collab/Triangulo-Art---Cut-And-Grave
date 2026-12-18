@@ -2,6 +2,7 @@ import {
   CadPanel,
   CalibrationSpec,
   FitMode,
+  JointStyle,
   MachineProfile,
   MaterialPreset,
   ParametricBoxSpec,
@@ -17,13 +18,150 @@ export function getClearanceOffset(fitMode: FitMode): number {
   return 0.01; // glue
 }
 
+export function getEffectiveClearanceOffset(spec: ParametricBoxSpec): number {
+  if (typeof spec.fitStrength === 'number' && Number.isFinite(spec.fitStrength)) {
+    // -1.0 (Folgado) => +0.07mm clearance; 0 (Padrão) => 0.00mm; +1.0 (Mais Apertado) => -0.05mm interference
+    const s = Math.max(-1, Math.min(1, spec.fitStrength));
+    return s >= 0 ? -s * 0.05 : -s * 0.07;
+  }
+  return getClearanceOffset(spec.fitMode);
+}
+
+export function computeAutoFingerWidth(
+  widthMm: number,
+  depthMm: number,
+  heightMm: number,
+  thicknessMm: number
+): number {
+  const minDim = Math.min(widthMm, depthMm, heightMm);
+  const raw = Math.max(thicknessMm * 2.5, Math.min(26, minDim / 5.5));
+  return Math.max(6, Math.min(26, Math.round(raw)));
+}
+
+export function resolveEffectiveFingerWidth(
+  spec: ParametricBoxSpec,
+  thicknessMm: number
+): number {
+  if (spec.autoTabWidth) {
+    return computeAutoFingerWidth(spec.widthMm, spec.depthMm, spec.heightMm, thicknessMm);
+  }
+  return Math.max(4, Math.min(40, spec.fingerWidthMm || 12));
+}
+
 type EdgeMode = 'flat' | 'tabs-out' | 'tabs-in';
+
+interface TabInterval {
+  start: number;
+  end: number;
+}
 
 function computeFingerSegmentCount(len: number, fingerWidth: number): number {
   let count = Math.max(3, Math.floor(len / Math.max(4, fingerWidth)));
   if (count % 2 === 0) count -= 1;
   if (count < 3) count = 3;
   return count;
+}
+
+/**
+ * Computes exact tab intervals along an edge of length `len` for protruding `tabs-out` edges
+ * and matching mortise slots (supporting optional crossing exclusion zones for intersecting dividers).
+ */
+function computeEdgeTabIntervals(
+  len: number,
+  thickness: number,
+  fingerWidth: number,
+  avoidZones: Array<{ center: number; halfWidth: number }> = []
+): TabInterval[] {
+  if (len < thickness * 2.5) return [];
+  const count = computeFingerSegmentCount(len, fingerWidth);
+  const segLen = len / count;
+  const intervals: TabInterval[] = [];
+
+  for (let i = 1; i < count; i += 2) {
+    const start = i * segLen;
+    const end = (i + 1) * segLen;
+    const blocked = avoidZones.some(
+      (z) => end > z.center - z.halfWidth && start < z.center + z.halfWidth
+    );
+    if (!blocked) {
+      intervals.push({ start, end });
+    }
+  }
+  return intervals;
+}
+
+/**
+ * Emits a protruding male tab segment from `adjStart` to `adjEnd` along `(x0,y0) + along*(ux,uy) + depth*(nx,ny)`
+ * using the active JointStyle (fingers, flex-tabs with spring relief slits, chamfered lead-in, or t-slot).
+ */
+function appendProtrudingTabPoints(
+  pts: Point2D[],
+  x0: number,
+  y0: number,
+  ux: number,
+  uy: number,
+  nx: number,
+  ny: number,
+  adjStart: number,
+  adjEnd: number,
+  thickness: number,
+  jointStyle: JointStyle
+): void {
+  const pt = (along: number, out: number): Point2D => ({
+    x: x0 + ux * along + nx * out,
+    y: y0 + uy * along + ny * out,
+  });
+
+  const tabSpan = adjEnd - adjStart;
+
+  if (jointStyle === 'flex-tabs' && tabSpan >= Math.max(5.5, thickness * 1.7)) {
+    // Real laser-cuttable Flex Tab (two integral spring arms separated by narrow relief slits
+    // extending slightly into the panel shoulder, matching snap-fit press geometry!)
+    const slitW = Math.min(0.65, Math.max(0.38, tabSpan * 0.055));
+    const earW = Math.max(1.35, Math.min(tabSpan * 0.24, thickness * 0.88));
+    const coreW = tabSpan - 2 * earW - 2 * slitW;
+
+    if (coreW >= 1.2) {
+      const ch = Math.min(0.55, earW * 0.35, thickness * 0.22);
+      const slitBottom = -Math.min(thickness * 0.34, 1.35);
+      // Slight +0.06mm outward spring flare on outer tips for snug glue-free grip
+      const springFlare = 0.06;
+
+      pts.push(pt(adjStart, 0));
+      pts.push(pt(adjStart - springFlare, thickness - ch));
+      pts.push(pt(adjStart + ch, thickness));
+      pts.push(pt(adjStart + earW, thickness));
+      pts.push(pt(adjStart + earW, slitBottom));
+      pts.push(pt(adjStart + earW + slitW, slitBottom));
+      pts.push(pt(adjStart + earW + slitW, thickness));
+      pts.push(pt(adjEnd - earW - slitW, thickness));
+      pts.push(pt(adjEnd - earW - slitW, slitBottom));
+      pts.push(pt(adjEnd - earW, slitBottom));
+      pts.push(pt(adjEnd - earW, thickness));
+      pts.push(pt(adjEnd - ch, thickness));
+      pts.push(pt(adjEnd + springFlare, thickness - ch));
+      pts.push(pt(adjEnd, 0));
+      return;
+    }
+  }
+
+  if (jointStyle === 'chamfered' && tabSpan >= 4) {
+    // 45° lead-in chamfered tab tips for rapid splinter-free assembly
+    const ch = Math.min(0.95, thickness * 0.32, tabSpan * 0.22);
+    pts.push(pt(adjStart, 0));
+    pts.push(pt(adjStart, thickness - ch));
+    pts.push(pt(adjStart + ch, thickness));
+    pts.push(pt(adjEnd - ch, thickness));
+    pts.push(pt(adjEnd, thickness - ch));
+    pts.push(pt(adjEnd, 0));
+    return;
+  }
+
+  // Standard rectangular finger tab (also used by t-slot for shear alignment)
+  pts.push(pt(adjStart, 0));
+  pts.push(pt(adjStart, thickness));
+  pts.push(pt(adjEnd, thickness));
+  pts.push(pt(adjEnd, 0));
 }
 
 /**
@@ -38,7 +176,10 @@ function buildFingerEdge(
   thickness: number,
   fingerWidth: number,
   mode: EdgeMode,
-  kerfAdj: number
+  kerfAdj: number,
+  jointStyle: JointStyle = 'fingers',
+  allowTSlot = false,
+  avoidZones: Array<{ center: number; halfWidth: number }> = []
 ): Point2D[] {
   if (mode === 'flat') {
     return [{ x: x1, y: y1 }];
@@ -57,38 +198,102 @@ function buildFingerEdge(
   const nx = uy;
   const ny = -ux;
 
+  const pt = (along: number, out: number): Point2D => ({
+    x: x0 + ux * along + nx * out,
+    y: y0 + uy * along + ny * out,
+  });
+
   // Keep odd number of segments >= 3 so corners are symmetric
   const count = computeFingerSegmentCount(len, fingerWidth);
   const segLen = len / count;
   const pts: Point2D[] = [];
 
-  for (let i = 0; i < count; i++) {
-    const isTab = mode === 'tabs-out' ? i % 2 === 1 : i % 2 === 0;
-    const tStart = i * segLen;
-    const tEnd = (i + 1) * segLen;
+  if (mode === 'tabs-out') {
+    const halfComp = kerfAdj * 0.5;
+    for (let i = 0; i < count; i++) {
+      const isTab = i % 2 === 1;
+      const tStart = i * segLen;
+      const tEnd = (i + 1) * segLen;
+      const blocked =
+        isTab &&
+        avoidZones.some((z) => tEnd > z.center - z.halfWidth && tStart < z.center + z.halfWidth);
 
-    // Kerf compensation: tabs grow slightly wider, slots shrink slightly narrower
-    const halfComp = mode === 'tabs-out' ? kerfAdj * 0.5 : -kerfAdj * 0.5;
-    const adjStart = i === 0 ? 0 : tStart - (isTab ? halfComp : -halfComp);
-    const adjEnd = i === count - 1 ? len : tEnd + (isTab ? halfComp : -halfComp);
-
-    const depth = mode === 'tabs-out' ? (isTab ? thickness : 0) : isTab ? 0 : -thickness;
-
-    const pA: Point2D = {
-      x: x0 + ux * adjStart + nx * depth,
-      y: y0 + uy * adjStart + ny * depth,
-    };
-    const pB: Point2D = {
-      x: x0 + ux * adjEnd + nx * depth,
-      y: y0 + uy * adjEnd + ny * depth,
-    };
-
-    if (i === 0 && Math.abs(depth) > 0.001) {
-      pts.push(pA);
-    } else if (i > 0) {
-      pts.push(pA);
+      if (isTab && !blocked) {
+        const adjStart = Math.max(0.1, tStart - halfComp);
+        const adjEnd = Math.min(len - 0.1, tEnd + halfComp);
+        appendProtrudingTabPoints(
+          pts,
+          x0,
+          y0,
+          ux,
+          uy,
+          nx,
+          ny,
+          adjStart,
+          adjEnd,
+          thickness,
+          jointStyle
+        );
+      } else {
+        if (i > 0) pts.push(pt(tStart, 0));
+        pts.push(pt(tEnd, 0));
+      }
     }
-    pts.push(pB);
+  } else {
+    // mode === 'tabs-in'
+    const midIdx = Math.floor(count / 2);
+    const canCutTSlot =
+      jointStyle === 't-slot' &&
+      allowTSlot &&
+      len >= 28 &&
+      thickness >= 2.2 &&
+      segLen >= 7.2 &&
+      midIdx % 2 === 0;
+
+    for (let i = 0; i < count; i++) {
+      const isTooth = i % 2 === 0;
+      const tStart = i * segLen;
+      const tEnd = (i + 1) * segLen;
+      const halfComp = -kerfAdj * 0.5;
+      const adjStart = i === 0 ? 0 : tStart - (isTooth ? halfComp : -halfComp);
+      const adjEnd = i === count - 1 ? len : tEnd + (isTooth ? halfComp : -halfComp);
+      const depth = isTooth ? 0 : -thickness;
+
+      if (isTooth && canCutTSlot && i === midIdx) {
+        // Captive M3 T-slot nut pocket centered in the middle flat tooth
+        const center = (adjStart + adjEnd) / 2;
+        const stemHalf = 1.55; // 3.1mm M3 bolt clearance
+        const nutHalf = 2.8; // 5.6mm M3 hex nut flat-to-flat
+        const neckDepth = Math.max(2.6, thickness * 0.9);
+        const nutThick = 2.5;
+        const tailDepth = 1.8;
+
+        pts.push(pt(adjStart, 0));
+        pts.push(pt(center - stemHalf, 0));
+        pts.push(pt(center - stemHalf, -neckDepth));
+        pts.push(pt(center - nutHalf, -neckDepth));
+        pts.push(pt(center - nutHalf, -(neckDepth + nutThick)));
+        pts.push(pt(center - stemHalf, -(neckDepth + nutThick)));
+        pts.push(pt(center - stemHalf, -(neckDepth + nutThick + tailDepth)));
+        pts.push(pt(center + stemHalf, -(neckDepth + nutThick + tailDepth)));
+        pts.push(pt(center + stemHalf, -(neckDepth + nutThick)));
+        pts.push(pt(center + nutHalf, -(neckDepth + nutThick)));
+        pts.push(pt(center + nutHalf, -neckDepth));
+        pts.push(pt(center + stemHalf, -neckDepth));
+        pts.push(pt(center + stemHalf, 0));
+        pts.push(pt(adjEnd, 0));
+        continue;
+      }
+
+      const pA = pt(adjStart, depth);
+      const pB = pt(adjEnd, depth);
+      if (i === 0 && Math.abs(depth) > 0.001) {
+        pts.push(pA);
+      } else if (i > 0) {
+        pts.push(pA);
+      }
+      pts.push(pB);
+    }
   }
 
   // Ensure exact terminal corner
@@ -99,20 +304,29 @@ function buildFingerEdge(
   return pts;
 }
 
+interface HalfLapNotchSpec {
+  centerAlong: number; // Distance along directed edge from (x0,y0)
+  widthMm: number;
+  depthMm: number;
+}
+
 interface EdgeSpec {
   mode: EdgeMode;
   insetStart?: number; // Flat corner margin at edge start before finger joints begin
   insetEnd?: number; // Flat corner margin at edge end after finger joints finish
+  allowTSlot?: boolean;
   /**
-   * Stepped front latch cradle notch for hinged lids:
-   * - Outer notch drops by `lidThicknessMm` so the lid's front latch tab sits 100% flush and rests on both solid shoulders
-   * - Center thumb scoop dips an extra `scoopDepthMm` between the shoulders so a finger can lift the lid effortlessly
+   * Stepped front latch cradle notch for hinged lids
    */
   latchCradle?: {
     widthMm: number;
     lidThicknessMm: number;
     scoopDepthMm: number;
   };
+  /**
+   * Integrated half-lap crossing notches for interlocking internal dividers (zero duplicate cut overlaps)
+   */
+  halfLapNotches?: HalfLapNotchSpec[];
 }
 
 function buildDetailedEdge(
@@ -123,7 +337,8 @@ function buildDetailedEdge(
   thickness: number,
   fingerWidth: number,
   spec: EdgeSpec,
-  kerfAdj: number
+  kerfAdj: number,
+  jointStyle: JointStyle = 'fingers'
 ): Point2D[] {
   const dx = x1 - x0;
   const dy = y1 - y0;
@@ -136,7 +351,30 @@ function buildDetailedEdge(
   const nx = uy;
   const ny = -ux;
 
+  const ptInward = (along: number, inward: number): Point2D => ({
+    x: x0 + ux * along - nx * inward,
+    y: y0 + uy * along - ny * inward,
+  });
+
   if (spec.mode === 'flat') {
+    if (spec.halfLapNotches && spec.halfLapNotches.length > 0) {
+      const sorted = spec.halfLapNotches
+        .slice()
+        .sort((a, b) => a.centerAlong - b.centerAlong);
+      const out: Point2D[] = [];
+      for (const n of sorted) {
+        const a = Math.max(0.5, n.centerAlong - n.widthMm / 2);
+        const b = Math.min(len - 0.5, n.centerAlong + n.widthMm / 2);
+        if (b <= a + 0.2) continue;
+        out.push(ptInward(a, 0));
+        out.push(ptInward(a, n.depthMm));
+        out.push(ptInward(b, n.depthMm));
+        out.push(ptInward(b, 0));
+      }
+      out.push({ x: x1, y: y1 });
+      return out;
+    }
+
     if (spec.latchCradle && len > spec.latchCradle.widthMm + 8) {
       const nw = spec.latchCradle.widthMm;
       const lt = spec.latchCradle.lidThicknessMm;
@@ -147,30 +385,25 @@ function buildDetailedEdge(
       const bevel = Math.min(1.6, Math.max(0.8, scoop * 0.65));
       const innerSpan = nw - 2 * shoulderW;
 
-      const pt = (along: number, inward: number): Point2D => ({
-        x: x0 + ux * along - nx * inward,
-        y: y0 + uy * along - ny * inward,
-      });
-
       if (innerSpan > bevel * 2 + 2.5 && scoop >= 0.8) {
         return [
-          pt(a, 0),
-          pt(a, lt),
-          pt(a + shoulderW, lt),
-          pt(a + shoulderW + bevel, lt + scoop),
-          pt(b - shoulderW - bevel, lt + scoop),
-          pt(b - shoulderW, lt),
-          pt(b, lt),
-          pt(b, 0),
+          ptInward(a, 0),
+          ptInward(a, lt),
+          ptInward(a + shoulderW, lt),
+          ptInward(a + shoulderW + bevel, lt + scoop),
+          ptInward(b - shoulderW - bevel, lt + scoop),
+          ptInward(b - shoulderW, lt),
+          ptInward(b, lt),
+          ptInward(b, 0),
           { x: x1, y: y1 },
         ];
       }
 
       return [
-        pt(a, 0),
-        pt(a, lt),
-        pt(b, lt),
-        pt(b, 0),
+        ptInward(a, 0),
+        ptInward(a, lt),
+        ptInward(b, lt),
+        ptInward(b, 0),
         { x: x1, y: y1 },
       ];
     }
@@ -190,11 +423,96 @@ function buildDetailedEdge(
   const ex = x1 - ux * insetEnd;
   const ey = y1 - uy * insetEnd;
 
+  // If this tabs-out edge ALSO carries half-lap crossing notches (e.g., bottom of Divisória Y),
+  // interleave non-colliding finger tabs AND crossing notches monotonically in a single clean closed contour!
+  if (spec.mode === 'tabs-out' && spec.halfLapNotches && spec.halfLapNotches.length > 0) {
+    const notches = spec.halfLapNotches
+      .map((n) => ({
+        center: n.centerAlong - insetStart,
+        width: n.widthMm,
+        depth: n.depthMm,
+      }))
+      .filter((n) => n.center > 1 && n.center < innerLen - 1)
+      .sort((a, b) => a.center - b.center);
+
+    const avoidZones = notches.map((n) => ({
+      center: n.center,
+      halfWidth: n.width * 0.5 + 1.2,
+    }));
+
+    const tabIntervals = computeEdgeTabIntervals(innerLen, thickness, fingerWidth, avoidZones);
+
+    type EdgeFeature =
+      | { kind: 'tab'; start: number; end: number }
+      | { kind: 'notch'; start: number; end: number; depth: number };
+
+    const halfComp = kerfAdj * 0.5;
+    const features: EdgeFeature[] = [
+      ...tabIntervals.map((iv) => ({
+        kind: 'tab' as const,
+        start: Math.max(0.1, iv.start - halfComp),
+        end: Math.min(innerLen - 0.1, iv.end + halfComp),
+      })),
+      ...notches.map((n) => ({
+        kind: 'notch' as const,
+        start: Math.max(0.2, n.center - n.width / 2),
+        end: Math.min(innerLen - 0.2, n.center + n.width / 2),
+        depth: n.depth,
+      })),
+    ].sort((a, b) => a.start - b.start);
+
+    const pts: Point2D[] = [];
+    if (insetStart > 0.001) {
+      pts.push({ x: sx, y: sy });
+    }
+    for (const f of features) {
+      if (f.kind === 'tab') {
+        appendProtrudingTabPoints(
+          pts,
+          sx,
+          sy,
+          ux,
+          uy,
+          nx,
+          ny,
+          f.start,
+          f.end,
+          thickness,
+          jointStyle
+        );
+      } else {
+        const pIn = (along: number, inward: number): Point2D => ({
+          x: sx + ux * along - nx * inward,
+          y: sy + uy * along - ny * inward,
+        });
+        pts.push(pIn(f.start, 0));
+        pts.push(pIn(f.start, f.depth));
+        pts.push(pIn(f.end, f.depth));
+        pts.push(pIn(f.end, 0));
+      }
+    }
+    pts.push({ x: x1, y: y1 });
+    return pts;
+  }
+
   const pts: Point2D[] = [];
   if (insetStart > 0.001) {
     pts.push({ x: sx, y: sy });
   }
-  pts.push(...buildFingerEdge(sx, sy, ex, ey, thickness, fingerWidth, spec.mode, kerfAdj));
+  pts.push(
+    ...buildFingerEdge(
+      sx,
+      sy,
+      ex,
+      ey,
+      thickness,
+      fingerWidth,
+      spec.mode,
+      kerfAdj,
+      jointStyle,
+      Boolean(spec.allowTSlot)
+    )
+  );
   if (insetEnd > 0.001) {
     pts.push({ x: x1, y: y1 });
   }
@@ -216,7 +534,8 @@ function buildPanelOutline(
     bottom: EdgeMode | EdgeSpec;
     left: EdgeMode | EdgeSpec;
   },
-  kerfAdj: number
+  kerfAdj: number,
+  jointStyle: JointStyle = 'fingers'
 ): Point2D[] {
   const top = normalizeEdgeSpec(edges.top);
   const right = normalizeEdgeSpec(edges.right);
@@ -228,10 +547,10 @@ function buildPanelOutline(
   const oy = top.mode === 'tabs-out' ? t : 0;
 
   const pts: Point2D[] = [{ x: ox, y: oy }];
-  pts.push(...buildDetailedEdge(ox, oy, ox + w, oy, t, fingerW, top, kerfAdj));
-  pts.push(...buildDetailedEdge(ox + w, oy, ox + w, oy + h, t, fingerW, right, kerfAdj));
-  pts.push(...buildDetailedEdge(ox + w, oy + h, ox, oy + h, t, fingerW, bottom, kerfAdj));
-  pts.push(...buildDetailedEdge(ox, oy + h, ox, oy, t, fingerW, left, kerfAdj));
+  pts.push(...buildDetailedEdge(ox, oy, ox + w, oy, t, fingerW, top, kerfAdj, jointStyle));
+  pts.push(...buildDetailedEdge(ox + w, oy, ox + w, oy + h, t, fingerW, right, kerfAdj, jointStyle));
+  pts.push(...buildDetailedEdge(ox + w, oy + h, ox, oy + h, t, fingerW, bottom, kerfAdj, jointStyle));
+  pts.push(...buildDetailedEdge(ox, oy + h, ox, oy, t, fingerW, left, kerfAdj, jointStyle));
 
   return normalizeToOrigin(cleanClosedPolygon(pts));
 }
@@ -454,7 +773,8 @@ function buildHingedSideWall(
   fw: number,
   backTopInset: number,
   kerfAdj: number,
-  rEar: number
+  rEar: number,
+  jointStyle: JointStyle
 ): {
   points: Point2D[];
   rawBounds: { minX: number; maxX: number; minY: number; maxY: number };
@@ -469,18 +789,38 @@ function buildHingedSideWall(
   const rawPts: Point2D[] = [];
 
   if (side === 'left') {
-    // panel-left (rotY = -PI/2): x=0 is Back (-Z), x=D is Front (+Z), y=0 is Top (Y=H), y=H is Bottom (Y=0)
     const pTop: Point2D = { x: cx + dxTop, y: 0 };
     const pBack: Point2D = { x: 0, y: cy + dyBack };
 
     rawPts.push(pTop);
     rawPts.push({ x: D, y: 0 });
-    // Front edge (+Z): full height H matches Front wall
-    rawPts.push(...buildDetailedEdge(D, 0, D, H, t, fw, { mode: 'tabs-in', insetStart: 0, insetEnd: 0 }, kerfAdj));
-    // Bottom edge: interlocks with Bottom
-    rawPts.push(...buildDetailedEdge(D, H, 0, H, t, fw, { mode: 'tabs-in', insetStart: t, insetEnd: t }, kerfAdj));
+    rawPts.push(
+      ...buildDetailedEdge(
+        D,
+        0,
+        D,
+        H,
+        t,
+        fw,
+        { mode: 'tabs-in', insetStart: 0, insetEnd: 0, allowTSlot: true },
+        kerfAdj,
+        jointStyle
+      )
+    );
+    rawPts.push(
+      ...buildDetailedEdge(
+        D,
+        H,
+        0,
+        H,
+        t,
+        fw,
+        { mode: 'tabs-in', insetStart: t, insetEnd: t, allowTSlot: true },
+        kerfAdj,
+        jointStyle
+      )
+    );
 
-    // Back edge (-Z) going UP from (0, H) to (0, 0), trimmed smoothly where the hinge ear starts
     const backEdge = buildDetailedEdge(
       0,
       H,
@@ -488,8 +828,9 @@ function buildHingedSideWall(
       0,
       t,
       fw,
-      { mode: 'tabs-in', insetStart: 0, insetEnd: backTopInset },
-      kerfAdj
+      { mode: 'tabs-in', insetStart: 0, insetEnd: backTopInset, allowTSlot: true },
+      kerfAdj,
+      jointStyle
     );
     const keptBack = backEdge.filter((p) => p.y > pBack.y + 0.05);
     rawPts.push(...keptBack);
@@ -499,7 +840,6 @@ function buildHingedSideWall(
     }
     rawPts.push(pBack);
 
-    // Clockwise circular hinge ear arc from pBack over top-rear corner to pTop
     const aStart = Math.atan2(pBack.y - cy, pBack.x - cx);
     let aEnd = Math.atan2(pTop.y - cy, pTop.x - cx);
     if (aEnd <= aStart) aEnd += Math.PI * 2;
@@ -511,14 +851,12 @@ function buildHingedSideWall(
       });
     }
   } else {
-    // panel-right (rotY = +PI/2): x=0 is Front (+Z), x=D is Back (-Z), y=0 is Top (Y=H), y=H is Bottom (Y=0)
     const pTop: Point2D = { x: cx - dxTop, y: 0 };
     const pBack: Point2D = { x: D, y: cy + dyBack };
 
     rawPts.push({ x: 0, y: 0 });
     rawPts.push(pTop);
 
-    // Clockwise circular hinge ear arc from pTop over top-rear corner to pBack
     let aStart = Math.atan2(pTop.y - cy, pTop.x - cx);
     let aEnd = Math.atan2(pBack.y - cy, pBack.x - cx);
     if (aStart < 0) aStart += Math.PI * 2;
@@ -531,7 +869,6 @@ function buildHingedSideWall(
       });
     }
 
-    // Back edge (-Z) going DOWN from (D, 0) to (D, H), starting cleanly below the hinge ear
     const backEdge = buildDetailedEdge(
       D,
       0,
@@ -539,8 +876,9 @@ function buildHingedSideWall(
       H,
       t,
       fw,
-      { mode: 'tabs-in', insetStart: backTopInset, insetEnd: 0 },
-      kerfAdj
+      { mode: 'tabs-in', insetStart: backTopInset, insetEnd: 0, allowTSlot: true },
+      kerfAdj,
+      jointStyle
     );
     const keptBack = backEdge.filter((p) => p.y > pBack.y + 0.05);
     const firstKept = keptBack[0];
@@ -549,10 +887,32 @@ function buildHingedSideWall(
     }
     rawPts.push(...keptBack);
 
-    // Bottom edge
-    rawPts.push(...buildDetailedEdge(D, H, 0, H, t, fw, { mode: 'tabs-in', insetStart: t, insetEnd: t }, kerfAdj));
-    // Front edge (+Z): full height H matches Front wall
-    rawPts.push(...buildDetailedEdge(0, H, 0, 0, t, fw, { mode: 'tabs-in', insetStart: 0, insetEnd: 0 }, kerfAdj));
+    rawPts.push(
+      ...buildDetailedEdge(
+        D,
+        H,
+        0,
+        H,
+        t,
+        fw,
+        { mode: 'tabs-in', insetStart: t, insetEnd: t, allowTSlot: true },
+        kerfAdj,
+        jointStyle
+      )
+    );
+    rawPts.push(
+      ...buildDetailedEdge(
+        0,
+        H,
+        0,
+        0,
+        t,
+        fw,
+        { mode: 'tabs-in', insetStart: 0, insetEnd: 0, allowTSlot: true },
+        kerfAdj,
+        jointStyle
+      )
+    );
   }
 
   const cleaned = cleanClosedPolygon(rawPts);
@@ -579,8 +939,6 @@ function buildHingedLidOutline(
   latchW: number,
   chamfer: number
 ): Point2D[] {
-  // 2D y=0 maps to Rear (-Z, hinge axis), 2D y=D maps to Front (+Z, chamfered latch tab)
-  // Left & Right rear hinge pins protrude outward by t (x=0..t and x=W-t..W) to lock into side-wall hinge holes
   const bodyD = Math.max(t * 2, D - t);
   const pinLen = t;
   const tabLeft = (W - latchW) / 2;
@@ -588,20 +946,20 @@ function buildHingedLidOutline(
   const ch = Math.min(chamfer, t * 0.8, latchW * 0.25);
 
   const pts: Point2D[] = [
-    { x: 0, y: 0 }, // Rear-left outer corner of Left Hinge Pin
-    { x: W, y: 0 }, // Rear-right outer corner of Right Hinge Pin
-    { x: W, y: pinLen }, // Front-right outer corner of Right Hinge Pin
-    { x: W - t, y: pinLen }, // Step into main lid body right edge
-    { x: W - t, y: bodyD }, // Front-right corner of main lid body (meets Front wall inner face)
-    { x: tabRight, y: bodyD }, // Right root of front latch tab
-    { x: tabRight, y: D - ch }, // Right side of front latch tab before 45° chamfer
-    { x: tabRight - ch, y: D }, // Front-right chamfered tip (flush with Front outer face)
-    { x: tabLeft + ch, y: D }, // Front-left chamfered tip
-    { x: tabLeft, y: D - ch }, // Left side of front latch tab after 45° chamfer
-    { x: tabLeft, y: bodyD }, // Left root of front latch tab
-    { x: t, y: bodyD }, // Front-left corner of main lid body
-    { x: t, y: pinLen }, // Step out to Left Hinge Pin
-    { x: 0, y: pinLen }, // Front-left outer corner of Left Hinge Pin
+    { x: 0, y: 0 },
+    { x: W, y: 0 },
+    { x: W, y: pinLen },
+    { x: W - t, y: pinLen },
+    { x: W - t, y: bodyD },
+    { x: tabRight, y: bodyD },
+    { x: tabRight, y: D - ch },
+    { x: tabRight - ch, y: D },
+    { x: tabLeft + ch, y: D },
+    { x: tabLeft, y: D - ch },
+    { x: tabLeft, y: bodyD },
+    { x: t, y: bodyD },
+    { x: t, y: pinLen },
+    { x: 0, y: pinLen },
     { x: 0, y: 0 },
   ];
 
@@ -609,7 +967,6 @@ function buildHingedLidOutline(
 }
 
 function buildSlidingLidOutline(lidW: number, lidD: number, leadChamfer: number): Point2D[] {
-  // 2D y=0 is Rear leading edge (chamfered for effortless insertion into the captive double-rail channel)
   const ch = Math.min(leadChamfer, lidW * 0.12, lidD * 0.12);
   const pts: Point2D[] = [
     { x: ch, y: 0 },
@@ -629,33 +986,92 @@ export function generateParametricBoxPanels(
   machine: MachineProfile,
   sheetConfig: SheetConfig = DEFAULT_SHEET_CONFIG
 ): CadPanel[] {
-  const W = Math.max(30, Math.min(420, spec.widthMm));
-  const D = Math.max(30, Math.min(420, spec.depthMm));
   const t = Math.max(1, Math.min(18, material.thicknessMm));
-  const minH = spec.lidType === 'sliding' ? Math.max(20, Math.ceil(t * 4.5)) : 20;
-  const H = Math.max(minH, Math.min(280, spec.heightMm));
-  const fw = Math.max(4, Math.min(35, spec.fingerWidthMm));
-
-  const clearance = getClearanceOffset(spec.fitMode);
-  const kerfAdj = spec.kerfCompensation ? material.kerfMm - clearance : 0;
-
+  const isInternalDims = spec.dimensionMode === 'internal';
   const hasClosedTop = spec.lidType === 'finger';
   const hasSlidingLid = spec.lidType === 'sliding';
   const hasHingedLid = spec.lidType === 'hinged';
 
-  // Exact wall heights for 100% flush laser-cut mechanical assembly:
-  // - open & finger: all 4 walls reach full outer height H
-  // - hinged: Front reaches full H (with stepped latch support cradle notch), Back stops at H - t (hinge clearance)
-  // - sliding: Front stops at H - 2*t (supports sliding lid underside cleanly), Back & Sides reach full H (captive C-channel)
+  const rawW = isInternalDims ? spec.widthMm + 2 * t : spec.widthMm;
+  const rawD = isInternalDims ? spec.depthMm + 2 * t : spec.depthMm;
+  const topThicknessExtra =
+    spec.lidType === 'open' ? t : hasSlidingLid ? 3 * t : 2 * t;
+  const rawH = isInternalDims ? spec.heightMm + topThicknessExtra : spec.heightMm;
+
+  const W = Math.max(30, Math.min(1200, rawW));
+  const D = Math.max(30, Math.min(1200, rawD));
+  const minH = hasSlidingLid ? Math.max(20, Math.ceil(t * 4.5)) : 20;
+  const H = Math.max(minH, Math.min(600, rawH));
+
+  const jointStyle: JointStyle = spec.jointStyle ?? 'fingers';
+  const fw = resolveEffectiveFingerWidth({ ...spec, widthMm: W, depthMm: D, heightMm: H }, t);
+
+  const clearance = getEffectiveClearanceOffset(spec);
+  const kerfAdj = spec.kerfCompensation ? material.kerfMm - clearance : 0;
+
+  // Exact wall heights for 100% flush laser-cut mechanical assembly
   const frontHeight = hasSlidingLid ? Math.max(10, H - 2 * t) : H;
   const backHeight = hasHingedLid ? Math.max(12, H - t) : H;
   const sideHeight = H;
 
-  // Shared hinged lid latch width (Front cradle matches Lid front chamfered latch tab)
   const hingedLatchW = Math.min(32, Math.max(14, (W - 2 * t) * 0.25));
-  // Real rotational clearance for a t×t square wooden hinge pin rotating 93° inside a round laser-cut hole
   const hingeHoleRadius = Number(((t * Math.SQRT2 + 0.32) / 2).toFixed(3));
   const hingeEarRadius = Number((hingeHoleRadius + Math.max(2.2, t * 0.78)).toFixed(3));
+
+  const divX = Math.max(0, Math.min(8, Math.floor(spec.dividersX || 0)));
+  const divY = Math.max(0, Math.min(8, Math.floor(spec.dividersY || 0)));
+  const enableDividerJoints = spec.dividerJoints !== false;
+  const slotThickness = Math.max(0.5, t - kerfAdj);
+
+  // Precompute divider geometry & tab intervals so floor, walls, and dividers match 100.000%
+  const dividerClearTop = hasSlidingLid
+    ? Math.max(10, H - 3 * t)
+    : hasClosedTop
+      ? Math.max(10, H - t)
+      : Math.min(frontHeight, backHeight);
+  const innerH = Math.max(10, dividerClearTop - t);
+  const innerD = Math.max(12, D - 2 * t);
+  const innerW = Math.max(12, W - 2 * t);
+
+  // Crossing coordinates along innerD (0..innerD) and innerW (0..innerW)
+  const divXLocalInInnerW: number[] = [];
+  for (let i = 1; i <= divX; i++) {
+    divXLocalInInnerW.push((W / (divX + 1)) * i - t);
+  }
+  const divYLocalInInnerD: number[] = [];
+  for (let j = 1; j <= divY; j++) {
+    divYLocalInInnerD.push((D / (divY + 1)) * j - t);
+  }
+
+  const divXBottomAvoid = divYLocalInInnerD.map((c) => ({
+    center: c,
+    halfWidth: slotThickness * 0.5 + 1.2,
+  }));
+  const divYBottomAvoid = divXLocalInInnerW.map((c) => ({
+    center: c,
+    halfWidth: slotThickness * 0.5 + 1.2,
+  }));
+
+  // Exact tab intervals used on both the divider edges AND the mating mortise slots
+  const divXBottomTabs = enableDividerJoints
+    ? computeEdgeTabIntervals(innerD, t, fw, divXBottomAvoid)
+    : [];
+  const divYBottomTabs = enableDividerJoints
+    ? computeEdgeTabIntervals(innerW, t, fw, divYBottomAvoid)
+    : [];
+  const divVertTabs = enableDividerJoints
+    ? computeEdgeTabIntervals(innerH, t, fw)
+    : [];
+
+  // Helper to check if an edge of length `edgeLen` receives a centered M3 T-slot screw hole
+  const hasTSlotScrewHole = (edgeLen: number) => {
+    if (jointStyle !== 't-slot' || edgeLen < 28 || t < 2.2) return false;
+    const cnt = computeFingerSegmentCount(edgeLen, fw);
+    const segLen = edgeLen / cnt;
+    const mid = Math.floor(cnt / 2);
+    return segLen >= 7.2 && mid % 2 === 0;
+  };
+  const m3HoleR = 1.6; // Ø3.2mm clearance hole for M3 bolt
 
   const panels: CadPanel[] = [];
 
@@ -666,27 +1082,44 @@ export function generateParametricBoxPanels(
     t,
     fw,
     { top: 'tabs-out', right: 'tabs-out', bottom: 'tabs-out', left: 'tabs-out' },
-    kerfAdj
+    kerfAdj,
+    jointStyle
   );
   const bSize = getBounds(bottomPts);
   const bottomPaths: VectorPath[] = [
     { id: 'bottom-cut', layerId: 'layer-cut', role: 'cut', closed: true, points: bottomPts },
   ];
 
-  // Add divider slots on bottom panel
-  const divX = Math.max(0, Math.min(5, Math.floor(spec.dividersX)));
-  const divY = Math.max(0, Math.min(5, Math.floor(spec.dividersY)));
-  const slotThickness = Math.max(0.5, t - kerfAdj);
+  // T-slot M3 bolt holes on bottom perimeter (matching tabs-in bottom edges of all 4 walls)
+  if (hasTSlotScrewHole(W - 2 * t)) {
+    bottomPaths.push(makeCircleHolePath('bottom-m3-back', W / 2, t / 2, m3HoleR));
+    bottomPaths.push(makeCircleHolePath('bottom-m3-front', W / 2, D - t / 2, m3HoleR));
+  }
+  if (hasTSlotScrewHole(D - 2 * t)) {
+    bottomPaths.push(makeCircleHolePath('bottom-m3-left', t / 2, D / 2, m3HoleR));
+    bottomPaths.push(makeCircleHolePath('bottom-m3-right', W - t / 2, D / 2, m3HoleR));
+  }
 
+  // Exact mortise through-slots in Bottom panel matching every bottom finger tab of Divisórias X & Y!
   for (let i = 1; i <= divX; i++) {
     const sx = (W / (divX + 1)) * i - slotThickness / 2;
-    bottomPaths.push(makeRectPath(`bottom-slot-x-${i}-a`, sx, D * 0.25, slotThickness, D * 0.18, 'cut', true));
-    bottomPaths.push(makeRectPath(`bottom-slot-x-${i}-b`, sx, D * 0.58, slotThickness, D * 0.18, 'cut', true));
+    divXBottomTabs.forEach((tab, idx) => {
+      const slotY = t + tab.start + kerfAdj * 0.5;
+      const slotLen = Math.max(2.0, tab.end - tab.start - kerfAdj);
+      bottomPaths.push(
+        makeRectPath(`bottom-slot-x-${i}-${idx}`, sx, slotY, slotThickness, slotLen, 'cut', true)
+      );
+    });
   }
   for (let j = 1; j <= divY; j++) {
     const sy = (D / (divY + 1)) * j - slotThickness / 2;
-    bottomPaths.push(makeRectPath(`bottom-slot-y-${j}-a`, W * 0.25, sy, W * 0.18, slotThickness, 'cut', true));
-    bottomPaths.push(makeRectPath(`bottom-slot-y-${j}-b`, W * 0.58, sy, W * 0.18, slotThickness, 'cut', true));
+    divYBottomTabs.forEach((tab, idx) => {
+      const slotX = t + tab.start + kerfAdj * 0.5;
+      const slotLen = Math.max(2.0, tab.end - tab.start - kerfAdj);
+      bottomPaths.push(
+        makeRectPath(`bottom-slot-y-${j}-${idx}`, slotX, sy, slotLen, slotThickness, 'cut', true)
+      );
+    });
   }
 
   panels.push({
@@ -706,17 +1139,17 @@ export function generateParametricBoxPanels(
 
   // 2. Front wall (outer W x frontHeight)
   const frontTopSpec: EdgeSpec = hasClosedTop
-    ? { mode: 'tabs-in' }
+    ? { mode: 'tabs-in', allowTSlot: true }
     : hasHingedLid
-    ? {
-        mode: 'flat',
-        latchCradle: {
-          widthMm: hingedLatchW + 0.35,
-          lidThicknessMm: t,
-          scoopDepthMm: Math.min(2.6, Math.max(1.5, t * 0.65)),
-        },
-      }
-    : { mode: 'flat' };
+      ? {
+          mode: 'flat',
+          latchCradle: {
+            widthMm: hingedLatchW + 0.35,
+            lidThicknessMm: t,
+            scoopDepthMm: Math.min(2.6, Math.max(1.5, t * 0.65)),
+          },
+        }
+      : { mode: 'flat' };
 
   const frontPts = buildPanelOutline(
     W - 2 * t,
@@ -726,15 +1159,36 @@ export function generateParametricBoxPanels(
     {
       top: frontTopSpec,
       right: 'tabs-out',
-      bottom: 'tabs-in',
+      bottom: { mode: 'tabs-in', allowTSlot: true },
       left: 'tabs-out',
     },
-    kerfAdj
+    kerfAdj,
+    jointStyle
   );
   const fSize = getBounds(frontPts);
   const frontPaths: VectorPath[] = [
     { id: 'front-cut', layerId: 'layer-cut', role: 'cut', closed: true, points: frontPts },
   ];
+
+  // T-slot M3 bolt holes along left & right vertical seams of Front wall
+  if (hasTSlotScrewHole(frontHeight)) {
+    frontPaths.push(makeCircleHolePath('front-m3-left', t / 2, frontHeight / 2, m3HoleR));
+    frontPaths.push(makeCircleHolePath('front-m3-right', W - t / 2, frontHeight / 2, m3HoleR));
+  }
+
+  // Exact vertical mortise slots in Front wall for every Divisória X!
+  const frontDivTopY = frontHeight - t - innerH;
+  for (let i = 1; i <= divX; i++) {
+    const slotX = (W / (divX + 1)) * i - slotThickness / 2;
+    divVertTabs.forEach((tab, idx) => {
+      const slotY = frontDivTopY + tab.start + kerfAdj * 0.5;
+      const slotLen = Math.max(2.0, tab.end - tab.start - kerfAdj);
+      frontPaths.push(
+        makeRectPath(`front-div-slot-${i}-${idx}`, slotX, slotY, slotThickness, slotLen, 'cut', true)
+      );
+    });
+  }
+
   if (spec.engraveLabel.trim()) {
     const charH = Math.min(8, Math.max(3.5, frontHeight * 0.16));
     const estWidth = spec.engraveLabel.trim().length * charH * 0.85;
@@ -765,17 +1219,36 @@ export function generateParametricBoxPanels(
     t,
     fw,
     {
-      top: hasClosedTop ? 'tabs-in' : 'flat',
+      top: hasClosedTop ? { mode: 'tabs-in', allowTSlot: true } : 'flat',
       right: 'tabs-out',
-      bottom: 'tabs-in',
+      bottom: { mode: 'tabs-in', allowTSlot: true },
       left: 'tabs-out',
     },
-    kerfAdj
+    kerfAdj,
+    jointStyle
   );
   const bkSize = getBounds(backPts);
   const backPaths: VectorPath[] = [
     { id: 'back-cut', layerId: 'layer-cut', role: 'cut', closed: true, points: backPts },
   ];
+
+  if (hasTSlotScrewHole(backHeight)) {
+    backPaths.push(makeCircleHolePath('back-m3-left', t / 2, backHeight / 2, m3HoleR));
+    backPaths.push(makeCircleHolePath('back-m3-right', W - t / 2, backHeight / 2, m3HoleR));
+  }
+
+  // Exact vertical mortise slots in Back wall for every Divisória X (mirrored X because back rotates PI around Y)
+  const backDivTopY = backHeight - t - innerH;
+  for (let i = 1; i <= divX; i++) {
+    const slotX = W - (W / (divX + 1)) * i - slotThickness / 2;
+    divVertTabs.forEach((tab, idx) => {
+      const slotY = backDivTopY + tab.start + kerfAdj * 0.5;
+      const slotLen = Math.max(2.0, tab.end - tab.start - kerfAdj);
+      backPaths.push(
+        makeRectPath(`back-div-slot-${i}-${idx}`, slotX, slotY, slotThickness, slotLen, 'cut', true)
+      );
+    });
+  }
 
   panels.push({
     id: 'panel-back',
@@ -793,8 +1266,6 @@ export function generateParametricBoxPanels(
   });
 
   // 4. Left & Right walls (full outer D x sideHeight)
-  // - Hinged: reinforced rounded hinge ear at rear-top corner + precision circular pivot hole for lid pins
-  // - Sliding: top tabs-in for Upper Retaining Guides + real mortise through-slots at y=2*t..3*t for Lower Support Rails
   const frontTopInset = Math.max(0, sideHeight - frontHeight);
   const backTopInset = Math.max(0, sideHeight - backHeight);
   const railSpan = Math.max(12, D - 2 * t);
@@ -812,8 +1283,42 @@ export function generateParametricBoxPanels(
     return slots;
   };
 
+  const buildSideDividerSlots = (
+    sideTag: 'left' | 'right',
+    offsetX: number,
+    offsetY: number
+  ): VectorPath[] => {
+    const slots: VectorPath[] = [];
+    const divTopY = sideHeight - t - innerH + offsetY;
+    for (let j = 1; j <= divY; j++) {
+      // panel-left (rotY=-PI/2): x=0 is Back (-Z), x=D is Front (+Z)
+      // panel-right (rotY=+PI/2): x=0 is Front (+Z), x=D is Back (-Z)
+      const posAlongD = (D / (divY + 1)) * j;
+      const centerX = sideTag === 'left' ? posAlongD + offsetX : D - posAlongD + offsetX;
+      const slotX = centerX - slotThickness / 2;
+      divVertTabs.forEach((tab, idx) => {
+        const slotY = divTopY + tab.start + kerfAdj * 0.5;
+        const slotLen = Math.max(2.0, tab.end - tab.start - kerfAdj);
+        slots.push(
+          makeRectPath(`${sideTag}-div-slot-${j}-${idx}`, slotX, slotY, slotThickness, slotLen, 'cut', true)
+        );
+      });
+    }
+    return slots;
+  };
+
   if (hasHingedLid) {
-    const leftHinged = buildHingedSideWall('left', D, sideHeight, t, fw, backTopInset, kerfAdj, hingeEarRadius);
+    const leftHinged = buildHingedSideWall(
+      'left',
+      D,
+      sideHeight,
+      t,
+      fw,
+      backTopInset,
+      kerfAdj,
+      hingeEarRadius,
+      jointStyle
+    );
     const leftSize = getBounds(leftHinged.points);
     const leftOrigCx = (leftHinged.rawBounds.minX + leftHinged.rawBounds.maxX) / 2;
     const leftOrigCy = (leftHinged.rawBounds.minY + leftHinged.rawBounds.maxY) / 2;
@@ -828,6 +1333,7 @@ export function generateParametricBoxPanels(
       paths: [
         { id: 'left-cut', layerId: 'layer-cut', role: 'cut', closed: true, points: leftHinged.points },
         makeCircleHolePath('left-hinge-hole', leftHinged.holeCenter.x, leftHinged.holeCenter.y, hingeHoleRadius),
+        ...buildSideDividerSlots('left', -leftHinged.rawBounds.minX, -leftHinged.rawBounds.minY),
       ],
       transform3D: {
         position: [-(W / 2 - t / 2), sideHeight - leftOrigCy, leftOrigCx - D / 2],
@@ -836,7 +1342,17 @@ export function generateParametricBoxPanels(
       },
     });
 
-    const rightHinged = buildHingedSideWall('right', D, sideHeight, t, fw, backTopInset, kerfAdj, hingeEarRadius);
+    const rightHinged = buildHingedSideWall(
+      'right',
+      D,
+      sideHeight,
+      t,
+      fw,
+      backTopInset,
+      kerfAdj,
+      hingeEarRadius,
+      jointStyle
+    );
     const rightSize = getBounds(rightHinged.points);
     const rightOrigCx = (rightHinged.rawBounds.minX + rightHinged.rawBounds.maxX) / 2;
     const rightOrigCy = (rightHinged.rawBounds.minY + rightHinged.rawBounds.maxY) / 2;
@@ -851,6 +1367,7 @@ export function generateParametricBoxPanels(
       paths: [
         { id: 'right-cut', layerId: 'layer-cut', role: 'cut', closed: true, points: rightHinged.points },
         makeCircleHolePath('right-hinge-hole', rightHinged.holeCenter.x, rightHinged.holeCenter.y, hingeHoleRadius),
+        ...buildSideDividerSlots('right', -rightHinged.rawBounds.minX, -rightHinged.rawBounds.minY),
       ],
       transform3D: {
         position: [W / 2 - t / 2, sideHeight - rightOrigCy, -(rightOrigCx - D / 2)],
@@ -860,7 +1377,9 @@ export function generateParametricBoxPanels(
     });
   } else {
     const sideTopSpec: EdgeMode | EdgeSpec =
-      hasClosedTop || hasSlidingLid ? { mode: 'tabs-in', insetStart: t, insetEnd: t } : 'flat';
+      hasClosedTop || hasSlidingLid
+        ? { mode: 'tabs-in', insetStart: t, insetEnd: t, allowTSlot: hasClosedTop }
+        : 'flat';
 
     const leftPts = buildPanelOutline(
       D,
@@ -869,13 +1388,12 @@ export function generateParametricBoxPanels(
       fw,
       {
         top: sideTopSpec,
-        // Right edge of left panel = Front (+Z), goes top -> bottom
-        right: { mode: 'tabs-in', insetStart: frontTopInset, insetEnd: 0 },
-        bottom: { mode: 'tabs-in', insetStart: t, insetEnd: t },
-        // Left edge of left panel = Back (-Z), goes bottom -> top so top inset is insetEnd
-        left: { mode: 'tabs-in', insetStart: 0, insetEnd: backTopInset },
+        right: { mode: 'tabs-in', insetStart: frontTopInset, insetEnd: 0, allowTSlot: true },
+        bottom: { mode: 'tabs-in', insetStart: t, insetEnd: t, allowTSlot: true },
+        left: { mode: 'tabs-in', insetStart: 0, insetEnd: backTopInset, allowTSlot: true },
       },
-      kerfAdj
+      kerfAdj,
+      jointStyle
     );
     const leftSize = getBounds(leftPts);
 
@@ -886,23 +1404,24 @@ export function generateParametricBoxPanels(
       fw,
       {
         top: sideTopSpec,
-        // Right edge of right panel = Back (-Z), goes top -> bottom
-        right: { mode: 'tabs-in', insetStart: backTopInset, insetEnd: 0 },
-        bottom: { mode: 'tabs-in', insetStart: t, insetEnd: t },
-        // Left edge of right panel = Front (+Z), goes bottom -> top so top inset is insetEnd
-        left: { mode: 'tabs-in', insetStart: 0, insetEnd: frontTopInset },
+        right: { mode: 'tabs-in', insetStart: backTopInset, insetEnd: 0, allowTSlot: true },
+        bottom: { mode: 'tabs-in', insetStart: t, insetEnd: t, allowTSlot: true },
+        left: { mode: 'tabs-in', insetStart: 0, insetEnd: frontTopInset, allowTSlot: true },
       },
-      kerfAdj
+      kerfAdj,
+      jointStyle
     );
     const rightSize = getBounds(rightPts);
 
     const leftPaths: VectorPath[] = [
       { id: 'left-cut', layerId: 'layer-cut', role: 'cut', closed: true, points: leftPts },
       ...(hasSlidingLid ? buildSlidingMortiseSlots('left') : []),
+      ...buildSideDividerSlots('left', 0, 0),
     ];
     const rightPaths: VectorPath[] = [
       { id: 'right-cut', layerId: 'layer-cut', role: 'cut', closed: true, points: rightPts },
       ...(hasSlidingLid ? buildSlidingMortiseSlots('right') : []),
+      ...buildSideDividerSlots('right', 0, 0),
     ];
 
     panels.push({
@@ -941,14 +1460,14 @@ export function generateParametricBoxPanels(
     const railShelfW = Math.min(11, Math.max(6, t * 2.3));
     const guideShelfW = Math.min(8.5, Math.max(5, t * 1.8));
 
-    // Lower Support Rail Left (mortise-and-tenon locked into Left wall at Y = H - 3*t .. H - 2*t)
     const railLeftPts = buildPanelOutline(
       railShelfW,
       railSpan,
       t,
       fw,
       { top: 'flat', right: 'flat', bottom: 'flat', left: 'tabs-out' },
-      kerfAdj
+      kerfAdj,
+      jointStyle
     );
     const rlSize = getBounds(railLeftPts);
     panels.push({
@@ -966,14 +1485,14 @@ export function generateParametricBoxPanels(
       },
     });
 
-    // Lower Support Rail Right
     const railRightPts = buildPanelOutline(
       railShelfW,
       railSpan,
       t,
       fw,
       { top: 'flat', right: 'tabs-out', bottom: 'flat', left: 'flat' },
-      kerfAdj
+      kerfAdj,
+      jointStyle
     );
     const rrSize = getBounds(railRightPts);
     panels.push({
@@ -991,14 +1510,14 @@ export function generateParametricBoxPanels(
       },
     });
 
-    // Upper Retaining Guide Left (flush at Y = H - t .. H, finger-jointed into top edge of Left wall)
     const guideLeftPts = buildPanelOutline(
       guideShelfW,
       railSpan,
       t,
       fw,
       { top: 'flat', right: 'flat', bottom: 'flat', left: 'tabs-out' },
-      kerfAdj
+      kerfAdj,
+      jointStyle
     );
     const glSize = getBounds(guideLeftPts);
     panels.push({
@@ -1016,14 +1535,14 @@ export function generateParametricBoxPanels(
       },
     });
 
-    // Upper Retaining Guide Right
     const guideRightPts = buildPanelOutline(
       guideShelfW,
       railSpan,
       t,
       fw,
       { top: 'flat', right: 'tabs-out', bottom: 'flat', left: 'flat' },
-      kerfAdj
+      kerfAdj,
+      jointStyle
     );
     const grSize = getBounds(guideRightPts);
     panels.push({
@@ -1042,7 +1561,7 @@ export function generateParametricBoxPanels(
     });
   }
 
-  // 5. Lid panel (if not open) — 100% functional real laser-cut geometry + exact 3D kinematics
+  // 5. Lid panel (if not open)
   if (spec.lidType !== 'open') {
     let lidPts: Point2D[];
     let lidPos: [number, number, number];
@@ -1050,14 +1569,14 @@ export function generateParametricBoxPanels(
     let lidAnimation: NonNullable<CadPanel['transform3D']>['lidAnimation'];
 
     if (hasClosedTop) {
-      // Finger-joint interlocking lid (outer W x D, tabs-out on all 4 sides -> 100% flush)
       lidPts = buildPanelOutline(
         W - 2 * t,
         D - 2 * t,
         t,
         fw,
         { top: 'tabs-out', right: 'tabs-out', bottom: 'tabs-out', left: 'tabs-out' },
-        kerfAdj
+        kerfAdj,
+        jointStyle
       );
       lidPos = [0, H - t / 2, 0];
       lidAnimation = {
@@ -1067,17 +1586,15 @@ export function generateParametricBoxPanels(
         openSlideVec: [0, Math.max(24, H * 0.45), 0],
       };
     } else if (hasHingedLid) {
-      // Real hinged lid with protruding left & right rear hinge pins (t×t) + front chamfered latch tab!
       const chamfer = Math.min(2.0, t * 0.62);
       lidPts = buildHingedLidOutline(W, D, t, hingedLatchW, chamfer);
       lidPos = [0, H - t / 2, 0];
       lidAnimation = {
         kind: 'hinged',
         pivotWorld: [0, H - t / 2, -(D / 2 - t * 0.5)],
-        openAngleRad: -1.62, // Pivots cleanly ~93° around the real hinge pin axis
+        openAngleRad: -1.62,
       };
     } else {
-      // Captive sliding lid gliding at Y = H - 2*t .. H - t between Lower Support Rails and Upper Guides
       const lidW = Math.max(12, W - 2 * t);
       const lidD = Math.max(12, D - t);
       const leadChamfer = Math.min(1.8, t * 0.55);
@@ -1094,9 +1611,21 @@ export function generateParametricBoxPanels(
     const lidPaths: VectorPath[] = [
       { id: 'lid-cut', layerId: 'layer-cut', role: 'cut', closed: true, points: lidPts },
     ];
+    if (hasClosedTop) {
+      if (hasTSlotScrewHole(W - 2 * t)) {
+        lidPaths.push(makeCircleHolePath('lid-m3-back', W / 2, t / 2, m3HoleR));
+        lidPaths.push(makeCircleHolePath('lid-m3-front', W / 2, D - t / 2, m3HoleR));
+      }
+      if (hasTSlotScrewHole(D - 2 * t)) {
+        lidPaths.push(makeCircleHolePath('lid-m3-left', t / 2, D / 2, m3HoleR));
+        lidPaths.push(makeCircleHolePath('lid-m3-right', W - t / 2, D / 2, m3HoleR));
+      }
+    }
     if (hasSlidingLid) {
       const pullR = Math.min(6.5, Math.max(4.5, lSize.w * 0.075));
-      lidPaths.push(makeCircleHolePath('lid-pull-hole', lSize.w / 2, Math.max(pullR + 6, lSize.h - pullR - 6), pullR));
+      lidPaths.push(
+        makeCircleHolePath('lid-pull-hole', lSize.w / 2, Math.max(pullR + 6, lSize.h - pullR - 6), pullR)
+      );
     }
 
     panels.push({
@@ -1105,8 +1634,8 @@ export function generateParametricBoxPanels(
         spec.lidType === 'finger'
           ? 'Tampa (Encaixe)'
           : spec.lidType === 'sliding'
-          ? 'Tampa Deslizante'
-          : 'Tampa Articulada',
+            ? 'Tampa Deslizante'
+            : 'Tampa Articulada',
       widthMm: lSize.w,
       heightMm: lSize.h,
       nestedX: 0,
@@ -1121,70 +1650,182 @@ export function generateParametricBoxPanels(
     });
   }
 
-  // 6. Internal Dividers (exact inner clearance flush between floor & underside of rails/lid)
-  const dividerClearTop = hasSlidingLid ? Math.max(10, H - 3 * t) : Math.min(frontHeight, backHeight);
-  const innerH = Math.max(10, dividerClearTop - t);
-  const innerD = Math.max(12, D - 2 * t);
-  const innerW = Math.max(12, W - 2 * t);
-
+  // 6. Internal Dividers WITH REAL INTERLOCKING FINGER TABS (bottom + walls) & HALF-LAP CROSSINGS!
   for (let i = 1; i <= divX; i++) {
-    const pts: Point2D[] = [
-      { x: 0, y: 0 },
-      { x: innerD, y: 0 },
-      { x: innerD, y: innerH },
-      { x: 0, y: innerH },
-      { x: 0, y: 0 },
-    ];
-    const dPaths: VectorPath[] = [
-      { id: `div-x-${i}-cut`, layerId: 'layer-cut', role: 'cut', closed: true, points: pts },
-    ];
-    for (let j = 1; j <= divY; j++) {
-      const notchX = (innerD / (divY + 1)) * j - slotThickness / 2;
-      dPaths.push(makeRectPath(`div-x-${i}-notch-${j}`, notchX, 0, slotThickness, innerH * 0.5, 'cut', true));
+    const topNotches: HalfLapNotchSpec[] = divYLocalInInnerD.map((pos) => ({
+      centerAlong: pos,
+      widthMm: slotThickness,
+      depthMm: innerH * 0.5,
+    }));
+
+    const divXEdgeMode: EdgeMode = enableDividerJoints ? 'tabs-out' : 'flat';
+    const ox = enableDividerJoints ? t : 0;
+    const pts: Point2D[] = [{ x: ox, y: 0 }];
+    // Top edge: left->right (Back -> Front), flat with integrated half-lap crossing notches
+    pts.push(
+      ...buildDetailedEdge(
+        ox,
+        0,
+        ox + innerD,
+        0,
+        t,
+        fw,
+        { mode: 'flat', halfLapNotches: topNotches },
+        kerfAdj,
+        jointStyle
+      )
+    );
+    // Right edge (Front wall): top->bottom, tabs-out locking into Front wall slots
+    pts.push(
+      ...buildDetailedEdge(
+        ox + innerD,
+        0,
+        ox + innerD,
+        innerH,
+        t,
+        fw,
+        { mode: divXEdgeMode },
+        kerfAdj,
+        jointStyle
+      )
+    );
+    // Bottom edge: right->left (Front -> Back), tabs-out locking into Bottom floor slots (respecting crossing zones)
+    if (enableDividerJoints) {
+      const reversedAvoid = divXBottomAvoid.map((z) => ({
+        center: innerD - z.center,
+        halfWidth: z.halfWidth,
+      }));
+      pts.push(
+        ...buildFingerEdge(
+          ox + innerD,
+          innerH,
+          ox,
+          innerH,
+          t,
+          fw,
+          'tabs-out',
+          kerfAdj,
+          jointStyle,
+          false,
+          reversedAvoid
+        )
+      );
+    } else {
+      pts.push({ x: ox, y: innerH });
     }
+    // Left edge (Back wall): bottom->top, tabs-out locking into Back wall slots
+    pts.push(
+      ...buildDetailedEdge(
+        ox,
+        innerH,
+        ox,
+        0,
+        t,
+        fw,
+        { mode: divXEdgeMode },
+        kerfAdj,
+        jointStyle
+      )
+    );
+
+    const cleanedPts = normalizeToOrigin(cleanClosedPolygon(pts));
+    const dSize = getBounds(cleanedPts);
     const worldX = -W / 2 + (W / (divX + 1)) * i;
+
     panels.push({
       id: `panel-div-x-${i}`,
       label: `Divisória X${i}`,
-      widthMm: Number(innerD.toFixed(2)),
-      heightMm: Number(innerH.toFixed(2)),
+      widthMm: dSize.w,
+      heightMm: dSize.h,
       nestedX: 0,
       nestedY: 0,
-      paths: dPaths,
+      paths: [
+        { id: `div-x-${i}-cut`, layerId: 'layer-cut', role: 'cut', closed: true, points: cleanedPts },
+      ],
       transform3D: {
-        position: [worldX, t + innerH / 2, 0],
-        rotation: [0, Math.PI / 2, 0],
+        // rotY = -PI/2 maps local x=0 -> Back (-Z), x=D -> Front (+Z) (identical to panel-left!)
+        position: [worldX, enableDividerJoints ? (innerH + t) / 2 : t + innerH / 2, 0],
+        rotation: [0, -Math.PI / 2, 0],
         explodeVector: [0, 22, 0],
       },
     });
   }
 
   for (let j = 1; j <= divY; j++) {
-    const pts: Point2D[] = [
-      { x: 0, y: 0 },
-      { x: innerW, y: 0 },
-      { x: innerW, y: innerH },
-      { x: 0, y: innerH },
-      { x: 0, y: 0 },
-    ];
-    const dPaths: VectorPath[] = [
-      { id: `div-y-${j}-cut`, layerId: 'layer-cut', role: 'cut', closed: true, points: pts },
-    ];
-    for (let i = 1; i <= divX; i++) {
-      const notchX = (innerW / (divX + 1)) * i - slotThickness / 2;
-      dPaths.push(makeRectPath(`div-y-${j}-notch-${i}`, notchX, innerH * 0.5, slotThickness, innerH * 0.5, 'cut', true));
-    }
+    // Bottom edge goes right->left (ox + innerW -> ox), so crossing along reversed edge is (innerW - pos)
+    const bottomNotches: HalfLapNotchSpec[] = divXLocalInInnerW.map((pos) => ({
+      centerAlong: innerW - pos,
+      widthMm: slotThickness,
+      depthMm: innerH * 0.5,
+    }));
+
+    const divYEdgeMode: EdgeMode = enableDividerJoints ? 'tabs-out' : 'flat';
+    const ox = enableDividerJoints ? t : 0;
+    const pts: Point2D[] = [{ x: ox, y: 0 }];
+    // Top edge: clean flat
+    pts.push({ x: ox + innerW, y: 0 });
+    // Right edge (Right wall): top->bottom, tabs-out locking into Right wall slots
+    pts.push(
+      ...buildDetailedEdge(
+        ox + innerW,
+        0,
+        ox + innerW,
+        innerH,
+        t,
+        fw,
+        { mode: divYEdgeMode },
+        kerfAdj,
+        jointStyle
+      )
+    );
+    // Bottom edge: right->left, tabs-out locking into Bottom floor slots + integrated half-lap notches!
+    pts.push(
+      ...buildDetailedEdge(
+        ox + innerW,
+        innerH,
+        ox,
+        innerH,
+        t,
+        fw,
+        {
+          mode: divYEdgeMode,
+          halfLapNotches: bottomNotches,
+        },
+        kerfAdj,
+        jointStyle
+      )
+    );
+    // Left edge (Left wall): bottom->top, tabs-out locking into Left wall slots
+    pts.push(
+      ...buildDetailedEdge(
+        ox,
+        innerH,
+        ox,
+        0,
+        t,
+        fw,
+        { mode: divYEdgeMode },
+        kerfAdj,
+        jointStyle
+      )
+    );
+
+    const cleanedPts = normalizeToOrigin(cleanClosedPolygon(pts));
+    const dSize = getBounds(cleanedPts);
     const worldZ = -D / 2 + (D / (divY + 1)) * j;
+
     panels.push({
       id: `panel-div-y-${j}`,
       label: `Divisória Y${j}`,
-      widthMm: Number(innerW.toFixed(2)),
-      heightMm: Number(innerH.toFixed(2)),
+      widthMm: dSize.w,
+      heightMm: dSize.h,
       nestedX: 0,
       nestedY: 0,
-      paths: dPaths,
+      paths: [
+        { id: `div-y-${j}-cut`, layerId: 'layer-cut', role: 'cut', closed: true, points: cleanedPts },
+      ],
       transform3D: {
-        position: [0, t + innerH / 2, worldZ],
+        position: [0, enableDividerJoints ? (innerH + t) / 2 : t + innerH / 2, worldZ],
         rotation: [0, 0, 0],
         explodeVector: [0, 26, 0],
       },

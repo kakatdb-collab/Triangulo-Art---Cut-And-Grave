@@ -1,14 +1,18 @@
-import React, { useState } from 'react';
-import { Box, Grid, Ruler, Sliders } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Box, Grid, RotateCcw, Ruler } from 'lucide-react';
 import {
   CalibrationSpec,
   FitMode,
+  JointStyle,
   LidType,
   MachineProfile,
   MaterialPreset,
   ParametricBoxSpec,
 } from '../types/cad';
-import { getClearanceOffset } from '../engine/boxGenerator';
+import {
+  getEffectiveClearanceOffset,
+  resolveEffectiveFingerWidth,
+} from '../engine/boxGenerator';
 
 interface BoxGeneratorPanelProps {
   spec: ParametricBoxSpec;
@@ -16,6 +20,259 @@ interface BoxGeneratorPanelProps {
   machine: MachineProfile;
   onChangeSpec: (next: ParametricBoxSpec) => void;
   onGenerateCalibration: (spec: CalibrationSpec) => void;
+}
+
+interface EditableNumberInputProps {
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  integer?: boolean;
+  disabled?: boolean;
+  ariaLabel?: string;
+  className?: string;
+  onCommit: (next: number) => void;
+}
+
+/**
+ * Allows freely clearing and typing custom project dimensions without snapping
+ * back to `min` on every keystroke. Commits live while in range and clamps cleanly on blur/Enter.
+ */
+const EditableNumberInput: React.FC<EditableNumberInputProps> = ({
+  value,
+  min,
+  max,
+  step = 1,
+  integer = false,
+  disabled = false,
+  ariaLabel,
+  className = '',
+  onCommit,
+}) => {
+  const [draft, setDraft] = useState<string>(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(String(value));
+    }
+  }, [value, focused]);
+
+  const parseValue = (raw: string): number | null => {
+    const normalized = raw.trim().replace(',', '.');
+    if (normalized === '' || normalized === '-' || normalized === '.') return null;
+    const parsed = Number(normalized);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+
+  const clampAndFormat = (n: number): number => {
+    const clamped = Math.max(min, Math.min(max, n));
+    if (integer) return Math.round(clamped);
+    return Number(clamped.toFixed(3));
+  };
+
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const raw = e.target.value;
+    // Allow digits, optional single decimal point/comma while editing
+    if (!/^[0-9]*[.,]?[0-9]*$/.test(raw)) return;
+    setDraft(raw);
+    const parsed = parseValue(raw);
+    if (parsed !== null && parsed >= min && parsed <= max) {
+      onCommit(integer ? Math.round(parsed) : Number(parsed.toFixed(3)));
+    }
+  };
+
+  const commitFinal = () => {
+    setFocused(false);
+    const parsed = parseValue(draft);
+    if (parsed === null) {
+      setDraft(String(value));
+      return;
+    }
+    const finalVal = clampAndFormat(parsed);
+    setDraft(String(finalVal));
+    if (finalVal !== value) {
+      onCommit(finalVal);
+    }
+  };
+
+  return (
+    <input
+      type="text"
+      inputMode={integer ? 'numeric' : 'decimal'}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      value={draft}
+      step={step}
+      onFocus={(e) => {
+        setFocused(true);
+        e.currentTarget.select();
+      }}
+      onChange={handleChange}
+      onBlur={commitFinal}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          commitFinal();
+          e.currentTarget.blur();
+        } else if (e.key === 'Escape') {
+          setDraft(String(value));
+          setFocused(false);
+          e.currentTarget.blur();
+        }
+      }}
+      className={className}
+    />
+  );
+};
+
+interface ToggleSwitchProps {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  ariaLabel: string;
+}
+
+const ToggleSwitch: React.FC<ToggleSwitchProps> = ({ checked, onChange, ariaLabel }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    aria-label={ariaLabel}
+    onClick={() => onChange(!checked)}
+    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+      checked ? 'bg-emerald-500' : 'bg-zinc-600/70'
+    }`}
+  >
+    <span
+      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+        checked ? 'translate-x-4.5' : 'translate-x-0.5'
+      }`}
+    />
+  </button>
+);
+
+const JointPreviewSvg: React.FC<{ style: JointStyle }> = ({ style }) => {
+  const fill = '#c8a675';
+  const stroke = '#7c5a32';
+  const bg = '#0f131a';
+
+  if (style === 'flex-tabs') {
+    return (
+      <svg viewBox="0 0 120 68" className="w-full h-14 rounded-md" style={{ background: bg }}>
+        {/* Left & Right Flex Tabs with integral vertical relief slits */}
+        <path
+          d="M 14 56 L 14 38 L 24 38 L 24 14 Q 24 12 26 12 L 54 12 Q 56 12 56 14 L 56 38 L 64 38 L 64 14 Q 64 12 66 12 L 94 12 Q 96 12 96 14 L 96 38 L 106 38 L 106 56 Z"
+          fill={fill}
+          stroke={stroke}
+          strokeWidth="1.6"
+          strokeLinejoin="round"
+        />
+        {/* Spring relief slits */}
+        <rect x="31" y="12" width="2.4" height="29" rx="1" fill={bg} />
+        <rect x="46.6" y="12" width="2.4" height="29" rx="1" fill={bg} />
+        <rect x="71" y="12" width="2.4" height="29" rx="1" fill={bg} />
+        <rect x="86.6" y="12" width="2.4" height="29" rx="1" fill={bg} />
+      </svg>
+    );
+  }
+
+  if (style === 'fingers') {
+    return (
+      <svg viewBox="0 0 120 68" className="w-full h-14 rounded-md" style={{ background: bg }}>
+        <path
+          d="M 14 56 L 14 38 L 20 38 L 20 14 L 36 14 L 36 38 L 46 38 L 46 14 L 62 14 L 62 38 L 72 38 L 72 14 L 88 14 L 88 38 L 98 38 L 98 14 L 106 14 L 106 56 Z"
+          fill={fill}
+          stroke={stroke}
+          strokeWidth="1.6"
+          strokeLinejoin="miter"
+        />
+      </svg>
+    );
+  }
+
+  if (style === 'chamfered') {
+    return (
+      <svg viewBox="0 0 120 68" className="w-full h-14 rounded-md" style={{ background: bg }}>
+        <path
+          d="M 14 56 L 14 38 L 22 38 L 22 20 L 27 13 L 43 13 L 48 20 L 48 38 L 62 38 L 62 20 L 67 13 L 83 13 L 88 20 L 88 38 L 106 38 L 106 56 Z"
+          fill={fill}
+          stroke={stroke}
+          strokeWidth="1.6"
+          strokeLinejoin="round"
+        />
+        {/* Subtle 45° chamfer highlight lines */}
+        <path d="M 22 20 L 27 13 M 48 20 L 43 13 M 62 20 L 67 13 M 88 20 L 83 13" stroke="#f5deb3" strokeWidth="1" opacity="0.8" />
+      </svg>
+    );
+  }
+
+  // t-slot (M3 captive nut + bolt)
+  return (
+    <svg viewBox="0 0 120 68" className="w-full h-14 rounded-md" style={{ background: bg }}>
+      <path
+        d="M 14 56 L 14 36 L 24 36 L 24 14 L 44 14 L 44 36 L 56 36 L 56 44 L 51 44 L 51 50 L 56 50 L 56 54 L 64 54 L 64 50 L 69 50 L 69 44 L 64 44 L 64 36 L 76 36 L 76 14 L 96 14 L 96 36 L 106 36 L 106 56 Z"
+        fill={fill}
+        stroke={stroke}
+        strokeWidth="1.6"
+        strokeLinejoin="miter"
+      />
+      {/* Captive M3 nut indicator */}
+      <rect x="52.5" y="45" width="15" height="4" rx="0.6" fill="#94a3b8" opacity="0.9" />
+      <rect x="58" y="34" width="4" height="19" rx="0.6" fill="#cbd5e1" opacity="0.85" />
+    </svg>
+  );
+};
+
+const JOINT_CARDS: Array<{
+  id: JointStyle;
+  label: string;
+  tag?: string;
+  desc: string;
+}> = [
+  {
+    id: 'flex-tabs',
+    label: 'Flex Tabs',
+    desc: 'Abas com rasgos verticais de alívio que flexionam sob pressão — montagem firme sem cola e sem trincar MDF.',
+  },
+  {
+    id: 'fingers',
+    label: 'Fingers',
+    desc: 'Dentes retos clássicos com máxima área de contato para colagem estrutural ou encaixe press-fit.',
+  },
+  {
+    id: 'chamfered',
+    label: 'Chanfrado 45°',
+    tag: 'Sugestão',
+    desc: 'Pontas chanfradas em 45° para encaixe rápido e sem lascar as quinas em compensado ou acrílico.',
+  },
+  {
+    id: 't-slot',
+    label: 'T-Slot M3',
+    tag: 'Sugestão',
+    desc: 'Adiciona alojamento em T para porca M3 e furo Ø3,2 mm nas juntas — ideal para caixas desmontáveis ou pesadas.',
+  },
+];
+
+function resolveFitStrength(spec: ParametricBoxSpec): number {
+  if (typeof spec.fitStrength === 'number' && Number.isFinite(spec.fitStrength)) {
+    return Math.max(-1, Math.min(1, spec.fitStrength));
+  }
+  if (spec.fitMode === 'press') return 0.4;
+  if (spec.fitMode === 'slip') return -0.85;
+  return -0.15;
+}
+
+function getFitLabel(strength: number): string {
+  if (strength <= -0.6) return 'Bem Folgado';
+  if (strength <= -0.2) return 'Folgado';
+  if (strength < 0.2) return 'Padrão';
+  if (strength < 0.65) return 'Firme';
+  return 'Mais Apertado';
+}
+
+function fitModeFromStrength(strength: number): FitMode {
+  if (strength <= -0.35) return 'slip';
+  if (strength >= 0.2) return 'press';
+  return 'glue';
 }
 
 export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
@@ -39,15 +296,50 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
     gridRows: 5,
   });
 
-  const clearance = getClearanceOffset(spec.fitMode);
+  const t = Math.max(1, Math.min(18, material.thicknessMm));
+  const dimensionMode = spec.dimensionMode ?? 'external';
+  const topThicknessExtra =
+    spec.lidType === 'open' ? t : spec.lidType === 'sliding' ? 3 * t : 2 * t;
+
+  const counterpartW =
+    dimensionMode === 'internal'
+      ? Math.round(spec.widthMm + 2 * t)
+      : Math.max(10, Math.round(spec.widthMm - 2 * t));
+  const counterpartD =
+    dimensionMode === 'internal'
+      ? Math.round(spec.depthMm + 2 * t)
+      : Math.max(10, Math.round(spec.depthMm - 2 * t));
+  const counterpartH =
+    dimensionMode === 'internal'
+      ? Math.round(spec.heightMm + topThicknessExtra)
+      : Math.max(10, Math.round(spec.heightMm - topThicknessExtra));
+
+  const jointStyle: JointStyle = spec.jointStyle ?? 'fingers';
+  const fitStrength = resolveFitStrength(spec);
+  const autoTabWidth = Boolean(spec.autoTabWidth);
+  const dividerJoints = spec.dividerJoints !== false;
+  const effectiveFingerWidth = resolveEffectiveFingerWidth(spec, t);
+
+  const clearance = getEffectiveClearanceOffset(spec);
   const kerfAdj = spec.kerfCompensation ? material.kerfMm - clearance : 0;
-  const tabW = spec.fingerWidthMm + kerfAdj;
-  const slotW = spec.fingerWidthMm - kerfAdj;
+  const tabW = effectiveFingerWidth + kerfAdj;
+  const slotW = effectiveFingerWidth - kerfAdj;
   const effectiveFit = (slotW + material.kerfMm) - (tabW - material.kerfMm);
 
   const update = <K extends keyof ParametricBoxSpec>(key: K, value: ParametricBoxSpec[K]) => {
     onChangeSpec({ ...spec, [key]: value });
   };
+
+  const updateFitStrength = (nextStrength: number) => {
+    const clamped = Math.max(-1, Math.min(1, Number(nextStrength.toFixed(2))));
+    onChangeSpec({
+      ...spec,
+      fitStrength: clamped,
+      fitMode: fitModeFromStrength(clamped),
+    });
+  };
+
+  const selectedJointMeta = JOINT_CARDS.find((c) => c.id === jointStyle) ?? JOINT_CARDS[1];
 
   return (
     <div className="flex flex-col h-full overflow-y-auto text-xs">
@@ -89,34 +381,65 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
             />
           </div>
 
-          {/* Dimensions W x D x H */}
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <span className="text-[11px] font-medium text-muted">Dimensões Externas (mm)</span>
-              <span className="font-mono text-[11px] text-subtle tabular-nums">
-                Mesa {machine.bedWidthMm}×{machine.bedHeightMm}
-              </span>
+          {/* Dimensions W x D x H with External / Internal mode + Free Typing */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-muted">Medidas do Projeto (mm)</span>
+              <div className="inline-flex rounded-md border border-hairline surface-elevated p-0.5 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => update('dimensionMode', 'external')}
+                  className={`px-2 py-0.5 rounded transition-colors ${
+                    dimensionMode === 'external'
+                      ? 'bg-[var(--accent)] text-white font-medium'
+                      : 'text-muted hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Externas
+                </button>
+                <button
+                  type="button"
+                  onClick={() => update('dimensionMode', 'internal')}
+                  className={`px-2 py-0.5 rounded transition-colors ${
+                    dimensionMode === 'internal'
+                      ? 'bg-[var(--accent)] text-white font-medium'
+                      : 'text-muted hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Internas
+                </button>
+              </div>
             </div>
+
             <div className="grid grid-cols-3 gap-2">
               {(
                 [
-                  ['widthMm', 'Largura (X)', 30, 400],
-                  ['depthMm', 'Profund. (Y)', 30, 400],
-                  ['heightMm', 'Altura (Z)', 20, 260],
+                  ['widthMm', 'Largura (X)', 20, 1200],
+                  ['depthMm', 'Profund. (Y)', 20, 1200],
+                  ['heightMm', 'Altura (Z)', 15, 600],
                 ] as const
               ).map(([field, lbl, min, max]) => (
                 <div key={field}>
                   <span className="block text-[10px] text-subtle mb-1">{lbl}</span>
-                  <input
-                    type="number"
+                  <EditableNumberInput
+                    ariaLabel={lbl}
+                    value={spec[field]}
                     min={min}
                     max={max}
-                    value={spec[field]}
-                    onChange={(e) => update(field, Math.max(min, Math.min(max, Number(e.target.value) || min)))}
-                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs"
+                    onCommit={(val) => update(field, val)}
+                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
                   />
                 </div>
               ))}
+            </div>
+
+            <div className="flex items-center justify-between text-[10px] text-subtle font-mono tabular-nums">
+              <span>
+                {dimensionMode === 'internal' ? 'Externo:' : 'Interno:'} {counterpartW}×{counterpartD}×{counterpartH} mm
+              </span>
+              <span>
+                Mesa {machine.bedWidthMm}×{machine.bedHeightMm}
+              </span>
             </div>
           </div>
 
@@ -148,91 +471,204 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
             </div>
             <p className="mt-1.5 text-[10px] leading-relaxed text-subtle">
               {spec.lidType === 'hinged' &&
-                'Dobradiça real a laser: pinos pivô integrados na tampa, orelhas reforçadas com furo nas laterais e trava frontal chanfrada com encaixe de apoio.'}
+                'Dobradiça real a laser: pinos pivô integrados na tampa, orelhas reforçadas com furo nas laterais e trava frontal chanfrada.'}
               {spec.lidType === 'sliding' &&
-                'Canal cativo a laser: 2 trilhos inferiores encaixados em rasgos nas laterais + 2 guias superiores de travamento para deslizar firme sem folga.'}
+                'Canal cativo a laser: 2 trilhos inferiores encaixados em rasgos nas laterais + 2 guias superiores de travamento.'}
               {spec.lidType === 'finger' &&
-                'Tampa removível com dentes finger-joint nas 4 bordas e compensação de kerf.'}
+                'Tampa removível com dentes nas 4 bordas e compensação de kerf.'}
               {spec.lidType === 'open' &&
-                'Caixa organizadora aberta no topo com encaixes finger-joint nas 4 paredes e fundo.'}
+                'Caixa organizadora aberta no topo com encaixes nas 4 paredes e fundo.'}
             </p>
           </div>
 
-          {/* Finger joints & Dividers */}
-          <div className="grid grid-cols-3 gap-2 pt-2 border-t border-hairline">
-            <div>
-              <span className="block text-[10px] text-subtle mb-1">Dente (mm)</span>
-              <input
-                type="number"
-                min={5}
-                max={30}
-                value={spec.fingerWidthMm}
-                onChange={(e) => update('fingerWidthMm', Math.max(5, Math.min(30, Number(e.target.value) || 10)))}
-                className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums"
-              />
+          {/* Dividers with Interlocking Finger Joints */}
+          <div className="pt-2.5 border-t border-hairline space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-muted">Divisórias Internas</span>
+              <span className="text-[10px] text-subtle font-mono">
+                {(spec.dividersX + 1) * (spec.dividersY + 1)} nichos
+              </span>
             </div>
-            <div>
-              <span className="block text-[10px] text-subtle mb-1">Divisórias X</span>
-              <input
-                type="number"
-                min={0}
-                max={5}
-                value={spec.dividersX}
-                onChange={(e) => update('dividersX', Math.max(0, Math.min(5, Number(e.target.value) || 0)))}
-                className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums"
-              />
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <span className="block text-[10px] text-subtle mb-1">Divisórias X (Colunas)</span>
+                <EditableNumberInput
+                  ariaLabel="Divisórias X"
+                  value={spec.dividersX}
+                  min={0}
+                  max={8}
+                  integer
+                  onCommit={(val) => update('dividersX', val)}
+                  className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <div>
+                <span className="block text-[10px] text-subtle mb-1">Divisórias Y (Linhas)</span>
+                <EditableNumberInput
+                  ariaLabel="Divisórias Y"
+                  value={spec.dividersY}
+                  min={0}
+                  max={8}
+                  integer
+                  onCommit={(val) => update('dividersY', val)}
+                  className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
             </div>
-            <div>
-              <span className="block text-[10px] text-subtle mb-1">Divisórias Y</span>
-              <input
-                type="number"
-                min={0}
-                max={5}
-                value={spec.dividersY}
-                onChange={(e) => update('dividersY', Math.max(0, Math.min(5, Number(e.target.value) || 0)))}
-                className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums"
+
+            <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-md border border-hairline surface-elevated">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-[var(--text-primary)]">
+                  Dentes de encaixe nas divisórias
+                </div>
+                <div className="text-[10px] text-subtle leading-snug">
+                  {dividerJoints
+                    ? 'Gera dentes nas divisórias + rasgos exatos no fundo e paredes.'
+                    : 'Divisórias retas sem rasgos no fundo/paredes.'}
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={dividerJoints}
+                onChange={(next) => update('dividerJoints', next)}
+                ariaLabel="Dentes de encaixe nas divisórias"
               />
             </div>
           </div>
 
-          {/* Fit Mode & Kerf Compensation */}
-          <div className="pt-2 border-t border-hairline space-y-2.5">
+          {/* Visual Joints Selector (Flex Tabs, Fingers, Chamfered, T-Slot) */}
+          <div className="pt-2.5 border-t border-hairline space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-muted flex items-center gap-1.5">
-                <Sliders className="w-3.5 h-3.5" /> Compensação de Kerf ({material.kerfMm.toFixed(2)} mm)
+              <span className="text-[11px] font-medium text-muted">Encaixes (Joints)</span>
+              <span className="text-[10px] font-mono text-subtle">
+                {selectedJointMeta.label}
               </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              {JOINT_CARDS.map((card) => {
+                const active = jointStyle === card.id;
+                return (
+                  <button
+                    key={card.id}
+                    type="button"
+                    onClick={() => update('jointStyle', card.id)}
+                    className={`group flex flex-col p-1.5 rounded-lg border text-left transition-all ${
+                      active
+                        ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]/40 bg-[var(--accent-soft)]/35'
+                        : 'border-hairline surface-elevated hover:border-zinc-500/70'
+                    }`}
+                  >
+                    <div className="relative w-full">
+                      <JointPreviewSvg style={card.id} />
+                      {card.tag && (
+                        <span className="absolute top-1 right-1 px-1.5 py-0.5 rounded text-[9px] font-medium bg-black/75 text-amber-300 border border-amber-400/30">
+                          {card.tag}
+                        </span>
+                      )}
+                    </div>
+                    <span
+                      className={`mt-1.5 text-center text-[11px] font-medium ${
+                        active ? 'text-[var(--text-primary)]' : 'text-muted group-hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {card.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[10px] leading-relaxed text-subtle">{selectedJointMeta.desc}</p>
+          </div>
+
+          {/* Fit Slider + Auto Tab Width + Auto Kerf (matching reference layout) */}
+          <div className="pt-2.5 border-t border-hairline space-y-3">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-muted">Aperto (Fit)</span>
+                  <button
+                    type="button"
+                    onClick={() => updateFitStrength(0)}
+                    title="Voltar para o aperto padrão"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-hairline surface-elevated text-[10px] text-muted hover:text-[var(--text-primary)] transition-colors"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    Padrão
+                  </button>
+                </div>
+                <span className="px-2 py-0.5 rounded border border-hairline surface-elevated text-[11px] font-medium text-[var(--text-primary)]">
+                  {getFitLabel(fitStrength)}
+                </span>
+              </div>
+
               <input
-                type="checkbox"
+                type="range"
+                min={-1}
+                max={1}
+                step={0.05}
+                value={fitStrength}
+                onChange={(e) => updateFitStrength(Number(e.target.value))}
+                className="w-full accent-[var(--accent)] cursor-pointer"
+                aria-label="Aperto do encaixe"
+              />
+              <div className="flex items-center justify-between text-[10px] text-subtle">
+                <span>Folgado (Cola)</span>
+                <span>Padrão</span>
+                <span>Mais Apertado</span>
+              </div>
+            </div>
+
+            {/* Auto tab width toggle */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[11px] font-medium text-[var(--text-primary)]">
+                    Largura auto. do dente
+                  </span>
+                  <span className="ml-1.5 text-[10px] font-mono text-subtle">
+                    ({effectiveFingerWidth} mm)
+                  </span>
+                </div>
+                <ToggleSwitch
+                  checked={autoTabWidth}
+                  onChange={(next) => update('autoTabWidth', next)}
+                  ariaLabel="Largura automática do dente"
+                />
+              </div>
+
+              {!autoTabWidth && (
+                <div className="flex items-center justify-between gap-2 pl-2 border-l-2 border-hairline">
+                  <span className="text-[10px] text-subtle">Largura manual do dente (mm)</span>
+                  <EditableNumberInput
+                    ariaLabel="Largura do dente em mm"
+                    value={spec.fingerWidthMm}
+                    min={4}
+                    max={40}
+                    onCommit={(val) => update('fingerWidthMm', val)}
+                    className="w-20 px-2 py-1 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs text-right focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Auto kerf toggle */}
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <span className="text-[11px] font-medium text-[var(--text-primary)]">
+                  Kerf automático
+                </span>
+                <span className="ml-1.5 text-[10px] font-mono text-subtle">
+                  ({material.kerfMm.toFixed(2)} mm)
+                </span>
+              </div>
+              <ToggleSwitch
                 checked={spec.kerfCompensation}
-                onChange={(e) => update('kerfCompensation', e.target.checked)}
-                className="accent-[var(--accent)] w-4 h-4"
+                onChange={(next) => update('kerfCompensation', next)}
+                ariaLabel="Compensação de kerf automática"
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5">
-              {(
-                [
-                  ['press', 'Press-Fit'],
-                  ['glue', 'Para Cola'],
-                  ['slip', 'Deslizante'],
-                ] as Array<[FitMode, string]>
-              ).map(([fm, label]) => (
-                <button
-                  key={fm}
-                  type="button"
-                  onClick={() => update('fitMode', fm)}
-                  className={`py-1.5 px-2 rounded-md border text-center transition-colors ${
-                    spec.fitMode === fm
-                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                      : 'border-hairline text-muted'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            {/* OpenCAMStudio-inspired Cross-Section Kerf & Material Preview */}
+            {/* Cross-Section Kerf & Material Preview */}
             <div className="p-2.5 rounded-lg border border-hairline surface-elevated">
               <div className="flex items-center justify-between text-[10px] text-muted mb-1.5">
                 <span className="flex items-center gap-1">
@@ -241,11 +677,8 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                 <span className="font-mono tabular-nums">Espessura {material.thicknessMm.toFixed(1)} mm</span>
               </div>
               <svg viewBox="0 0 220 56" className="w-full h-14">
-                {/* Left Material Sheet */}
                 <rect x="8" y="18" width="90" height="24" fill={material.colorHex} opacity="0.75" stroke={material.edgeBurnHex} strokeWidth="1" />
-                {/* Right Material Sheet */}
                 <rect x={102 + Math.max(0, material.kerfMm * 18)} y="18" width="104" height="24" fill={material.colorHex} opacity="0.75" stroke={material.edgeBurnHex} strokeWidth="1" />
-                {/* 450nm Laser Beam */}
                 <line x1="100" y1="2" x2="100" y2="48" stroke="#38bdf8" strokeWidth={Math.max(1.5, material.kerfMm * 14)} opacity="0.85" />
                 <polygon points="94,2 106,2 101,18 99,18" fill="#38bdf8" opacity="0.35" />
                 <text x="114" y="12" fill="currentColor" fontSize="8.5" fontFamily="JetBrains Mono, monospace" opacity="0.85">
@@ -269,24 +702,24 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                 value={spec.engraveLabel}
                 onChange={(e) => update('engraveLabel', e.target.value)}
                 placeholder="Ex: OFICINA 20W"
-                className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono text-xs"
+                className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono text-xs focus:outline-none focus:border-[var(--accent)]"
               />
             </div>
             <div>
               <span className="block text-[10px] text-subtle mb-1">Espaço (mm)</span>
-              <input
-                type="number"
-                min={2}
-                max={25}
+              <EditableNumberInput
+                ariaLabel="Espaçamento entre peças em mm"
                 value={spec.partSpacingMm}
-                onChange={(e) => update('partSpacingMm', Math.max(2, Math.min(25, Number(e.target.value) || 6)))}
-                className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums"
+                min={1}
+                max={30}
+                onCommit={(val) => update('partSpacingMm', val)}
+                className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
               />
             </div>
           </div>
         </div>
       ) : (
-        /* Calibration Wizards inspired by gSender & LaserGRBL */
+        /* Calibration Wizards */
         <div className="p-3.5 space-y-4">
           <div className="space-y-1">
             <h3 className="font-display font-semibold text-sm">Assistentes de Calibração</h3>
@@ -305,32 +738,37 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
             <div className="grid grid-cols-3 gap-2">
               <div>
                 <span className="block text-[10px] text-subtle mb-0.5">Início (mm)</span>
-                <input
-                  type="number"
-                  step={0.01}
+                <EditableNumberInput
+                  ariaLabel="Kerf inicial"
                   value={calSpec.kerfStartMm}
-                  onChange={(e) => setCalSpec((s) => ({ ...s, kerfStartMm: Number(e.target.value) || 0.06 }))}
+                  min={0.01}
+                  max={0.5}
+                  step={0.01}
+                  onCommit={(val) => setCalSpec((s) => ({ ...s, kerfStartMm: val }))}
                   className="w-full px-2 py-1 rounded border border-hairline surface-elevated font-mono tabular-nums"
                 />
               </div>
               <div>
                 <span className="block text-[10px] text-subtle mb-0.5">Passo (mm)</span>
-                <input
-                  type="number"
-                  step={0.01}
+                <EditableNumberInput
+                  ariaLabel="Passo de kerf"
                   value={calSpec.kerfStepMm}
-                  onChange={(e) => setCalSpec((s) => ({ ...s, kerfStepMm: Number(e.target.value) || 0.02 }))}
+                  min={0.005}
+                  max={0.1}
+                  step={0.01}
+                  onCommit={(val) => setCalSpec((s) => ({ ...s, kerfStepMm: val }))}
                   className="w-full px-2 py-1 rounded border border-hairline surface-elevated font-mono tabular-nums"
                 />
               </div>
               <div>
                 <span className="block text-[10px] text-subtle mb-0.5">Rasgos</span>
-                <input
-                  type="number"
+                <EditableNumberInput
+                  ariaLabel="Número de rasgos"
+                  value={calSpec.kerfSlots}
                   min={4}
                   max={12}
-                  value={calSpec.kerfSlots}
-                  onChange={(e) => setCalSpec((s) => ({ ...s, kerfSlots: Number(e.target.value) || 8 }))}
+                  integer
+                  onCommit={(val) => setCalSpec((s) => ({ ...s, kerfSlots: val }))}
                   className="w-full px-2 py-1 rounded border border-hairline surface-elevated font-mono tabular-nums"
                 />
               </div>
@@ -353,16 +791,22 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
               <div>
                 <span className="block text-[10px] text-subtle mb-0.5">Vel. Mín / Máx (mm/min)</span>
                 <div className="flex gap-1">
-                  <input
-                    type="number"
+                  <EditableNumberInput
+                    ariaLabel="Velocidade mínima"
                     value={calSpec.speedMin}
-                    onChange={(e) => setCalSpec((s) => ({ ...s, speedMin: Number(e.target.value) || 150 }))}
+                    min={50}
+                    max={6000}
+                    integer
+                    onCommit={(val) => setCalSpec((s) => ({ ...s, speedMin: val }))}
                     className="w-full px-2 py-1 rounded border border-hairline surface-elevated font-mono tabular-nums"
                   />
-                  <input
-                    type="number"
+                  <EditableNumberInput
+                    ariaLabel="Velocidade máxima"
                     value={calSpec.speedMax}
-                    onChange={(e) => setCalSpec((s) => ({ ...s, speedMax: Number(e.target.value) || 600 }))}
+                    min={100}
+                    max={12000}
+                    integer
+                    onCommit={(val) => setCalSpec((s) => ({ ...s, speedMax: val }))}
                     className="w-full px-2 py-1 rounded border border-hairline surface-elevated font-mono tabular-nums"
                   />
                 </div>
@@ -370,16 +814,22 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
               <div>
                 <span className="block text-[10px] text-subtle mb-0.5">Potência Mín / Máx (%)</span>
                 <div className="flex gap-1">
-                  <input
-                    type="number"
+                  <EditableNumberInput
+                    ariaLabel="Potência mínima"
                     value={calSpec.powerMin}
-                    onChange={(e) => setCalSpec((s) => ({ ...s, powerMin: Number(e.target.value) || 40 }))}
+                    min={5}
+                    max={100}
+                    integer
+                    onCommit={(val) => setCalSpec((s) => ({ ...s, powerMin: val }))}
                     className="w-full px-2 py-1 rounded border border-hairline surface-elevated font-mono tabular-nums"
                   />
-                  <input
-                    type="number"
+                  <EditableNumberInput
+                    ariaLabel="Potência máxima"
                     value={calSpec.powerMax}
-                    onChange={(e) => setCalSpec((s) => ({ ...s, powerMax: Number(e.target.value) || 100 }))}
+                    min={10}
+                    max={100}
+                    integer
+                    onCommit={(val) => setCalSpec((s) => ({ ...s, powerMax: val }))}
                     className="w-full px-2 py-1 rounded border border-hairline surface-elevated font-mono tabular-nums"
                   />
                 </div>

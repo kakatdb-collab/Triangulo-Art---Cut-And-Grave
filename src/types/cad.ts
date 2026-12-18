@@ -52,6 +52,8 @@ export type LayerRole = 'cut' | 'engrave' | 'score';
 
 export type FitMode = 'press' | 'slip' | 'glue';
 
+export type JointStyle = 'fingers' | 'flex-tabs' | 'chamfered' | 't-slot';
+
 export type LidType = 'open' | 'finger' | 'sliding' | 'hinged';
 
 export type PostProcessorId = 'grbl-laser' | 'grblhal' | 'fluidnc' | 'marlin';
@@ -359,11 +361,16 @@ export interface ParametricBoxSpec {
   widthMm: number;
   depthMm: number;
   heightMm: number;
+  dimensionMode?: 'external' | 'internal';
   lidType: LidType;
+  jointStyle?: JointStyle;
+  autoTabWidth?: boolean;
   fingerWidthMm: number;
   dividersX: number;
   dividersY: number;
+  dividerJoints?: boolean;
   fitMode: FitMode;
+  fitStrength?: number; // -1.0 (Folgado) .. 0 (Padrão) .. +1.0 (Mais Apertado)
   engraveLabel: string;
   kerfCompensation: boolean;
   partSpacingMm: number;
