@@ -648,6 +648,7 @@ export async function listCloudProjects(): Promise<SavedLaserProject[]> {
         thicknessMm: Number(data.thicknessMm ?? 3),
         kerfMm: Number(data.kerfMm ?? 0.14),
         parametricSpec: data.parametricSpec,
+        decorativeTraySpec: data.decorativeTraySpec,
         layers: Array.isArray(data.layers) ? data.layers : [],
         svgSource: typeof data.svgSource === 'string' ? data.svgSource : undefined,
         sheetConfig: data.sheetConfig,
@@ -705,6 +706,9 @@ export async function saveCloudProject(project: SavedLaserProject): Promise<Save
 
     if (project.parametricSpec) {
       baseFields.parametricSpec = project.parametricSpec;
+    }
+    if (project.decorativeTraySpec) {
+      baseFields.decorativeTraySpec = project.decorativeTraySpec;
     }
     if (project.svgSource && project.svgSource.length <= 200000) {
       baseFields.svgSource = project.svgSource;

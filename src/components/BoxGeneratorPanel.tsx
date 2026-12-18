@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Box, ChevronDown, ChevronUp, Grid, RotateCcw, Ruler } from 'lucide-react';
+import { Box, ChevronDown, ChevronUp, Gift, Grid, Loader2, RotateCcw, Ruler, Sparkles } from 'lucide-react';
 import {
   CalibrationSpec,
+  DecorativeTrayOrnament,
+  DecorativeTraySpec,
   FitMode,
   JointStyle,
   LidType,
@@ -13,12 +15,25 @@ import {
   getEffectiveClearanceOffset,
   resolveEffectiveFingerWidth,
 } from '../engine/boxGenerator';
+import {
+  buildDecorativeTrayProjectName,
+  DECORATIVE_TRAY_FONTS,
+  DECORATIVE_TRAY_ORNAMENT_OPTIONS,
+  DECORATIVE_TRAY_SIZE_PRESETS,
+  DECORATIVE_TRAY_TEXT_PRESETS,
+  DEFAULT_DECORATIVE_TRAY_SPEC,
+} from '../engine/decorativeTrayGenerator';
 
 interface BoxGeneratorPanelProps {
   spec: ParametricBoxSpec;
+  traySpec: DecorativeTraySpec;
+  activeGeneratorKind: 'box' | 'tray';
+  trayGenerating?: boolean;
   material: MaterialPreset;
   machine: MachineProfile;
   onChangeSpec: (next: ParametricBoxSpec) => void;
+  onChangeTraySpec: (next: DecorativeTraySpec) => void;
+  onActivateGeneratorKind: (kind: 'box' | 'tray') => void;
   onGenerateCalibration: (spec: CalibrationSpec) => void;
 }
 
@@ -315,12 +330,19 @@ function fitModeFromStrength(strength: number): FitMode {
 
 export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
   spec,
+  traySpec,
+  activeGeneratorKind,
+  trayGenerating = false,
   material,
   machine,
   onChangeSpec,
+  onChangeTraySpec,
+  onActivateGeneratorKind,
   onGenerateCalibration,
 }) => {
-  const [subMode, setSubMode] = useState<'box' | 'calibration'>('box');
+  const [subMode, setSubMode] = useState<'box' | 'tray' | 'calibration'>(
+    activeGeneratorKind === 'tray' ? 'tray' : 'box'
+  );
   const [calSpec, setCalSpec] = useState<CalibrationSpec>({
     kind: 'kerf-comb',
     kerfStartMm: 0.06,
@@ -333,6 +355,12 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
     gridCols: 5,
     gridRows: 5,
   });
+
+  useEffect(() => {
+    if (subMode !== 'calibration') {
+      setSubMode(activeGeneratorKind === 'tray' ? 'tray' : 'box');
+    }
+  }, [activeGeneratorKind]);
 
   const t = Math.max(1, Math.min(18, material.thicknessMm));
   const dimensionMode = spec.dimensionMode ?? 'external';
@@ -368,6 +396,29 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
     onChangeSpec({ ...spec, [key]: value });
   };
 
+  const updateTray = (patch: Partial<DecorativeTraySpec>) => {
+    const merged: DecorativeTraySpec = { ...traySpec, ...patch };
+    if (patch.name === undefined) {
+      merged.name = buildDecorativeTrayProjectName(merged);
+    }
+    onChangeTraySpec(merged);
+  };
+
+  const applyTrayProportionScale = (factor: number) => {
+    const nextW = Math.max(130, Math.min(560, Math.round(traySpec.widthMm * factor)));
+    const nextD = Math.max(85, Math.min(420, Math.round(traySpec.depthMm * factor)));
+    const nextH = Math.max(38, Math.min(140, Math.round(traySpec.sideHeightMm * factor)));
+    const nextExtra = Math.max(8, Math.min(40, Math.round(traySpec.frontTextExtraHeightMm * factor)));
+    const nextRail = Math.max(11, Math.min(28, Math.round(traySpec.bottomRailHeightMm * factor)));
+    updateTray({
+      widthMm: nextW,
+      depthMm: nextD,
+      sideHeightMm: nextH,
+      frontTextExtraHeightMm: nextExtra,
+      bottomRailHeightMm: nextRail,
+    });
+  };
+
   const updateFitStrength = (nextStrength: number) => {
     const clamped = Math.max(-1, Math.min(1, Number(nextStrength.toFixed(2))));
     onChangeSpec({
@@ -381,28 +432,44 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
 
   return (
     <div className="flex flex-col h-full overflow-y-auto text-xs">
-      {/* Sub-mode switch: Box vs Calibration Wizards */}
+      {/* Sub-mode switch: Box vs Bandeja Decorativa vs Calibration Wizards */}
       <div className="p-3 border-b border-hairline">
-        <div className="grid grid-cols-2 gap-1 p-1 rounded-lg surface-elevated">
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-lg surface-elevated">
           <button
             type="button"
-            onClick={() => setSubMode('box')}
-            className={`py-1.5 px-2 rounded-md font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+            onClick={() => {
+              setSubMode('box');
+              onActivateGeneratorKind('box');
+            }}
+            className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
               subMode === 'box' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
             }`}
           >
-            <Box className="w-3.5 h-3.5" />
-            Caixa Paramétrica
+            <Box className="w-3.5 h-3.5 shrink-0" />
+            Caixa
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSubMode('tray');
+              onActivateGeneratorKind('tray');
+            }}
+            className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
+              subMode === 'tray' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Gift className="w-3.5 h-3.5 shrink-0" />
+            Bandeja
           </button>
           <button
             type="button"
             onClick={() => setSubMode('calibration')}
-            className={`py-1.5 px-2 rounded-md font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+            className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
               subMode === 'calibration' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
             }`}
           >
-            <Grid className="w-3.5 h-3.5" />
-            Calibração {machine.laserPowerWatts}W
+            <Grid className="w-3.5 h-3.5 shrink-0" />
+            Calibrar
           </button>
         </div>
       </div>
@@ -753,6 +820,375 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                 onCommit={(val) => update('partSpacingMm', val)}
                 className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
               />
+            </div>
+          </div>
+        </div>
+      ) : subMode === 'tray' ? (
+        /* Decorative Cutout-Text Tray Studio */
+        <div className="p-3.5 space-y-4">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="font-display font-semibold text-xs flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Bandeja com Texto Recortado
+              </h3>
+              <p className="text-[10.5px] text-muted mt-0.5 leading-snug">
+                5 peças encaixáveis em {material.name} ({material.thicknessMm} mm) com letras soldadas sem peças soltas.
+              </p>
+            </div>
+            {trayGenerating && (
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)] shrink-0 mt-0.5" />
+            )}
+          </div>
+
+          {/* 1-Click Occasion / Text Presets */}
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-medium text-muted">Temas & Frases Prontas</span>
+              <button
+                type="button"
+                onClick={() => onChangeTraySpec({ ...DEFAULT_DECORATIVE_TRAY_SPEC })}
+                className="text-[10px] text-subtle hover:text-[var(--text-primary)] flex items-center gap-1"
+                title="Restaurar modelo padrão"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Padrão
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {DECORATIVE_TRAY_TEXT_PRESETS.map((preset) => {
+                const active =
+                  traySpec.frontText.trim().toLowerCase() === preset.frontText.toLowerCase();
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      updateTray({
+                        frontText: preset.frontText,
+                        ornament: preset.ornament,
+                        fontFamily: preset.fontFamily,
+                        fontWeight: preset.fontWeight,
+                        strokeBoostMm: preset.strokeBoostMm,
+                      })
+                    }
+                    className={`px-2 py-1 rounded-md border text-[10.5px] font-medium transition-colors ${
+                      active
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Custom Front Text Input & Font */}
+          <div className="space-y-2.5 pt-2 border-t border-hairline">
+            <div>
+              <label className="block text-[11px] font-medium text-muted mb-1">
+                Texto Frontal Customizado
+              </label>
+              <input
+                type="text"
+                maxLength={32}
+                value={traySpec.frontText}
+                onChange={(e) => updateTray({ frontText: e.target.value })}
+                placeholder="Ex: Te Amo, Feliz Natal, Parabéns..."
+                className="w-full px-2.5 py-1.5 rounded-md border border-hairline surface-elevated text-xs font-medium focus:outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[10.5px] font-medium text-muted mb-1">
+                Tipografia do Recorte
+              </label>
+              <select
+                value={traySpec.fontFamily}
+                onChange={(e) => {
+                  const chosen = DECORATIVE_TRAY_FONTS.find((f) => f.family === e.target.value);
+                  updateTray({
+                    fontFamily: e.target.value,
+                    fontWeight: chosen?.weight ?? 400,
+                    strokeBoostMm: chosen?.recommendedStrokeMm ?? traySpec.strokeBoostMm,
+                  });
+                }}
+                className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated text-xs focus:outline-none focus:border-[var(--accent)]"
+              >
+                {DECORATIVE_TRAY_FONTS.map((f) => (
+                  <option key={f.family} value={f.family}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Decorative Flanking Ornaments */}
+            <div>
+              <span className="block text-[10.5px] font-medium text-muted mb-1">
+                Ornamentos Laterais na Frente
+              </span>
+              <div className="grid grid-cols-3 gap-1">
+                {DECORATIVE_TRAY_ORNAMENT_OPTIONS.map((opt) => {
+                  const active = traySpec.ornament === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      title={opt.label}
+                      onClick={() => updateTray({ ornament: opt.id as DecorativeTrayOrnament })}
+                      className={`py-1.5 px-1.5 rounded-md border text-[10.5px] font-medium transition-colors truncate ${
+                        active
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {opt.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Sizes & Proportions */}
+          <div className="space-y-2.5 pt-2 border-t border-hairline">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-muted flex items-center gap-1">
+                <Ruler className="w-3.5 h-3.5" />
+                Tamanhos & Proporções
+              </span>
+              <span className="text-[10px] font-mono text-subtle tabular-nums">
+                Frente H: {Math.round(traySpec.sideHeightMm + traySpec.frontTextExtraHeightMm)} mm
+              </span>
+            </div>
+
+            {/* Quick Size / Proportion Presets */}
+            <div className="grid grid-cols-2 gap-1.5">
+              {DECORATIVE_TRAY_SIZE_PRESETS.map((sz) => {
+                const active =
+                  Math.round(traySpec.widthMm) === sz.widthMm &&
+                  Math.round(traySpec.depthMm) === sz.depthMm &&
+                  Math.round(traySpec.sideHeightMm) === sz.sideHeightMm;
+                return (
+                  <button
+                    key={sz.id}
+                    type="button"
+                    onClick={() =>
+                      updateTray({
+                        widthMm: sz.widthMm,
+                        depthMm: sz.depthMm,
+                        sideHeightMm: sz.sideHeightMm,
+                        frontTextExtraHeightMm: sz.frontTextExtraHeightMm,
+                        bottomRailHeightMm: sz.bottomRailHeightMm,
+                      })
+                    }
+                    className={`p-1.5 rounded-md border text-left transition-colors ${
+                      active
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                        : 'border-hairline surface-elevated hover:border-[var(--text-muted)]'
+                    }`}
+                  >
+                    <div
+                      className={`text-[11px] font-medium ${
+                        active ? 'text-[var(--accent)]' : 'text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {sz.label}
+                    </div>
+                    <div className="text-[9.5px] font-mono text-subtle tabular-nums">
+                      {sz.subtitle} mm
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Proportional Quick Resizer */}
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-[10px] text-subtle">Escala proporcional:</span>
+              <div className="flex gap-1">
+                {[
+                  { label: '-15%', factor: 0.85 },
+                  { label: '-10%', factor: 0.9 },
+                  { label: '+10%', factor: 1.1 },
+                  { label: '+20%', factor: 1.2 },
+                ].map((s) => (
+                  <button
+                    key={s.label}
+                    type="button"
+                    onClick={() => applyTrayProportionScale(s.factor)}
+                    className="px-1.5 py-0.5 rounded border border-hairline surface-elevated text-[10px] font-mono text-muted hover:text-[var(--text-primary)] hover:border-[var(--accent)]"
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Exact Manual Dimensions (W, D, Side H) */}
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <span className="block text-[10px] text-subtle mb-0.5">Largura (X)</span>
+                <EditableNumberInput
+                  ariaLabel="Largura da bandeja em mm"
+                  value={traySpec.widthMm}
+                  min={120}
+                  max={600}
+                  step={5}
+                  integer
+                  onCommit={(val) => updateTray({ widthMm: val })}
+                  className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <div>
+                <span className="block text-[10px] text-subtle mb-0.5">Profund. (Y)</span>
+                <EditableNumberInput
+                  ariaLabel="Profundidade da bandeja em mm"
+                  value={traySpec.depthMm}
+                  min={80}
+                  max={450}
+                  step={5}
+                  integer
+                  onCommit={(val) => updateTray({ depthMm: val })}
+                  className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <div>
+                <span className="block text-[10px] text-subtle mb-0.5">Altura Lat. (Z)</span>
+                <EditableNumberInput
+                  ariaLabel="Altura das laterais em mm"
+                  value={traySpec.sideHeightMm}
+                  min={34}
+                  max={150}
+                  step={2}
+                  integer
+                  onCommit={(val) => updateTray({ sideHeightMm: val })}
+                  className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            </div>
+
+            {/* Front Text Relief Height, Bottom Rail & Stroke Reinforcement */}
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <span className="block text-[10px] text-subtle mb-0.5">Relevo Texto (+mm)</span>
+                <EditableNumberInput
+                  ariaLabel="Altura extra do texto frontal em mm"
+                  value={traySpec.frontTextExtraHeightMm}
+                  min={0}
+                  max={45}
+                  step={2}
+                  integer
+                  onCommit={(val) => updateTray({ frontTextExtraHeightMm: val })}
+                  className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <div>
+                <span className="block text-[10px] text-subtle mb-0.5">Barra Base (mm)</span>
+                <EditableNumberInput
+                  ariaLabel="Altura da barra inferior frontal em mm"
+                  value={traySpec.bottomRailHeightMm}
+                  min={11}
+                  max={32}
+                  step={1}
+                  integer
+                  onCommit={(val) => updateTray({ bottomRailHeightMm: val })}
+                  className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-[10.5px] text-muted">Reforço da Espessura das Letras</span>
+                <span className="font-mono text-[10.5px] text-[var(--accent)] tabular-nums">
+                  +{traySpec.strokeBoostMm.toFixed(2)} mm
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.1}
+                max={2.0}
+                step={0.05}
+                value={traySpec.strokeBoostMm}
+                onChange={(e) => updateTray({ strokeBoostMm: Number(e.target.value) })}
+                className="w-full accent-[var(--accent)] cursor-pointer"
+              />
+              <div className="flex justify-between text-[9.5px] text-subtle">
+                <span>Fina (delicada)</span>
+                <span>Média (MDF 3mm)</span>
+                <span>Extra resistente</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Handles & Joinery Fit */}
+          <div className="space-y-2.5 pt-2 border-t border-hairline">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-muted">Alças Vazadas nas Laterais</span>
+              <ToggleSwitch
+                checked={traySpec.includeSideHandles}
+                onChange={(checked) => updateTray({ includeSideHandles: checked })}
+                ariaLabel="Incluir alças vazadas nas laterais"
+              />
+            </div>
+
+            {traySpec.includeSideHandles && (
+              <div>
+                <div className="flex items-center justify-between mb-0.5">
+                  <span className="text-[10px] text-subtle">Abertura da Alça</span>
+                  <span className="text-[10px] font-mono tabular-nums text-muted">
+                    {Math.round((traySpec.handleWidthPct || 0.42) * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.28}
+                  max={0.62}
+                  step={0.02}
+                  value={traySpec.handleWidthPct}
+                  onChange={(e) => updateTray({ handleWidthPct: Number(e.target.value) })}
+                  className="w-full accent-[var(--accent)] cursor-pointer"
+                />
+              </div>
+            )}
+
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-muted">Compensação de Kerf ({material.kerfMm.toFixed(2)} mm)</span>
+              <ToggleSwitch
+                checked={traySpec.kerfCompensation}
+                onChange={(checked) => updateTray({ kerfCompensation: checked })}
+                ariaLabel="Compensação de kerf na bandeja"
+              />
+            </div>
+
+            <div>
+              <span className="block text-[10.5px] text-muted mb-1">Aperto dos Encaixes</span>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { id: 'press', label: 'Pressão' },
+                    { id: 'glue', label: 'Cola' },
+                    { id: 'slip', label: 'Folgado' },
+                  ] as Array<{ id: FitMode; label: string }>
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => updateTray({ fitMode: mode.id })}
+                    className={`py-1 px-2 rounded border text-[10.5px] font-medium transition-colors ${
+                      traySpec.fitMode === mode.id
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>

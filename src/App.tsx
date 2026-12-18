@@ -41,6 +41,7 @@ import {
   CatalogCategory,
   ConsoleLogEntry,
   CutLayerConfig,
+  DecorativeTraySpec,
   DetectedHardwareInfo,
   DrawToolMode,
   GCodeProgram,
@@ -87,6 +88,10 @@ import {
   DEFAULT_MATERIALS,
 } from './data/presets';
 import { generateCalibrationPanels, generateParametricBoxPanels } from './engine/boxGenerator';
+import {
+  DEFAULT_DECORATIVE_TRAY_SPEC,
+  generateDecorativeTrayPanels,
+} from './engine/decorativeTrayGenerator';
 import {
   createStandalonePatternPanel,
   DEFAULT_PATTERN_CONFIG,
@@ -314,6 +319,7 @@ interface WorkspaceSnapshot {
   artworkElements: CadArtworkElement[];
   patternConfig: PatternOverlayConfig;
   boxSpec: ParametricBoxSpec;
+  decorativeTraySpec?: DecorativeTraySpec;
   sourceType: SavedLaserProject['sourceType'];
   sheetConfig: SheetConfig;
 }
@@ -360,6 +366,12 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [projectName, setProjectName] = useState(DEFAULT_BOX_SPEC.name);
   const [sourceType, setSourceType] = useState<SavedLaserProject['sourceType']>('parametric-box');
   const [boxSpec, setBoxSpec] = useState<ParametricBoxSpec>(DEFAULT_BOX_SPEC);
+  const [decorativeTraySpec, setDecorativeTraySpec] = useState<DecorativeTraySpec>(
+    DEFAULT_DECORATIVE_TRAY_SPEC
+  );
+  const [trayGenerating, setTrayGenerating] = useState(false);
+  const trayGenIdRef = useRef(0);
+  const trayDebounceRef = useRef<number | null>(null);
   const [layers, setLayers] = useState<CutLayerConfig[]>(() => createDefaultLayers(DEFAULT_MATERIALS[0]));
   const [panels, setPanels] = useState<CadPanel[]>(() =>
     generateParametricBoxPanels(DEFAULT_BOX_SPEC, DEFAULT_MATERIALS[0], DEFAULT_MACHINES[0], DEFAULT_SHEET_CONFIG)
@@ -2550,6 +2562,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     artworkElements,
     patternConfig,
     boxSpec,
+    decorativeTraySpec,
     sourceType,
     sheetConfig,
   });
@@ -2566,9 +2579,51 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setArtworkElements(snap.artworkElements);
     setPatternConfig(snap.patternConfig);
     setBoxSpec(snap.boxSpec);
+    if (snap.decorativeTraySpec) setDecorativeTraySpec(snap.decorativeTraySpec);
     setSourceType(snap.sourceType);
     setSheetConfig(snap.sheetConfig);
     setLastFixDetails([]);
+  };
+
+  const runGenerateDecorativeTray = (
+    targetSpec: DecorativeTraySpec,
+    targetMat: MaterialPreset,
+    targetMachine: MachineProfile,
+    targetSheet: SheetConfig,
+    debounceMs = 0
+  ) => {
+    if (trayDebounceRef.current !== null) {
+      window.clearTimeout(trayDebounceRef.current);
+      trayDebounceRef.current = null;
+    }
+    const exec = async () => {
+      const genId = ++trayGenIdRef.current;
+      setTrayGenerating(true);
+      try {
+        const nextPanels = await generateDecorativeTrayPanels(
+          targetSpec,
+          targetMat,
+          targetMachine,
+          targetSheet
+        );
+        if (genId !== trayGenIdRef.current) return;
+        setPanels(nextPanels);
+        const totalSheets = getTotalSheetCount(nextPanels, textElements);
+        if (activeSheetIndex >= totalSheets) setActiveSheetIndex(0);
+      } finally {
+        if (genId === trayGenIdRef.current) {
+          setTrayGenerating(false);
+        }
+      }
+    };
+    if (debounceMs > 0) {
+      trayDebounceRef.current = window.setTimeout(() => {
+        trayDebounceRef.current = null;
+        void exec();
+      }, debounceMs);
+    } else {
+      void exec();
+    }
   };
 
   const handleBoxSpecChange = (nextSpec: ParametricBoxSpec) => {
@@ -2584,6 +2639,43 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (activeSheetIndex >= totalSheets) setActiveSheetIndex(0);
   };
 
+  const handleTraySpecChange = (nextSpec: DecorativeTraySpec) => {
+    const textChanged = nextSpec.frontText !== decorativeTraySpec.frontText;
+    if (!textChanged) {
+      pushHistory();
+    }
+    setDecorativeTraySpec(nextSpec);
+    setProjectName(nextSpec.name);
+    setSourceType('decorative-tray');
+    setRawSvgSource(undefined);
+    setAiAudit(null);
+    runGenerateDecorativeTray(nextSpec, material, machine, sheetConfig, textChanged ? 140 : 25);
+  };
+
+  const handleActivateGeneratorKind = (kind: 'box' | 'tray') => {
+    if (kind === 'tray') {
+      if (sourceType !== 'decorative-tray') {
+        pushHistory();
+        setSourceType('decorative-tray');
+        setProjectName(decorativeTraySpec.name);
+        setRawSvgSource(undefined);
+        setAiAudit(null);
+        runGenerateDecorativeTray(decorativeTraySpec, material, machine, sheetConfig, 0);
+        if (viewportMode === 'gcode' || viewportMode === 'webcam') {
+          setViewportMode('split');
+        }
+      }
+    } else if (sourceType !== 'parametric-box') {
+      pushHistory();
+      setSourceType('parametric-box');
+      setProjectName(boxSpec.name);
+      setRawSvgSource(undefined);
+      setAiAudit(null);
+      const nextPanels = generateParametricBoxPanels(boxSpec, material, machine, sheetConfig);
+      setPanels(nextPanels);
+    }
+  };
+
   const handleSelectMaterial = (mat: MaterialPreset) => {
     pushHistory();
     setMaterial(mat);
@@ -2592,6 +2684,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     }
     if (sourceType === 'parametric-box') {
       setPanels(generateParametricBoxPanels(boxSpec, mat, machine, sheetConfig));
+    } else if (sourceType === 'decorative-tray') {
+      runGenerateDecorativeTray(decorativeTraySpec, mat, machine, sheetConfig, 0);
     }
     notify(`Material alterado para ${mat.name} (Kerf ${mat.kerfMm} mm)`);
   };
@@ -2600,6 +2694,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setMachine(nextMachine);
     if (sourceType === 'parametric-box') {
       setPanels(generateParametricBoxPanels(boxSpec, material, nextMachine, sheetConfig));
+    } else if (sourceType === 'decorative-tray') {
+      runGenerateDecorativeTray(decorativeTraySpec, material, nextMachine, sheetConfig, 0);
     }
     notify(`Perfil de máquina: ${nextMachine.name} (${nextMachine.laserPowerWatts}W)`);
   };
@@ -4360,6 +4456,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     );
     if (sourceType === 'parametric-box') {
       setPanels(generateParametricBoxPanels(boxSpec, nextMat, machine, sheetConfig));
+    } else if (sourceType === 'decorative-tray') {
+      runGenerateDecorativeTray(decorativeTraySpec, nextMat, machine, sheetConfig, 0);
     }
     notify('Parâmetros recomendados aplicados ao material e camada de corte.');
   };
@@ -4383,6 +4481,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     thicknessMm: material.thicknessMm,
     kerfMm: material.kerfMm,
     parametricSpec: sourceType === 'parametric-box' ? boxSpec : undefined,
+    decorativeTraySpec: sourceType === 'decorative-tray' ? decorativeTraySpec : undefined,
     layers,
     sheetConfig,
     sheetCount,
@@ -4471,6 +4570,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       projectName,
       sourceType,
       boxSpec,
+      decorativeTraySpec,
       panels,
       textElements,
       artworkElements,
@@ -4490,6 +4590,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       projectName,
       sourceType,
       boxSpec,
+      decorativeTraySpec,
       panels,
       textElements,
       artworkElements,
@@ -4539,6 +4640,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (data.projectName) setProjectName(data.projectName);
     if (data.sourceType) setSourceType(data.sourceType);
     if (data.boxSpec) setBoxSpec(data.boxSpec);
+    if (data.decorativeTraySpec) setDecorativeTraySpec(data.decorativeTraySpec);
     if (Array.isArray(data.panels)) {
       const hasLegacyFlatDivider =
         nextSourceType === 'parametric-box' &&
@@ -5390,7 +5492,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (proj.layers && proj.layers.length > 0) {
       setLayers(proj.layers);
     }
-    if (proj.parametricSpec) {
+    if (proj.sourceType === 'decorative-tray' && proj.decorativeTraySpec) {
+      setDecorativeTraySpec(proj.decorativeTraySpec);
+      runGenerateDecorativeTray(proj.decorativeTraySpec, matchedMat, machine, nextSheet, 0);
+    } else if (proj.parametricSpec) {
       setBoxSpec(proj.parametricSpec);
       setPanels(generateParametricBoxPanels(proj.parametricSpec, matchedMat, machine, nextSheet));
     } else if (proj.svgSource) {
@@ -6161,9 +6266,14 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           {activeTab === 'boxes' && (
             <BoxGeneratorPanel
               spec={boxSpec}
+              traySpec={decorativeTraySpec}
+              activeGeneratorKind={sourceType === 'decorative-tray' ? 'tray' : 'box'}
+              trayGenerating={trayGenerating}
               material={material}
               machine={machine}
               onChangeSpec={handleBoxSpecChange}
+              onChangeTraySpec={handleTraySpecChange}
+              onActivateGeneratorKind={handleActivateGeneratorKind}
               onGenerateCalibration={handleGenerateCalibration}
             />
           )}
@@ -6572,13 +6682,25 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     ref={viewport3DRef}
                     panels={effectivePanelsFor3D}
                     material={material}
-                    fitMode={boxSpec.fitMode}
-                    kerfCompensation={boxSpec.kerfCompensation}
+                    fitMode={sourceType === 'decorative-tray' ? decorativeTraySpec.fitMode : boxSpec.fitMode}
+                    kerfCompensation={
+                      sourceType === 'decorative-tray'
+                        ? decorativeTraySpec.kerfCompensation
+                        : boxSpec.kerfCompensation
+                    }
                     theme={theme}
                     boxDims={
                       sourceType === 'parametric-box'
                         ? { widthMm: boxSpec.widthMm, depthMm: boxSpec.depthMm, heightMm: boxSpec.heightMm }
-                        : undefined
+                        : sourceType === 'decorative-tray'
+                          ? {
+                              widthMm: decorativeTraySpec.widthMm,
+                              depthMm: decorativeTraySpec.depthMm,
+                              heightMm:
+                                decorativeTraySpec.sideHeightMm +
+                                decorativeTraySpec.frontTextExtraHeightMm,
+                            }
+                          : undefined
                     }
                     selectedPanelId={selectedPanelId}
                     onSelectPanel={(id) => {

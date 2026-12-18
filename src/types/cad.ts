@@ -376,6 +376,34 @@ export interface ParametricBoxSpec {
   partSpacingMm: number;
 }
 
+export type DecorativeTrayOrnament =
+  | 'balloons-hearts'
+  | 'hearts'
+  | 'christmas'
+  | 'stars'
+  | 'flowers'
+  | 'none';
+
+export interface DecorativeTraySpec {
+  name: string;
+  frontText: string;
+  fontFamily: string;
+  fontWeight: number;
+  italic: boolean;
+  ornament: DecorativeTrayOrnament;
+  widthMm: number;
+  depthMm: number;
+  sideHeightMm: number;
+  frontTextExtraHeightMm: number;
+  bottomRailHeightMm: number;
+  strokeBoostMm: number;
+  includeSideHandles: boolean;
+  handleWidthPct: number;
+  fitMode: FitMode;
+  kerfCompensation: boolean;
+  partSpacingMm: number;
+}
+
 export interface CalibrationSpec {
   kind: 'kerf-comb' | 'power-speed-grid';
   kerfStartMm: number;
@@ -499,7 +527,13 @@ export type CatalogCategory =
 export interface SavedLaserProject {
   id: string;
   name: string;
-  sourceType: 'parametric-box' | 'calibration-test' | 'vectorized-image' | 'imported-cad' | 'ai-generated';
+  sourceType:
+    | 'parametric-box'
+    | 'decorative-tray'
+    | 'calibration-test'
+    | 'vectorized-image'
+    | 'imported-cad'
+    | 'ai-generated';
   updatedAt: string;
   storage: 'local' | 'cloud';
   materialId: string;
@@ -507,6 +541,7 @@ export interface SavedLaserProject {
   thicknessMm: number;
   kerfMm: number;
   parametricSpec?: ParametricBoxSpec;
+  decorativeTraySpec?: DecorativeTraySpec;
   layers: CutLayerConfig[];
   svgSource?: string;
   sheetConfig?: SheetConfig;
@@ -725,6 +760,7 @@ export interface RemoteWorkspaceSnapshotData {
   projectName: string;
   sourceType: SavedLaserProject['sourceType'];
   boxSpec: ParametricBoxSpec;
+  decorativeTraySpec?: DecorativeTraySpec;
   panels: CadPanel[];
   textElements: CadTextElement[];
   artworkElements: CadArtworkElement[];

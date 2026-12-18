@@ -41,7 +41,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'name', 'sourceType', 'materialName',
-          'thicknessMm', 'kerfMm', 'parametricSpec', 'layers',
+          'thicknessMm', 'kerfMm', 'parametricSpec', 'decorativeTraySpec', 'layers',
           'svgSource', 'sheetConfig', 'sheetCount', 'patternConfig',
           'textElements', 'catalogStatus', 'category', 'tags',
           'reviewNotes', 'createdAt', 'updatedAt'
@@ -49,11 +49,12 @@ service cloud.firestore {
         && isValidId(data.ownerId)
         && (data.ownerId == request.auth.uid || isAdmin())
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
-        && data.sourceType in ['parametric-box', 'calibration-test', 'vectorized-image', 'imported-cad', 'ai-generated']
+        && data.sourceType in ['parametric-box', 'decorative-tray', 'calibration-test', 'vectorized-image', 'imported-cad', 'ai-generated']
         && data.materialName is string && data.materialName.size() >= 1 && data.materialName.size() <= 80
         && data.thicknessMm is number && data.thicknessMm >= 0.1 && data.thicknessMm <= 50
         && data.kerfMm is number && data.kerfMm >= 0 && data.kerfMm <= 2
         && (!('parametricSpec' in data) || data.parametricSpec is map)
+        && (!('decorativeTraySpec' in data) || data.decorativeTraySpec is map)
         && (!('layers' in data) || (data.layers is list && data.layers.size() <= 12 && (data.layers.size() == 0 || data.layers[0] is map)))
         && (!('svgSource' in data) || (data.svgSource is string && data.svgSource.size() <= 200000))
         && (!('sheetConfig' in data) || data.sheetConfig is map)
