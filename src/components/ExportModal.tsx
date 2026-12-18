@@ -1,5 +1,19 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Download, FileCode2, FileJson, FileText, Layers, Package, Receipt, X } from 'lucide-react';
+import {
+  AlertOctagon,
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FileCode2,
+  FileJson,
+  FileText,
+  Layers,
+  Lock,
+  Package,
+  Receipt,
+  Wrench,
+  X,
+} from 'lucide-react';
 import {
   CadArtworkElement,
   CadPanel,
@@ -14,6 +28,7 @@ import {
   PostProcessorId,
   SheetConfig,
   StartFromMode,
+  ValidationIssue,
 } from '../types/cad';
 import {
   buildEditableProjectJson,
@@ -26,6 +41,7 @@ import {
 } from '../engine/exporters';
 import { exportToLacBlob } from '../engine/lacParser';
 import { filterPanelsBySheet } from '../engine/sheetEngine';
+import { evaluatePreCutSafetyGate } from '../engine/validator';
 
 interface ExportModalProps {
   open: boolean;
@@ -47,6 +63,9 @@ interface ExportModalProps {
   jobOrigin: JobOriginAnchor;
   onChangePostProcessor: (pp: PostProcessorId) => void;
   onOpenQuoteModal?: () => void;
+  validationIssues?: ValidationIssue[];
+  onAutoFixIssues?: () => void;
+  onFocusIssue?: (id: string) => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -69,6 +88,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   jobOrigin,
   onChangePostProcessor,
   onOpenQuoteModal,
+  validationIssues = [],
+  onAutoFixIssues,
+  onFocusIssue,
 }) => {
   const [includeFrameMacro, setIncludeFrameMacro] = useState(false);
   const [previewTab, setPreviewTab] = useState<'gcode' | 'svg'>('gcode');
@@ -101,6 +123,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const svgText = useMemo(() => exportToSvg(sheetPanels, layers), [sheetPanels, layers]);
 
+  const sheetGate = useMemo(
+    () =>
+      evaluatePreCutSafetyGate({
+        validationIssues,
+        gcodeProgram,
+        activeSheetIndex: clampedSheetIdx,
+        material,
+        machine,
+      }),
+    [validationIssues, gcodeProgram, clampedSheetIdx, material, machine]
+  );
+
   if (!open) return null;
 
   return (
@@ -126,6 +160,95 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
         {/* Content */}
         <div className="p-5 overflow-y-auto space-y-4 text-xs">
+          {/* Pre-Export Quality Gate Banner */}
+          <div
+            className={`p-3 rounded-lg border space-y-2 ${
+              !sheetGate.canCut
+                ? 'border-red-500/55 bg-red-500/12 text-red-100'
+                : sheetGate.warnings.length > 0
+                  ? 'border-amber-500/45 bg-amber-500/10 text-amber-100'
+                  : 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold">
+                {!sheetGate.canCut ? (
+                  <AlertOctagon className="w-4 h-4 text-red-400 shrink-0" />
+                ) : sheetGate.warnings.length > 0 ? (
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                )}
+                <span>
+                  {!sheetGate.canCut
+                    ? `Validação Pré-Corte: ${sheetGate.blockers.length} bloqueio(s) na Chapa ${clampedSheetIdx + 1}`
+                    : sheetGate.warnings.length > 0
+                      ? `Validação Pré-Corte: liberado com ${sheetGate.warnings.length} aviso(s)`
+                      : `Chapa ${clampedSheetIdx + 1} aprovada: fechamentos e encaixes verificados`}
+                </span>
+              </div>
+              {sheetGate.autoFixableCount > 0 && onAutoFixIssues && (
+                <button
+                  type="button"
+                  onClick={onAutoFixIssues}
+                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] flex items-center gap-1"
+                >
+                  <Wrench className="w-3 h-3" />
+                  Auto-Corrigir ({sheetGate.autoFixableCount})
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              {sheetGate.pillars.map((pillar) => (
+                <div
+                  key={pillar.id}
+                  className={`px-2 py-1 rounded border text-[10px] ${
+                    pillar.status === 'fail'
+                      ? 'border-red-500/50 bg-red-950/50 text-red-200'
+                      : pillar.status === 'warning'
+                        ? 'border-amber-500/40 bg-amber-950/40 text-amber-200'
+                        : 'border-emerald-500/35 bg-emerald-950/35 text-emerald-200'
+                  }`}
+                >
+                  <div className="font-semibold flex items-center justify-between gap-1">
+                    <span className="truncate">{pillar.label}</span>
+                    <span>
+                      {pillar.status === 'fail' ? '✕' : pillar.status === 'warning' ? '!' : '✓'}
+                    </span>
+                  </div>
+                  <div className="opacity-85 truncate mt-0.5" title={pillar.detail}>
+                    {pillar.detail}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {!sheetGate.canCut && (
+              <div className="space-y-1 pt-0.5">
+                {sheetGate.blockers.slice(0, 3).map((blk) => (
+                  <div key={blk.id} className="text-[11px] flex items-start justify-between gap-2">
+                    <span>
+                      <strong>{blk.title}:</strong> {blk.message}{' '}
+                      <span className="text-amber-200">{blk.suggestedFix}</span>
+                    </span>
+                    {blk.issueId && onFocusIssue && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onFocusIssue(blk.issueId!);
+                          onClose();
+                        }}
+                        className="px-2 py-0.5 rounded border border-white/25 hover:bg-white/10 text-[10px] shrink-0"
+                      >
+                        Ver no 2D
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
           {/* Multi-Sheet Export Picker */}
           {sheetCount > 1 && (
             <div className="p-3 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] flex flex-wrap items-center justify-between gap-2">
@@ -328,6 +451,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </select>
                 <button
                   type="button"
+                  disabled={!sheetGate.canCut}
                   onClick={() =>
                     downloadTextFile(
                       gcodeProgram.lines.join('\n'),
@@ -335,10 +459,17 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       'text/plain'
                     )
                   }
-                  className="px-3 py-1.5 rounded-md btn-accent font-medium flex items-center gap-1.5 whitespace-nowrap"
+                  className="px-3 py-1.5 rounded-md btn-accent font-medium flex items-center gap-1.5 whitespace-nowrap disabled:opacity-40"
+                  title={
+                    !sheetGate.canCut
+                      ? 'Corrija os bloqueios críticos acima antes de gerar G-Code para corte'
+                      : 'Baixar G-Code validado'
+                  }
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  Baixar .nc ({gcodeProgram.lines.length} linhas)
+                  {!sheetGate.canCut ? <Lock className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
+                  {!sheetGate.canCut
+                    ? 'G-Code Bloqueado (Corrija Falhas)'
+                    : `Baixar .nc (${gcodeProgram.lines.length} linhas)`}
                 </button>
               </div>
             </div>
@@ -354,11 +485,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 Incluir macro de enquadramento (Frame) no cabeçalho
               </label>
 
-              <span className="flex items-center gap-1 text-[var(--success)] font-mono">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                {gcodeProgram.lintIssues.length === 0
-                  ? 'Linter UGS/GRBL: 0 erros'
-                  : `${gcodeProgram.lintIssues.length} alerta(s) de linter`}
+              <span
+                className={`flex items-center gap-1 font-mono ${
+                  !sheetGate.canCut
+                    ? 'text-[var(--danger)]'
+                    : sheetGate.warnings.length > 0
+                      ? 'text-[var(--warning)]'
+                      : 'text-[var(--success)]'
+                }`}
+              >
+                {!sheetGate.canCut ? (
+                  <AlertOctagon className="w-3.5 h-3.5" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                )}
+                {!sheetGate.canCut
+                  ? `${sheetGate.blockers.length} bloqueio(s) crítico(s)`
+                  : gcodeProgram.lintIssues.length === 0
+                    ? 'Escudo CAD + GRBL: 0 erros'
+                    : `${gcodeProgram.lintIssues.length} alerta(s) de linter`}
               </span>
             </div>
 

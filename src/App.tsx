@@ -4,8 +4,10 @@ import {
   Bell,
   BellOff,
   Camera,
+  Columns2,
   Cpu,
   Download,
+  ExternalLink,
   FolderKanban,
   Frame,
   Gauge,
@@ -13,7 +15,15 @@ import {
   Keyboard,
   Laptop,
   Layers,
+  LayoutGrid,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  MoreHorizontal,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PictureInPicture2,
   Radio,
   Receipt,
   Redo2,
@@ -28,6 +38,7 @@ import {
   User as UserIcon,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import {
   AiAuditReport,
@@ -58,6 +69,8 @@ import {
   MaterialPreset,
   PanelTransform3D,
   ParametricBoxSpec,
+  ParametricModelId,
+  ParametricModelSpec,
   PatternOverlayConfig,
   Point2D,
   PostProcessorId,
@@ -93,6 +106,10 @@ import {
   generateDecorativeTrayPanels,
 } from './engine/decorativeTrayGenerator';
 import {
+  generateParametricModelPanels,
+  getDefaultModelSpec,
+} from './engine/modelsGenerator';
+import {
   createStandalonePatternPanel,
   DEFAULT_PATTERN_CONFIG,
   PATTERN_CATALOG,
@@ -107,7 +124,12 @@ import {
   packPanelsWithRotation,
   scalePanelGeometry,
 } from './engine/sheetEngine';
-import { autoFixPanels, calculateCostAndTime, validatePanels } from './engine/validator';
+import {
+  autoFixPanels,
+  calculateCostAndTime,
+  evaluatePreCutSafetyGate,
+  validatePanels,
+} from './engine/validator';
 import { buildEditableProjectJson, exportToSvg, generateGCodeProgram } from './engine/exporters';
 import {
   applyRecommendationToLayers,
@@ -173,11 +195,14 @@ import {
 } from './lib/localStore';
 import {
   acknowledgeRemoteWorkspaceAction,
+  cancelAndRemoveRemoteCutJob,
   clearDriveAccessToken,
   compactGcodeForLiveFeed,
   DEFAULT_APP_ACCESS_CONFIG,
   DEFAULT_SAAS_PLANS,
   deleteCloudProject,
+  deleteRemoteCutJob,
+  deleteRemoteCutStation,
   dispatchRemoteCutJob,
   ensureUserProfile,
   getDriveAccessToken,
@@ -215,7 +240,7 @@ import { BatchReviewedItemReport } from './components/GoogleDriveLibraryTab';
 import { Canvas2DHandle, Canvas2DViewport } from './components/Canvas2DViewport';
 import { Viewport3D, Viewport3DHandle } from './components/Viewport3D';
 import { GCodeSimHandle, GCodeSimulatorViewport } from './components/GCodeSimulatorViewport';
-import { BoxGeneratorPanel } from './components/BoxGeneratorPanel';
+import { ActiveGeneratorKind, BoxGeneratorPanel } from './components/BoxGeneratorPanel';
 import { DesignStudioPanel } from './components/DesignStudioPanel';
 import { PatternPickerModal } from './components/PatternPickerModal';
 import { VectorizerPanel } from './components/VectorizerPanel';
@@ -253,6 +278,16 @@ import { AutosaveRecoveryModal } from './components/AutosaveRecoveryModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { FloatingModuleWindow } from './components/FloatingModuleWindow';
+import { DetachedModuleScreen } from './components/DetachedModuleScreen';
+import {
+  buildDetachedModuleUrl,
+  DETACHABLE_MODULES,
+  DetachableModuleId,
+  DualMonitorSnapshot,
+  dualMonitorSync,
+  parseDetachedModuleFromUrl,
+} from './engine/dualMonitorSync';
 import { vectorizeTextElementToNormalizedPaths } from './engine/textRasterVectorEngine';
 import { buildTextElementPaths } from './engine/vectorFont';
 import { buildArtworkElementPaths } from './engine/artworkEngine';
@@ -320,6 +355,7 @@ interface WorkspaceSnapshot {
   patternConfig: PatternOverlayConfig;
   boxSpec: ParametricBoxSpec;
   decorativeTraySpec?: DecorativeTraySpec;
+  parametricModelSpec?: ParametricModelSpec;
   sourceType: SavedLaserProject['sourceType'];
   sheetConfig: SheetConfig;
 }
@@ -368,6 +404,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [boxSpec, setBoxSpec] = useState<ParametricBoxSpec>(DEFAULT_BOX_SPEC);
   const [decorativeTraySpec, setDecorativeTraySpec] = useState<DecorativeTraySpec>(
     DEFAULT_DECORATIVE_TRAY_SPEC
+  );
+  const [parametricModelSpec, setParametricModelSpec] = useState<ParametricModelSpec>(() =>
+    getDefaultModelSpec('phone-stand')
   );
   const [trayGenerating, setTrayGenerating] = useState(false);
   const trayGenIdRef = useRef(0);
@@ -557,6 +596,27 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   activeCutSessionRef.current = activeCutSession;
 
   const [completedSheetIndices, setCompletedSheetIndices] = useState<number[]>([]);
+
+  // Modular Workspace & Dual-Monitor Layout State
+  const [sidebarWidthPx, setSidebarWidthPx] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('cag_sidebar_width_px'));
+      if (Number.isFinite(saved) && saved >= 260 && saved <= 480) return saved;
+    } catch {
+      // ignore
+    }
+    return 320;
+  });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+  const [splitRatio, setSplitRatio] = useState<number>(0.5);
+  const [zenMode, setZenMode] = useState<boolean>(false);
+  const [floatingModules, setFloatingModules] = useState<DetachableModuleId[]>([]);
+  const [floatingZOrder, setFloatingZOrder] = useState<DetachableModuleId[]>([]);
+  const [layoutMenuOpen, setLayoutMenuOpen] = useState<boolean>(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState<boolean>(false);
+  const [activeSplitter, setActiveSplitter] = useState<'sidebar' | 'split' | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const latestDualSnapshotRef = useRef<DualMonitorSnapshot | null>(null);
   const lastCompletedEventRef = useRef<{
     id: string;
     projectName: string;
@@ -1138,24 +1198,48 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           }).catch(() => {});
         } else if (cmd === 'cancel') {
           runningMeta.cancelledByRemote = true;
-          void grblController.emergencyStop();
-          void updateRemoteJobExecution(liveDoc.id, {
-            status: 'cancelled',
-            currentLine: machineState.jobLineCurrent,
-            progressPct:
-              runningMeta.totalLines > 0
-                ? Math.round((machineState.jobLineCurrent / runningMeta.totalLines) * 100)
-                : 0,
-            controlCommand: 'none',
-            markFinished: true,
-          }).catch(() => {});
           activeRemoteJobRef.current = null;
+          setActiveCutSession(null);
+          void grblController.cancelJob('Corte cancelado remotamente');
+          void deleteRemoteCutJob(liveDoc.id).catch(() =>
+            updateRemoteJobExecution(liveDoc.id, {
+              status: 'cancelled',
+              currentLine: machineState.jobLineCurrent,
+              progressPct:
+                runningMeta.totalLines > 0
+                  ? Math.round((machineState.jobLineCurrent / runningMeta.totalLines) * 100)
+                  : 0,
+              controlCommand: 'none',
+              markFinished: true,
+            }).catch(() => {})
+          );
+          void upsertRemoteStation({
+            stationId: instanceId,
+            stationName: instanceLabel,
+            machineName: machine.name,
+            portLabel: machineState.portLabel,
+            laserPowerWatts: machine.laserPowerWatts,
+            connected: machineState.connected,
+            acceptingRemoteJobs: hostStationEnabled && machineState.connected,
+            machineStatus: 'Idle',
+            activeJobId: null,
+            activeProjectName: null,
+            progressPct: 0,
+            bedWidthMm: machine.bedWidthMm,
+            bedHeightMm: machine.bedHeightMm,
+            sMax: machine.sMax,
+            postProcessor: machine.postProcessor,
+            materialName: material.name,
+            thicknessMm: material.thicknessMm,
+            kerfMm: material.kerfMm,
+          }).catch(() => {});
+          notify('Corte remoto cancelado — laser parado e item removido da fila.');
         }
       }
       return;
     }
 
-    // 2. Auto-cancel queued jobs targeted to this station if user pressed Cancel before start
+    // 2. Auto-remove queued jobs targeted to this station if user pressed Cancel before start
     const cancelledQueued = remoteJobs.find(
       (j) =>
         j.targetStationId === instanceId &&
@@ -1163,13 +1247,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         j.controlCommand === 'cancel'
     );
     if (cancelledQueued) {
-      void updateRemoteJobExecution(cancelledQueued.id, {
-        status: 'cancelled',
-        currentLine: 0,
-        progressPct: 0,
-        controlCommand: 'none',
-        markFinished: true,
-      }).catch(() => {});
+      void deleteRemoteCutJob(cancelledQueued.id).catch(() =>
+        updateRemoteJobExecution(cancelledQueued.id, {
+          status: 'cancelled',
+          currentLine: 0,
+          progressPct: 0,
+          controlCommand: 'none',
+          markFinished: true,
+        }).catch(() => {})
+      );
       return;
     }
 
@@ -1699,17 +1785,73 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     await grblController.resumeJob();
   };
 
+  const handleMachineCancelJob = async () => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'emergency_stop' });
+      const activeJob = findActiveRemoteJobForTarget();
+      if (activeJob) {
+        await cancelAndRemoveRemoteCutJob(
+          activeJob.id,
+          activeJob.status === 'running' || activeJob.status === 'paused'
+        ).catch(() => {});
+      }
+      setActiveCutSession(null);
+      notify(`Corte cancelado em "${remoteLabel}" e removido da fila.`);
+      return;
+    }
+    const activeRemote = activeRemoteJobRef.current;
+    if (activeRemote) {
+      activeRemote.cancelledByRemote = true;
+      activeRemoteJobRef.current = null;
+      void deleteRemoteCutJob(activeRemote.id).catch(() => {});
+    }
+    setActiveCutSession(null);
+    await grblController.cancelJob('Corte cancelado pelo operador');
+    if (user && (hostStationEnabled || machineState.connected)) {
+      void upsertRemoteStation({
+        stationId: instanceId,
+        stationName: instanceLabel,
+        machineName: machine.name,
+        portLabel: machineState.portLabel,
+        laserPowerWatts: machine.laserPowerWatts,
+        connected: machineState.connected,
+        acceptingRemoteJobs: hostStationEnabled && machineState.connected,
+        machineStatus: 'Idle',
+        activeJobId: null,
+        activeProjectName: null,
+        progressPct: 0,
+        bedWidthMm: machine.bedWidthMm,
+        bedHeightMm: machine.bedHeightMm,
+        sMax: machine.sMax,
+        postProcessor: machine.postProcessor,
+        materialName: material.name,
+        thicknessMm: material.thicknessMm,
+        kerfMm: material.kerfMm,
+      }).catch(() => {});
+    }
+    notify('Corte cancelado — laser desligado, máquina destravada (Idle) e fila limpa.');
+  };
+
   const handleMachineEmergencyStop = async () => {
     if (isControllingRemote && activeRemoteStationId) {
       sendRemoteMachineAction({ type: 'emergency_stop' });
       const activeJob = findActiveRemoteJobForTarget();
       if (activeJob) {
-        void sendRemoteJobControlCommand(activeJob.id, 'cancel').catch(() => {});
+        void cancelAndRemoveRemoteCutJob(activeJob.id, true).catch(() => {});
       }
-      notify(`PARADA DE EMERGÊNCIA enviada para "${remoteLabel}"!`);
+      setActiveCutSession(null);
+      notify(`PARADA DE EMERGÊNCIA enviada para "${remoteLabel}" e fila limpa!`);
       return;
     }
+    const activeRemote = activeRemoteJobRef.current;
+    if (activeRemote) {
+      activeRemote.cancelledByRemote = true;
+      activeRemoteJobRef.current = null;
+      void deleteRemoteCutJob(activeRemote.id).catch(() => {});
+    }
+    setActiveCutSession(null);
     await grblController.emergencyStop();
+    notify('PARADA DE EMERGÊNCIA acionada — laser desligado e processo encerrado.');
   };
 
   const handleMachineFeedOverride = async (deltaPct: number) => {
@@ -2313,6 +2455,25 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     [activeSheetPanelsForGCode, layers, machine, startFrom, jobOrigin, sheetConfig.heightMm]
   );
 
+  const preCutGate = useMemo(
+    () =>
+      evaluatePreCutSafetyGate({
+        validationIssues,
+        gcodeProgram,
+        activeSheetIndex,
+        material,
+        machine,
+      }),
+    [validationIssues, gcodeProgram, activeSheetIndex, material, machine]
+  );
+
+  const focusValidationIssueOnCanvas = (id: string) => {
+    setFocusedIssueId(id);
+    const found = validationIssues.find((i) => i.id === id);
+    if (found?.sheetIndex !== undefined) setActiveSheetIndex(found.sheetIndex);
+    if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+  };
+
   // Build exact GCodeProgram from raw G-Code lines (used when Host runs a remote job or Remote PC renders live feed)
   const buildProgramFromGcodeLines = (
     rawLines: string[],
@@ -2563,6 +2724,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     patternConfig,
     boxSpec,
     decorativeTraySpec,
+    parametricModelSpec,
     sourceType,
     sheetConfig,
   });
@@ -2580,6 +2742,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setPatternConfig(snap.patternConfig);
     setBoxSpec(snap.boxSpec);
     if (snap.decorativeTraySpec) setDecorativeTraySpec(snap.decorativeTraySpec);
+    if (snap.parametricModelSpec) setParametricModelSpec(snap.parametricModelSpec);
     setSourceType(snap.sourceType);
     setSheetConfig(snap.sheetConfig);
     setLastFixDetails([]);
@@ -2652,7 +2815,39 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     runGenerateDecorativeTray(nextSpec, material, machine, sheetConfig, textChanged ? 140 : 25);
   };
 
-  const handleActivateGeneratorKind = (kind: 'box' | 'tray') => {
+  const handleModelSpecChange = (nextSpec: ParametricModelSpec) => {
+    pushHistory();
+    setParametricModelSpec(nextSpec);
+    setProjectName(nextSpec.name);
+    setSourceType('parametric-model');
+    setRawSvgSource(undefined);
+    setAiAudit(null);
+    const nextPanels = generateParametricModelPanels(nextSpec, material, machine, sheetConfig);
+    setPanels(nextPanels);
+    const totalSheets = getTotalSheetCount(nextPanels, textElements);
+    if (activeSheetIndex >= totalSheets) setActiveSheetIndex(0);
+  };
+
+  const handleSelectParametricModel = (modelId: ParametricModelId) => {
+    const nextSpec =
+      parametricModelSpec.modelId === modelId
+        ? parametricModelSpec
+        : getDefaultModelSpec(modelId);
+    pushHistory();
+    setParametricModelSpec(nextSpec);
+    setProjectName(nextSpec.name);
+    setSourceType('parametric-model');
+    setRawSvgSource(undefined);
+    setAiAudit(null);
+    const nextPanels = generateParametricModelPanels(nextSpec, material, machine, sheetConfig);
+    setPanels(nextPanels);
+    setActiveSheetIndex(0);
+    if (viewportMode === 'gcode' || viewportMode === 'webcam') {
+      setViewportMode('split');
+    }
+  };
+
+  const handleActivateGeneratorKind = (kind: ActiveGeneratorKind) => {
     if (kind === 'tray') {
       if (sourceType !== 'decorative-tray') {
         pushHistory();
@@ -2665,6 +2860,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           setViewportMode('split');
         }
       }
+    } else if (kind === 'model') {
+      if (sourceType !== 'parametric-model') {
+        handleSelectParametricModel(parametricModelSpec.modelId);
+      }
     } else if (sourceType !== 'parametric-box') {
       pushHistory();
       setSourceType('parametric-box');
@@ -2673,6 +2872,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setAiAudit(null);
       const nextPanels = generateParametricBoxPanels(boxSpec, material, machine, sheetConfig);
       setPanels(nextPanels);
+      if (viewportMode === 'gcode' || viewportMode === 'webcam') {
+        setViewportMode('split');
+      }
     }
   };
 
@@ -2686,6 +2888,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setPanels(generateParametricBoxPanels(boxSpec, mat, machine, sheetConfig));
     } else if (sourceType === 'decorative-tray') {
       runGenerateDecorativeTray(decorativeTraySpec, mat, machine, sheetConfig, 0);
+    } else if (sourceType === 'parametric-model') {
+      setPanels(generateParametricModelPanels(parametricModelSpec, mat, machine, sheetConfig));
     }
     notify(`Material alterado para ${mat.name} (Kerf ${mat.kerfMm} mm)`);
   };
@@ -2696,6 +2900,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setPanels(generateParametricBoxPanels(boxSpec, material, nextMachine, sheetConfig));
     } else if (sourceType === 'decorative-tray') {
       runGenerateDecorativeTray(decorativeTraySpec, material, nextMachine, sheetConfig, 0);
+    } else if (sourceType === 'parametric-model') {
+      setPanels(generateParametricModelPanels(parametricModelSpec, material, nextMachine, sheetConfig));
     }
     notify(`Perfil de máquina: ${nextMachine.name} (${nextMachine.laserPowerWatts}W)`);
   };
@@ -3434,6 +3640,14 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleDispatchRemoteJob = async (targetStation: RemoteCutStation) => {
+    if (!preCutGate.canCut) {
+      const firstBlocker = preCutGate.blockers[0];
+      if (firstBlocker?.issueId) focusValidationIssueOnCanvas(firstBlocker.issueId);
+      setActiveTab('validator');
+      const msg = `Corte remoto bloqueado: ${firstBlocker?.title || 'falha crítica de geometria'}. ${firstBlocker?.suggestedFix || 'Corrija no Validador antes de enviar.'}`;
+      notify(msg);
+      throw new Error(msg);
+    }
     if (!user) {
       setAccountOpen(true);
       throw new Error('Faça login para enviar cortes remotos.');
@@ -3460,14 +3674,88 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleSendRemoteJobCommand = async (jobId: string, command: RemoteControlCommand) => {
+    const job = remoteJobs.find((j) => j.id === jobId);
+    if (command === 'cancel') {
+      // If this exact job is running locally on this PC, stop & unlock GRBL immediately
+      if (activeRemoteJobRef.current?.id === jobId || job?.targetStationId === instanceId) {
+        if (activeRemoteJobRef.current?.id === jobId) {
+          activeRemoteJobRef.current.cancelledByRemote = true;
+          activeRemoteJobRef.current = null;
+        }
+        setActiveCutSession(null);
+        if (machineState.jobRunning || machineState.jobPaused) {
+          void grblController.cancelJob('Corte cancelado na fila');
+        }
+      }
+      const isRunningOrPaused = job?.status === 'running' || job?.status === 'paused';
+      await cancelAndRemoveRemoteCutJob(jobId, isRunningOrPaused);
+      notify('Corte cancelado e removido da fila com sucesso.');
+      return;
+    }
     await sendRemoteJobControlCommand(jobId, command);
     notify(
       command === 'pause'
         ? 'Comando remoto de pausa enviado.'
-        : command === 'resume'
-          ? 'Comando remoto para retomar corte enviado.'
-          : 'Comando remoto de cancelamento enviado.'
+        : 'Comando remoto para retomar corte enviado.'
     );
+  };
+
+  const handleDeleteRemoteJob = async (jobId: string) => {
+    if (activeRemoteJobRef.current?.id === jobId) {
+      activeRemoteJobRef.current.cancelledByRemote = true;
+      activeRemoteJobRef.current = null;
+      setActiveCutSession(null);
+      if (machineState.jobRunning || machineState.jobPaused) {
+        void grblController.cancelJob('Corte excluído da fila');
+      }
+    }
+    await deleteRemoteCutJob(jobId);
+    notify('Item removido da fila de corte.');
+  };
+
+  const handleClearFinishedRemoteJobs = async () => {
+    const finished = remoteJobs.filter(
+      (j) => j.status === 'completed' || j.status === 'cancelled' || j.status === 'failed'
+    );
+    if (finished.length === 0) return;
+    await Promise.all(finished.map((j) => deleteRemoteCutJob(j.id).catch(() => {})));
+    notify(`${finished.length} registro(s) concluído(s)/cancelado(s) removidos da fila.`);
+  };
+
+  const handleDeleteRemoteStation = async (stationId: string) => {
+    if (stationId === instanceId) {
+      notify('Não é possível excluir a estação do computador atual.');
+      return;
+    }
+    const target = remoteStations.find((s) => s.id === stationId);
+    if (activeRemoteStationId === stationId) {
+      setActiveRemoteStationId(null);
+      lastSyncedRevisionRef.current = 0;
+      lastSyncedFingerprintRef.current = '';
+    }
+    await deleteRemoteCutStation(stationId);
+    notify(`Estação "${target?.stationName || 'remota'}" removida da lista.`);
+  };
+
+  const handleCleanupOfflineStations = async () => {
+    const now = Date.now();
+    const offline = remoteStations.filter((st) => {
+      if (st.id === instanceId) return false;
+      const ms = Date.parse(st.updatedAt || '');
+      const ageSec = Number.isFinite(ms) ? (now - ms) / 1000 : 9999;
+      return !st.connected || ageSec >= 180;
+    });
+    if (offline.length === 0) {
+      notify('Nenhuma estação offline para remover.');
+      return;
+    }
+    if (activeRemoteStationId && offline.some((s) => s.id === activeRemoteStationId)) {
+      setActiveRemoteStationId(null);
+      lastSyncedRevisionRef.current = 0;
+      lastSyncedFingerprintRef.current = '';
+    }
+    await Promise.all(offline.map((s) => deleteRemoteCutStation(s.id).catch(() => {})));
+    notify(`${offline.length} estação(ões) offline removida(s) da lista.`);
   };
 
   const handleToggleSoundMuted = () => {
@@ -3502,6 +3790,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleRequestStartCut = (linesToRun: string[]) => {
+    if (!preCutGate.canCut) {
+      const firstBlocker = preCutGate.blockers[0];
+      if (firstBlocker?.issueId) focusValidationIssueOnCanvas(firstBlocker.issueId);
+      setActiveTab('validator');
+      notify(
+        `Corte bloqueado pelo Escudo Pré-Corte (${preCutGate.blockers.length} falha(s) crítica(s)): ${firstBlocker?.title || 'verifique fechamentos e encaixes'}. ${firstBlocker?.suggestedFix || ''}`
+      );
+      return;
+    }
     if (isControllingRemote && activeRemoteStation) {
       if (!user) {
         setAccountOpen(true);
@@ -3643,6 +3940,22 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         jobOrigin,
         sheetHeightMm: sheetConfig.heightMm,
       });
+      const freshGate = evaluatePreCutSafetyGate({
+        validationIssues: validatePanels(effectivePanelsFull, material, nextMachine, sheetConfig),
+        gcodeProgram: freshProgram,
+        activeSheetIndex,
+        material,
+        machine: nextMachine,
+      });
+      if (!freshGate.canCut) {
+        const firstBlocker = freshGate.blockers[0];
+        if (firstBlocker?.issueId) focusValidationIssueOnCanvas(firstBlocker.issueId);
+        setActiveTab('validator');
+        notify(
+          `Máquina salva, mas o corte foi bloqueado (${freshGate.blockers.length} falha(s) crítica(s)): ${firstBlocker?.title || 'corrija fechamentos e encaixes'}.`
+        );
+        return;
+      }
       if (isControllingRemote && activeRemoteStation) {
         void dispatchRemoteCutJob({
           targetStationId: activeRemoteStation.id,
@@ -4458,6 +4771,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setPanels(generateParametricBoxPanels(boxSpec, nextMat, machine, sheetConfig));
     } else if (sourceType === 'decorative-tray') {
       runGenerateDecorativeTray(decorativeTraySpec, nextMat, machine, sheetConfig, 0);
+    } else if (sourceType === 'parametric-model') {
+      setPanels(generateParametricModelPanels(parametricModelSpec, nextMat, machine, sheetConfig));
     }
     notify('Parâmetros recomendados aplicados ao material e camada de corte.');
   };
@@ -4482,6 +4797,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     kerfMm: material.kerfMm,
     parametricSpec: sourceType === 'parametric-box' ? boxSpec : undefined,
     decorativeTraySpec: sourceType === 'decorative-tray' ? decorativeTraySpec : undefined,
+    parametricModelSpec: sourceType === 'parametric-model' ? parametricModelSpec : undefined,
     layers,
     sheetConfig,
     sheetCount,
@@ -4501,6 +4817,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         projectName: data.projectName,
         sourceType: data.sourceType,
         boxSpec: data.boxSpec,
+        parametricModelSpec: data.parametricModelSpec,
         panels: data.panels.map((p) => ({
           id: p.id,
           x: Math.round(p.nestedX * 100),
@@ -4571,6 +4888,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       sourceType,
       boxSpec,
       decorativeTraySpec,
+      parametricModelSpec,
       panels,
       textElements,
       artworkElements,
@@ -4591,6 +4909,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       sourceType,
       boxSpec,
       decorativeTraySpec,
+      parametricModelSpec,
       panels,
       textElements,
       artworkElements,
@@ -4641,6 +4960,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (data.sourceType) setSourceType(data.sourceType);
     if (data.boxSpec) setBoxSpec(data.boxSpec);
     if (data.decorativeTraySpec) setDecorativeTraySpec(data.decorativeTraySpec);
+    if (data.parametricModelSpec) setParametricModelSpec(data.parametricModelSpec);
     if (Array.isArray(data.panels)) {
       const hasLegacyFlatDivider =
         nextSourceType === 'parametric-box' &&
@@ -5495,6 +5815,11 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (proj.sourceType === 'decorative-tray' && proj.decorativeTraySpec) {
       setDecorativeTraySpec(proj.decorativeTraySpec);
       runGenerateDecorativeTray(proj.decorativeTraySpec, matchedMat, machine, nextSheet, 0);
+    } else if (proj.sourceType === 'parametric-model' && proj.parametricModelSpec) {
+      setParametricModelSpec(proj.parametricModelSpec);
+      setPanels(
+        generateParametricModelPanels(proj.parametricModelSpec, matchedMat, machine, nextSheet)
+      );
     } else if (proj.parametricSpec) {
       setBoxSpec(proj.parametricSpec);
       setPanels(generateParametricBoxPanels(proj.parametricSpec, matchedMat, machine, nextSheet));
@@ -5581,6 +5906,295 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setMachines((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
   };
 
+  // Modular Layout: Draggable Sidebar & 2D/3D Split Resizers
+  useEffect(() => {
+    if (!activeSplitter) return;
+    const onPointerMove = (e: PointerEvent) => {
+      if (activeSplitter === 'sidebar') {
+        const clamped = Math.max(260, Math.min(460, Math.round(e.clientX)));
+        setSidebarWidthPx(clamped);
+        try {
+          localStorage.setItem('cag_sidebar_width_px', String(clamped));
+        } catch {
+          // ignore
+        }
+      } else if (activeSplitter === 'split' && splitContainerRef.current) {
+        const rect = splitContainerRef.current.getBoundingClientRect();
+        if (rect.width > 120) {
+          const ratio = Math.max(0.25, Math.min(0.75, (e.clientX - rect.left) / rect.width));
+          setSplitRatio(ratio);
+        }
+      }
+    };
+    const onPointerUp = () => setActiveSplitter(null);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+  }, [activeSplitter]);
+
+  // Close top popovers on Escape
+  useEffect(() => {
+    if (!layoutMenuOpen && !moreMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLayoutMenuOpen(false);
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [layoutMenuOpen, moreMenuOpen]);
+
+  const bringFloatingToFront = (moduleId: DetachableModuleId) => {
+    setFloatingZOrder((prev) => [...prev.filter((id) => id !== moduleId), moduleId]);
+  };
+
+  const toggleFloatingModule = (moduleId: DetachableModuleId) => {
+    setFloatingModules((prev) => {
+      if (prev.includes(moduleId)) {
+        return prev.filter((id) => id !== moduleId);
+      }
+      bringFloatingToFront(moduleId);
+      return [...prev, moduleId];
+    });
+  };
+
+  const applyWorkspacePreset = (
+    preset: 'studio' | 'focus-2d' | 'cut-station' | 'dual-monitor' | 'zen'
+  ) => {
+    setLayoutMenuOpen(false);
+    if (preset === 'studio') {
+      setZenMode(false);
+      setSidebarCollapsed(false);
+      setSidebarWidthPx(320);
+      setSplitRatio(0.5);
+      setViewportMode('split');
+      setShowLayersBar(true);
+      setFloatingModules([]);
+      notify('Layout "Estúdio Completo" aplicado.');
+    } else if (preset === 'focus-2d') {
+      setZenMode(false);
+      setSidebarCollapsed(false);
+      setViewportMode('2d');
+      setShowLayersBar(false);
+      setFloatingModules([]);
+      notify('Layout "Foco 2D CAD" aplicado.');
+    } else if (preset === 'cut-station') {
+      setZenMode(false);
+      setSidebarCollapsed(false);
+      setActiveTab('machine');
+      setViewportMode('gcode');
+      setShowLayersBar(true);
+      setFloatingModules(['camera']);
+      setFloatingZOrder(['camera']);
+      notify('Layout "Estação de Corte" aplicado com Câmera flutuante.');
+    } else if (preset === 'dual-monitor') {
+      setZenMode(false);
+      setSidebarCollapsed(false);
+      setViewportMode('2d');
+      setShowLayersBar(true);
+      setFloatingModules([]);
+      notify('Monitor 1 configurado para 2D CAD — abra 3D, Simulador ou Câmera no 2º Monitor pelo menu Layout.');
+    } else if (preset === 'zen') {
+      setZenMode(true);
+      setSidebarCollapsed(true);
+      setShowLayersBar(false);
+      notify('Modo Tela Limpa (Zen) ativado — clique em Zen para restaurar os painéis.');
+    }
+  };
+
+  // Dual-Monitor Live Snapshot Publisher (Monitor 1 -> Monitor 2 via BroadcastChannel + localStorage)
+  const dualMonitorBoxDims = useMemo(
+    () =>
+      sourceType === 'decorative-tray'
+        ? {
+            widthMm: decorativeTraySpec.widthMm,
+            depthMm: decorativeTraySpec.depthMm,
+            heightMm: decorativeTraySpec.sideHeightMm + decorativeTraySpec.frontTextExtraHeightMm,
+          }
+        : sourceType === 'parametric-model'
+          ? {
+              widthMm: parametricModelSpec.widthMm,
+              depthMm: parametricModelSpec.depthMm,
+              heightMm: parametricModelSpec.heightMm,
+            }
+          : {
+              widthMm: boxSpec.widthMm,
+              depthMm: boxSpec.depthMm,
+              heightMm: boxSpec.heightMm,
+            },
+    [
+      sourceType,
+      decorativeTraySpec,
+      parametricModelSpec.widthMm,
+      parametricModelSpec.depthMm,
+      parametricModelSpec.heightMm,
+      boxSpec.widthMm,
+      boxSpec.depthMm,
+      boxSpec.heightMm,
+    ]
+  );
+
+  const activeFitMode =
+    sourceType === 'decorative-tray'
+      ? decorativeTraySpec.fitMode
+      : sourceType === 'parametric-model'
+        ? parametricModelSpec.fitMode
+        : boxSpec.fitMode;
+
+  const activeKerfCompensation =
+    sourceType === 'decorative-tray'
+      ? decorativeTraySpec.kerfCompensation
+      : sourceType === 'parametric-model'
+        ? parametricModelSpec.kerfCompensation
+        : boxSpec.kerfCompensation;
+
+  useEffect(() => {
+    const snap: DualMonitorSnapshot = {
+      version: 1,
+      updatedAt: Date.now(),
+      projectName,
+      theme,
+      panels: effectivePanelsFor3D,
+      activeSheetPanels: activeSheetPanelsFor2D,
+      allPanelsCountBySheet,
+      textElements,
+      artworkElements,
+      material,
+      machine,
+      sheetConfig,
+      activeSheetIndex,
+      sheetCount,
+      completedSheetIndices,
+      layers,
+      laserPresetMode,
+      boxDims: dualMonitorBoxDims,
+      fitMode: activeFitMode,
+      kerfCompensation: activeKerfCompensation,
+      selectedPanelId,
+      gcodeProgram,
+      activeCutProgram: isControllingRemote
+        ? remoteLiveProgram
+        : activeCutSession?.program ?? null,
+      activeCutSheetIndex: isControllingRemote
+        ? remoteLiveCutMeta?.sheetIndex ?? null
+        : activeCutSession?.sheetIndex ?? null,
+      liveCutMeta: isControllingRemote ? remoteLiveCutMeta : localLiveCutMeta,
+      machineState: effectiveMachineState,
+      remoteStationName: isControllingRemote ? activeRemoteStation?.stationName ?? null : null,
+      cameraFrameDataUrl:
+        remoteLiveFeed?.frameDataUrl || cameraOverlay.snapshotDataUrl || null,
+      cameraSourceLabel: laserCameraStation
+        ? `Câmera da Laser · ${laserCameraStation.stationName}`
+        : webcamActive
+          ? `Câmera Local · ${instanceLabel}`
+          : null,
+    };
+    latestDualSnapshotRef.current = snap;
+    const timer = window.setTimeout(() => {
+      dualMonitorSync.publishSnapshot(snap);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [
+    projectName,
+    theme,
+    effectivePanelsFor3D,
+    activeSheetPanelsFor2D,
+    allPanelsCountBySheet,
+    textElements,
+    artworkElements,
+    material,
+    machine,
+    sheetConfig,
+    activeSheetIndex,
+    sheetCount,
+    completedSheetIndices,
+    layers,
+    laserPresetMode,
+    dualMonitorBoxDims,
+    sourceType,
+    activeFitMode,
+    activeKerfCompensation,
+    selectedPanelId,
+    gcodeProgram,
+    isControllingRemote,
+    remoteLiveProgram,
+    activeCutSession,
+    remoteLiveCutMeta,
+    localLiveCutMeta,
+    effectiveMachineState,
+    activeRemoteStation?.stationName,
+    remoteLiveFeed?.frameDataUrl,
+    cameraOverlay.snapshotDataUrl,
+    laserCameraStation,
+    webcamActive,
+    instanceLabel,
+  ]);
+
+  // Listen for interactive actions coming back from Monitor 2 windows
+  const dualActionHandlersRef = useRef({
+    handleUpdatePanel3D,
+    handleUpdateLayer,
+    handleSelectLaserPresetMode,
+    handleMachinePause,
+    handleMachineResume,
+    handleMachineCancelJob,
+    handleMachineEmergencyStop,
+  });
+  dualActionHandlersRef.current = {
+    handleUpdatePanel3D,
+    handleUpdateLayer,
+    handleSelectLaserPresetMode,
+    handleMachinePause,
+    handleMachineResume,
+    handleMachineCancelJob,
+    handleMachineEmergencyStop,
+  };
+
+  useEffect(() => {
+    return dualMonitorSync.subscribeActions((action) => {
+      const h = dualActionHandlersRef.current;
+      switch (action.type) {
+        case 'sync_request':
+          if (latestDualSnapshotRef.current) {
+            dualMonitorSync.publishSnapshot(latestDualSnapshotRef.current);
+          }
+          break;
+        case 'select_panel':
+          setSelectedPanelId(action.panelId);
+          setSelectedPanelIds(action.panelId ? [action.panelId] : []);
+          break;
+        case 'update_panel_3d':
+          h.handleUpdatePanel3D(action.panelId, action.transform3D);
+          break;
+        case 'select_sheet':
+          setActiveSheetIndex(action.sheetIndex);
+          break;
+        case 'update_layer':
+          h.handleUpdateLayer(action.layerId, action.patch);
+          break;
+        case 'select_preset_mode':
+          h.handleSelectLaserPresetMode(action.mode);
+          break;
+        case 'pause_job':
+          void h.handleMachinePause();
+          break;
+        case 'resume_job':
+          void h.handleMachineResume();
+          break;
+        case 'cancel_job':
+          void h.handleMachineCancelJob();
+          break;
+        case 'emergency_stop':
+          void h.handleMachineEmergencyStop();
+          break;
+      }
+    });
+  }, []);
+
   const criticalIssuesCount = validationIssues.filter((i) => i.severity === 'critical').length;
   const isAdmin = isStrictGoogleAdminUser(user);
   const activePlan =
@@ -5592,7 +6206,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     : null;
 
   const navTabs: Array<[WorkspaceTab, string]> = [
-    ['boxes', 'Caixas'],
+    ['boxes', 'Modelos'],
     ['studio', 'Padrões, Foto & Texto'],
     ['vectorizer', 'Vetorizador'],
     ['validator', 'Validador'],
@@ -5660,103 +6274,116 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         />
       )}
 
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="h-13 shrink-0 flex items-center justify-between gap-6 px-5 border-b border-hairline surface-panel">
-        {/* Zone 1: Brand Wordmark */}
-        <div className="font-display font-bold text-base tracking-tight whitespace-nowrap shrink-0">
-          Cut And Grave
+      {/* Standardized 3-Zone Pro-CAD Header */}
+      <header className="h-12 shrink-0 flex items-center justify-between gap-4 px-3.5 border-b border-hairline surface-panel relative z-30">
+        {/* Zone 1: Sidebar Toggle + Brand Wordmark */}
+        <div className="flex items-center gap-2 shrink-0">
+          {activeTab !== 'admin' && (
+            <button
+              type="button"
+              onClick={() => {
+                setZenMode(false);
+                setSidebarCollapsed((v) => !v);
+              }}
+              title={sidebarCollapsed ? 'Mostrar painel lateral' : 'Recolher painel lateral'}
+              className="h-8 w-8 rounded-lg border border-hairline surface-elevated hover:border-[var(--border-strong)] text-muted hover:text-[var(--text-primary)] inline-flex items-center justify-center transition-colors shrink-0"
+            >
+              {sidebarCollapsed ? (
+                <PanelLeftOpen className="w-4 h-4" />
+              ) : (
+                <PanelLeftClose className="w-4 h-4" />
+              )}
+            </button>
+          )}
+          <div className="font-display font-bold text-[15px] tracking-tight whitespace-nowrap shrink-0">
+            Cut And Grave
+          </div>
         </div>
 
-        {/* Zone 2: Single-Line Navigation Links */}
-        <nav className="flex items-center gap-5 text-sm font-medium overflow-x-auto">
+        {/* Zone 2: Clean Single-Line Navigation */}
+        <nav className="flex items-center gap-4 text-[13px] font-medium overflow-x-auto min-w-0">
           {navTabs.map(([id, label]) => (
             <button
               key={id}
               type="button"
               onClick={() => {
                 setActiveTab(id);
+                if (sidebarCollapsed && id !== 'admin') {
+                  setSidebarCollapsed(false);
+                  setZenMode(false);
+                }
                 if (id === 'camera') {
                   setViewportMode('webcam');
                 } else if (viewportMode === 'webcam') {
                   setViewportMode('2d');
                 }
               }}
-              className={`py-3.5 border-b-2 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+              className={`h-12 border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 activeTab === id
-                  ? 'border-[var(--accent)] text-[var(--text-primary)]'
+                  ? 'border-[var(--accent)] text-[var(--text-primary)] font-semibold'
                   : 'border-transparent text-muted hover:text-[var(--text-primary)]'
               }`}
             >
               {id === 'admin' && <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" />}
-              {label}
-              {id === 'validator' && criticalIssuesCount > 0 ? ` (${criticalIssuesCount})` : ''}
+              <span>{label}</span>
+              {id === 'validator' && criticalIssuesCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-red-500/15 text-red-400">
+                  {criticalIssuesCount}
+                </span>
+              )}
               {id === 'camera' && broadcastInfo && (
-                <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+                <span className="w-1.5 h-1.5 rounded-full bg-red-500" />
               )}
             </button>
           ))}
         </nav>
 
-        {/* Zone 3: Strategic Machine Status Green LED, Sound Alert Toggle, App iPhone / PWA Install & Primary CTA */}
-        <div className="flex items-center gap-2 shrink-0">
-          {/* Strategic Machine Connection Green LED / Quick Conectar USB Trigger (Local or Remote) */}
+        {/* Zone 3: Disciplined Operational Controls + Single Primary Accent CTA */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Machine Connection Status / Quick USB Connect */}
           <button
             type="button"
             onClick={() => {
               setActiveTab('machine');
+              setSidebarCollapsed(false);
               if (!effectiveMachineState.connected) {
                 void handleMachineConnectUsb(false, true).then((res) => {
                   if (!res.ok && res.error) notify(res.error);
                 });
               }
             }}
-            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
+            className={`h-8 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
               effectiveMachineState.connected
                 ? effectiveMachineState.status === 'Alarm'
-                  ? 'border-red-500/50 bg-red-500/15 text-red-200'
+                  ? 'border-red-500/50 bg-red-500/12 text-red-300'
                   : effectiveMachineState.status === 'Hold'
-                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
+                    ? 'border-amber-500/50 bg-amber-500/12 text-amber-300'
                     : isControllingRemote
-                      ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
-                      : 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                : isControllingRemote
-                  ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20'
-                  : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] hover:border-[var(--accent)]'
+                      ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-200'
+                      : 'border-emerald-500/45 bg-emerald-500/12 text-emerald-300'
+                : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]'
             }`}
             title={
               effectiveMachineState.connected
                 ? `Máquina conectada (${effectiveMachineState.portLabel}) — clique para abrir o controle`
                 : isControllingRemote
-                  ? `Clique para conectar automaticamente a porta USB padrão na máquina remota "${remoteLabel}"`
-                  : 'Clique para autodetetar porta USB, executar handshake GRBL ($I/$100/$101/$110/$130), fazer Auto-Home e alinhar a chapa em (0,0)'
+                  ? `Conectar porta USB padrão na máquina remota "${remoteLabel}"`
+                  : 'Conectar máquina laser USB e alinhar chapa em (0,0)'
             }
           >
-            <span className="relative flex h-2.5 w-2.5 shrink-0">
-              {effectiveMachineState.connected && effectiveMachineState.status !== 'Alarm' && (
-                <span
-                  className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${
-                    effectiveMachineState.status === 'Hold'
-                      ? 'bg-amber-400 animate-ping'
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                effectiveMachineState.connected
+                  ? effectiveMachineState.status === 'Alarm'
+                    ? 'bg-red-500'
+                    : effectiveMachineState.status === 'Hold'
+                      ? 'bg-amber-400'
                       : isControllingRemote
-                        ? 'bg-cyan-400 animate-ping'
-                        : 'bg-emerald-400 animate-ping'
-                  }`}
-                />
-              )}
-              <span
-                className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
-                  effectiveMachineState.connected
-                    ? effectiveMachineState.status === 'Alarm'
-                      ? 'bg-red-500 shadow-[0_0_10px_#ef4444]'
-                      : effectiveMachineState.status === 'Hold'
-                        ? 'bg-amber-400 shadow-[0_0_10px_#fbbf24]'
-                        : isControllingRemote
-                          ? 'bg-cyan-400 shadow-[0_0_10px_#22d3ee]'
-                          : 'bg-emerald-400 shadow-[0_0_10px_#34d399]'
-                    : 'bg-slate-600'
-                }`}
-              />
-            </span>
+                        ? 'bg-cyan-400'
+                        : 'bg-emerald-400'
+                  : 'bg-slate-500'
+              }`}
+            />
             <span className="font-mono text-[11px] font-semibold">
               {effectiveMachineState.connected
                 ? effectiveMachineState.jobRunning && effectiveMachineState.jobLineTotal > 0
@@ -5766,15 +6393,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     : effectiveMachineState.status === 'Hold'
                       ? 'Pausada'
                       : isControllingRemote
-                        ? 'Online Remoto'
-                        : 'Online'
+                        ? 'Remoto OK'
+                        : 'Laser OK'
                 : isControllingRemote
-                  ? 'Conectar USB Remoto'
+                  ? 'USB Remoto'
                   : 'Conectar USB'}
             </span>
           </button>
 
-          {/* Strategic Remote PC Takeover & Cut Dispatch Trigger */}
+          {/* Remote PC Trigger */}
           {(() => {
             const activeRemote = remoteStations.find((s) => s.id === activeRemoteStationId) ?? null;
             const onlineOtherCount = remoteStations.filter((s) => {
@@ -5786,172 +6413,471 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               <button
                 type="button"
                 onClick={() => setRemoteModalOpen(true)}
-                className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                className={`h-8 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                   activeRemote
-                    ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
-                    : onlineOtherCount > 0
-                      ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20'
-                      : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] hover:border-cyan-400/60'
+                    ? 'border-cyan-500/50 bg-cyan-500/12 text-cyan-200'
+                    : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]'
                 }`}
-                title="Conectar rapidamente a um computador remoto na mesma conta, assumir todas as configurações da máquina e mandar cortar"
+                title="Gerenciar PCs remotos, assumir controle ou remover máquinas offline"
               >
-                <Laptop className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                <span className="font-mono text-[11px] font-semibold max-w-[118px] truncate">
+                <Laptop className={`w-3.5 h-3.5 shrink-0 ${activeRemote || onlineOtherCount > 0 ? 'text-cyan-400' : 'text-muted'}`} />
+                <span className="text-[11px] font-semibold max-w-[110px] truncate hidden sm:inline">
                   {activeRemote
-                    ? `Remoto: ${activeRemote.stationName}`
+                    ? activeRemote.stationName
                     : onlineOtherCount > 0
-                      ? `PC Remoto (${onlineOtherCount})`
-                      : 'PC Remoto'}
+                      ? `Remoto (${onlineOtherCount})`
+                      : 'Remoto'}
                 </span>
-                {(activeRemote || onlineOtherCount > 0) && (
-                  <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse shrink-0" />
-                )}
               </button>
             );
           })()}
 
-          <button
-            type="button"
-            onClick={handleToggleSoundMuted}
-            className="p-1.5 rounded-lg border border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] transition-colors shrink-0"
-            title={soundMuted ? 'Ativar sinais sonoros de conexão e fim de corte' : 'Silenciar sinais sonoros'}
-          >
-            {soundMuted ? (
-              <VolumeX className="w-3.5 h-3.5 text-slate-500" />
-            ) : (
-              <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
-            )}
-          </button>
-
-          {pushPerm !== 'unsupported' && (
+          {/* Modular Workspace & Dual-Monitor Menu */}
+          <div className="relative">
             <button
               type="button"
-              onClick={() => void handleRequestPushNotifications()}
-              className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
-                pushPerm === 'granted'
-                  ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-300'
-                  : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
-              }`}
-              title={
-                pushPerm === 'granted'
-                  ? 'Notificações Push ativas (avisa ao finalizar corte)'
-                  : 'Ativar notificações Push ao finalizar corte'
-              }
+              onClick={() => {
+                setLayoutMenuOpen((v) => !v);
+                setMoreMenuOpen(false);
+              }}
+              data-active={layoutMenuOpen || floatingModules.length > 0 ? 'true' : 'false'}
+              className="cad-toolbar-btn"
+              title="Layout modular, painéis flutuantes e modo 2º Monitor"
             >
-              {pushPerm === 'granted' ? (
-                <Bell className="w-3.5 h-3.5" />
-              ) : (
-                <BellOff className="w-3.5 h-3.5" />
+              <Monitor className="w-3.5 h-3.5 text-[var(--accent)]" />
+              <span className="hidden md:inline">Layout</span>
+              {floatingModules.length > 0 && (
+                <span className="px-1 rounded text-[10px] font-mono font-semibold bg-[var(--accent)] text-[var(--accent-fg)]">
+                  {floatingModules.length}
+                </span>
               )}
             </button>
-          )}
 
-          <PWAInstallButton onOpenIphoneGuide={() => setIphoneModalOpen(true)} />
+            {layoutMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setLayoutMenuOpen(false)}
+                />
+                <div className="absolute right-0 mt-1.5 w-80 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-panel)] shadow-2xl p-3 z-50 space-y-3">
+                  <div className="flex items-center justify-between border-b border-hairline pb-2">
+                    <div className="flex items-center gap-1.5">
+                      <LayoutGrid className="w-4 h-4 text-[var(--accent)]" />
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        Layout Modular &amp; 2º Monitor
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setLayoutMenuOpen(false)}
+                      className="p-1 rounded text-muted hover:text-[var(--text-primary)]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
 
-          <button
-            type="button"
-            onClick={() => setQuoteOpen(true)}
-            className="px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-            title="Gerar Orçamento Comercial em PDF (material + hora-laser + margem)"
-          >
-            <Receipt className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">Orçamento</span>
-          </button>
+                  {/* Quick Workspace Presets */}
+                  <div className="space-y-1.5">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-subtle">
+                      Predefinições de Tela
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => applyWorkspacePreset('studio')}
+                        className="px-2.5 py-2 rounded-lg border border-hairline surface-elevated hover:border-[var(--accent)] text-left transition-colors"
+                      >
+                        <div className="text-[11px] font-semibold text-[var(--text-primary)]">Estúdio Completo</div>
+                        <div className="text-[10px] text-subtle">2D + 3D + Camadas</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyWorkspacePreset('focus-2d')}
+                        className="px-2.5 py-2 rounded-lg border border-hairline surface-elevated hover:border-[var(--accent)] text-left transition-colors"
+                      >
+                        <div className="text-[11px] font-semibold text-[var(--text-primary)]">Foco 2D CAD</div>
+                        <div className="text-[10px] text-subtle">Chapa limpa em tela cheia</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyWorkspacePreset('cut-station')}
+                        className="px-2.5 py-2 rounded-lg border border-hairline surface-elevated hover:border-[var(--accent)] text-left transition-colors"
+                      >
+                        <div className="text-[11px] font-semibold text-[var(--text-primary)]">Estação de Corte</div>
+                        <div className="text-[10px] text-subtle">Simulador + Câmera</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyWorkspacePreset('dual-monitor')}
+                        className="px-2.5 py-2 rounded-lg border border-hairline surface-elevated hover:border-[var(--accent)] text-left transition-colors"
+                      >
+                        <div className="text-[11px] font-semibold text-[var(--text-primary)]">Dual Monitor</div>
+                        <div className="text-[10px] text-subtle">2D aqui + módulos fora</div>
+                      </button>
+                    </div>
+                  </div>
 
-          <button
-            type="button"
-            onClick={() => setAccountOpen(true)}
-            className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              isAdmin
-                ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
-                : 'border-hairline surface-elevated text-[var(--text-primary)] hover:border-[var(--accent)]'
-            }`}
-            title={
-              user
-                ? 'Minha conta, plano SaaS e acesso administrativo'
-                : 'Entrar com Google ou E-mail (admin: kakatdb@gmail.com)'
-            }
-          >
-            {isAdmin ? (
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            ) : (
-              <UserIcon className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  {/* Detachable Modules: Float inside OR Pop out to Monitor 2 */}
+                  <div className="space-y-1.5 border-t border-hairline pt-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-subtle">
+                        Destacar Módulos
+                      </span>
+                      {floatingModules.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setFloatingModules([])}
+                          className="text-[10px] font-medium text-[var(--accent)] hover:underline"
+                        >
+                          Acoplar todos
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[10px] text-subtle leading-relaxed">
+                      Use <strong>Flutuar</strong> na mesma tela ou <strong>2º Monitor</strong> para abrir em nova janela sincronizada em tempo real.
+                    </p>
+                    <div className="space-y-1.5 pt-1">
+                      {DETACHABLE_MODULES.map((mod) => {
+                        const isFloating = floatingModules.includes(mod.id);
+                        return (
+                          <div
+                            key={mod.id}
+                            className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-hairline surface-elevated"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-semibold text-[var(--text-primary)] truncate">
+                                {mod.label}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => toggleFloatingModule(mod.id)}
+                                className={`h-6 px-2 rounded text-[10px] font-semibold border transition-colors inline-flex items-center gap-1 ${
+                                  isFloating
+                                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                                    : 'border-hairline bg-[var(--bg-panel)] text-muted hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                <PictureInPicture2 className="w-3 h-3" />
+                                {isFloating ? 'Acoplar' : 'Flutuar'}
+                              </button>
+                              <a
+                                href={buildDetachedModuleUrl(mod.id)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={() => setLayoutMenuOpen(false)}
+                                className="h-6 px-2 rounded text-[10px] font-semibold border border-hairline bg-[var(--bg-panel)] hover:border-[var(--accent)] text-[var(--text-primary)] inline-flex items-center gap-1 transition-colors"
+                                title={`Abrir ${mod.label} em nova janela para arrastar ao 2º monitor`}
+                              >
+                                <ExternalLink className="w-3 h-3 text-[var(--accent)]" />
+                                2º Mon
+                              </a>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </>
             )}
-            <span>
-              {user
-                ? (userProfile?.displayName || user.displayName || 'Conta').split(' ')[0]
-                : 'Entrar'}
-            </span>
-          </button>
+          </div>
 
+          {/* Import Secondary Action */}
           <button
             type="button"
             onClick={() => setExternalImportModalOpen(true)}
-            className="px-3 py-1.5 rounded-lg border border-sky-500/45 bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            className="cad-toolbar-btn"
             title="Importar e remontar projetos externos (SVG, DXF, LightBurn, xTool, PDF, AI, EPS, 3MF, STL, OBJ, LAC, G-Code, ZIP)"
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>Importar</span>
+            <span className="hidden sm:inline">Importar</span>
           </button>
 
+          {/* Single Primary Accent CTA */}
           <button
             type="button"
             onClick={() => setExportOpen(true)}
-            className="px-4 py-1.5 rounded-lg btn-accent text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            className="h-8 px-3.5 rounded-lg btn-accent text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
-            Exportar
+            <span>Exportar</span>
           </button>
+
+          {/* Consolidated More / Tools & Preferences Menu */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setMoreMenuOpen((v) => !v);
+                setLayoutMenuOpen(false);
+              }}
+              data-active={moreMenuOpen ? 'true' : 'false'}
+              className="h-8 w-8 rounded-lg border border-hairline surface-elevated hover:border-[var(--border-strong)] text-muted hover:text-[var(--text-primary)] inline-flex items-center justify-center transition-colors shrink-0"
+              title="Mais ferramentas, conta, tema, biblioteca, orçamento e alertas"
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+
+            {moreMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setMoreMenuOpen(false)}
+                />
+                <div className="absolute right-0 mt-1.5 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-panel)] shadow-2xl p-2.5 z-50 space-y-2 text-xs">
+                  {/* Account Summary Row */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setAccountOpen(true);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-lg border border-hairline surface-elevated hover:border-[var(--border-strong)] flex items-center justify-between gap-2 text-left transition-colors"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {isAdmin ? (
+                        <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                      ) : (
+                        <UserIcon className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[var(--text-primary)] truncate">
+                          {user
+                            ? userProfile?.displayName || user.displayName || 'Minha Conta'
+                            : 'Entrar na Conta'}
+                        </div>
+                        <div className="text-[10px] text-subtle truncate">
+                          {user ? `Plano ${(activePlan?.id || 'free').toUpperCase()}` : 'Sincronize nuvem e PC remoto'}
+                        </div>
+                      </div>
+                    </div>
+                  </button>
+
+                  {/* Quick Actions Grid */}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setLibraryOpen(true);
+                      }}
+                      className="px-2.5 py-2 rounded-lg border border-hairline surface-elevated hover:border-[var(--border-strong)] flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]"
+                    >
+                      <FolderKanban className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                      <span className="truncate">Biblioteca</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setQuoteOpen(true);
+                      }}
+                      className="px-2.5 py-2 rounded-lg border border-hairline surface-elevated hover:border-[var(--border-strong)] flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]"
+                    >
+                      <Receipt className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="truncate">Orçamento PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setAutosaveCrashPrompt(false);
+                        setAutosaveModalOpen(true);
+                      }}
+                      className="px-2.5 py-2 rounded-lg border border-hairline surface-elevated hover:border-[var(--border-strong)] flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]"
+                    >
+                      <History className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="truncate">Backups ({Math.ceil(nextAutosaveSeconds / 60)}m)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setShortcutsOpen(true);
+                      }}
+                      className="px-2.5 py-2 rounded-lg border border-hairline surface-elevated hover:border-[var(--border-strong)] flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]"
+                    >
+                      <Keyboard className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                      <span className="truncate">Atalhos</span>
+                    </button>
+                  </div>
+
+                  {/* Hardware & App Mobile */}
+                  <div className="space-y-1 border-t border-hairline pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        handleOpenMachineSetupModal(false);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg hover:bg-[var(--bg-elevated)] flex items-center justify-between text-[11px] text-[var(--text-primary)]"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Cpu className="w-3.5 h-3.5 text-cyan-400" />
+                        Configurar / Detectar Laser
+                      </span>
+                      <span className="font-mono text-[10px] text-subtle">{machine.laserPowerWatts}W</span>
+                    </button>
+
+                    <div className="px-1 pt-0.5">
+                      <PWAInstallButton
+                        onOpenIphoneGuide={() => {
+                          setMoreMenuOpen(false);
+                          setIphoneModalOpen(true);
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Sound, Push & Performance Toggles */}
+                  <div className="space-y-1 border-t border-hairline pt-2">
+                    <button
+                      type="button"
+                      onClick={handleToggleSoundMuted}
+                      className="w-full px-2.5 py-1.5 rounded-lg hover:bg-[var(--bg-elevated)] flex items-center justify-between text-[11px]"
+                    >
+                      <span className="inline-flex items-center gap-2 text-[var(--text-primary)]">
+                        {soundMuted ? <VolumeX className="w-3.5 h-3.5 text-subtle" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
+                        Sinais Sonoros
+                      </span>
+                      <span className="text-[10px] font-mono text-subtle">{soundMuted ? 'Mudo' : 'Ativo'}</span>
+                    </button>
+
+                    {pushPerm !== 'unsupported' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRequestPushNotifications()}
+                        className="w-full px-2.5 py-1.5 rounded-lg hover:bg-[var(--bg-elevated)] flex items-center justify-between text-[11px]"
+                      >
+                        <span className="inline-flex items-center gap-2 text-[var(--text-primary)]">
+                          {pushPerm === 'granted' ? <Bell className="w-3.5 h-3.5 text-emerald-400" /> : <BellOff className="w-3.5 h-3.5 text-subtle" />}
+                          Notificações Push
+                        </span>
+                        <span className="text-[10px] font-mono text-subtle">
+                          {pushPerm === 'granted' ? 'Ativo' : 'Ativar'}
+                        </span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setLightweightMode((v) => !v)}
+                      className="w-full px-2.5 py-1.5 rounded-lg hover:bg-[var(--bg-elevated)] flex items-center justify-between text-[11px]"
+                    >
+                      <span className="inline-flex items-center gap-2 text-[var(--text-primary)]">
+                        <Gauge className="w-3.5 h-3.5 text-muted" />
+                        Modo Leve (vetores densos)
+                      </span>
+                      <span className="text-[10px] font-mono text-subtle">{lightweightMode ? 'Ligado' : 'Off'}</span>
+                    </button>
+                  </div>
+
+                  {/* Theme Selector */}
+                  <div className="border-t border-hairline pt-2 px-1">
+                    <label className="flex items-center justify-between gap-2 text-[11px] text-muted">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Palette className="w-3.5 h-3.5" />
+                        Tema
+                      </span>
+                      <select
+                        aria-label="Tema visual"
+                        value={theme}
+                        onChange={(e) => setTheme(e.target.value as ThemeId)}
+                        className="px-2 py-1 rounded border border-hairline surface-elevated text-[11px] text-[var(--text-primary)] focus:outline-none cursor-pointer"
+                      >
+                        <option value="cad-dark" className="bg-[#131924] text-white">Estúdio Escuro</option>
+                        <option value="drafting-light" className="bg-white text-slate-900">Prancheta Clara</option>
+                        <option value="minimal-dark" className="bg-[#141414] text-zinc-100">Minimalista</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* Secondary Workspace Toolbar */}
-      <div className="h-10 shrink-0 flex items-center justify-between gap-3 px-4 border-b border-hairline surface-elevated text-xs overflow-x-auto">
-        {/* Viewport Switcher */}
-        <div className="flex items-center gap-1 p-0.5 rounded-md surface-panel border border-hairline shrink-0">
-          {(
-            [
-              ['2d', '2D CAD'],
-              ['3d', '3D Montagem'],
-              ['gcode', 'Simulador G-Code'],
-              ['split', 'Dividido 2D+3D'],
-              ['webcam', 'Tela Webcam'],
-            ] as Array<[ViewportMode, string]>
-          ).map(([mode, label]) => (
-            <button
-              key={mode}
-              type="button"
-              onClick={() => setViewportMode(mode)}
-              className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap flex items-center gap-1 ${
-                viewportMode === mode ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {mode === 'webcam' && <Camera className="w-3 h-3" />}
-              {label}
-            </button>
-          ))}
+      {/* Clean Standardized Secondary Workspace Toolbar */}
+      <div className="h-10 shrink-0 flex items-center justify-between gap-3 px-3.5 border-b border-hairline surface-elevated text-xs overflow-x-auto">
+        {/* Left: Viewport Segmented Switcher + Active Material */}
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-0.5 p-0.5 rounded-lg surface-panel border border-hairline shrink-0">
+            {(
+              [
+                ['2d', '2D CAD'],
+                ['3d', '3D'],
+                ['split', '2D+3D'],
+                ['gcode', 'Simulador'],
+                ['webcam', 'Câmera'],
+              ] as Array<[ViewportMode, string]>
+            ).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setViewportMode(mode)}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap inline-flex items-center gap-1 ${
+                  viewportMode === mode
+                    ? 'btn-accent'
+                    : 'text-muted hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {mode === 'webcam' && <Camera className="w-3 h-3" />}
+                {mode === 'split' && <Columns2 className="w-3 h-3" />}
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <select
+            aria-label="Material ativo"
+            value={material.id}
+            onChange={(e) => {
+              const found = materials.find((m) => m.id === e.target.value);
+              if (found) handleSelectMaterial(found);
+            }}
+            className="h-7 px-2 rounded-md border border-hairline surface-panel text-[11px] font-medium text-[var(--text-primary)] max-w-[190px] truncate"
+            title="Material ativo e calibração de kerf"
+          >
+            {materials.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name} · {m.thicknessMm}mm
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('studio')}
+            className="hidden xl:inline-flex items-center gap-1 h-7 px-2 rounded-md border border-hairline surface-panel font-mono text-[11px] text-muted hover:text-[var(--text-primary)] whitespace-nowrap"
+            title="Tamanho da chapa e quantidade de folhas"
+          >
+            {sheetConfig.widthMm / 10}×{sheetConfig.heightMm / 10}cm · {sheetCount}x
+          </button>
         </div>
 
-        {/* Quick Optical Alignment Bar: Low-Power Visual Focus + Multi-Mode Laser Framing */}
-        <div className="flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-hairline surface-panel shrink-0">
+        {/* Center: Compact Optical Alignment (Focus & Laser Framing) */}
+        <div className="flex items-center gap-1 px-1.5 py-0.5 rounded-lg border border-hairline surface-panel shrink-0">
           <button
             type="button"
             disabled={effectiveMachineState.jobRunning}
             onClick={() => void handleToggleFocus()}
-            className={`px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-40 ${
+            className={`px-2 py-0.5 rounded text-[11px] font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-40 ${
               focusActive
-                ? 'bg-amber-500 text-slate-950 shadow-[0_0_10px_rgba(245,158,11,0.45)]'
-                : 'text-amber-300 hover:bg-amber-500/15'
+                ? 'bg-amber-500 text-slate-950'
+                : 'text-muted hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
             }`}
-            title={`Ponto de foco visual em baixa potência (${alignmentConfig.focusPowerPct.toFixed(1)}%) com auto-off de segurança em ${alignmentConfig.autoOffSeconds}s`}
+            title={`Ponto de foco visual (${alignmentConfig.focusPowerPct.toFixed(1)}%) com auto-off em ${alignmentConfig.autoOffSeconds}s`}
           >
-            <Target className="w-3 h-3" />
+            <Target className="w-3 h-3 text-amber-400" />
             <span>
               {focusActive
                 ? `Foco ${String(Math.floor(focusRemainingSec / 60)).padStart(2, '0')}:${String(
                     focusRemainingSec % 60
                   ).padStart(2, '0')}`
-                : `Foco ${alignmentConfig.focusPowerPct.toFixed(1)}%`}
+                : 'Foco'}
             </span>
           </button>
 
@@ -5961,26 +6887,20 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             aria-label="Modo de Framing Laser"
             value={alignmentConfig.frameMode}
             onChange={(e) => handleChangeAlignmentConfig({ frameMode: e.target.value as LaserFrameMode })}
-            className="bg-transparent text-[11px] text-muted hover:text-[var(--text-primary)] focus:outline-none cursor-pointer pr-0.5"
-            title="Modo de Framing (contorno em baixa potência antes de gravar)"
+            className="bg-transparent text-[11px] text-muted hover:text-[var(--text-primary)] focus:outline-none cursor-pointer"
+            title="Modo de Framing antes de cortar"
           >
-            <option value="rect" className="bg-[#131924] text-white">
-              Retangular
-            </option>
-            <option value="contour" className="bg-[#131924] text-white">
-              Contorno Real
-            </option>
-            <option value="corners" className="bg-[#131924] text-white">
-              4 Cantos
-            </option>
+            <option value="rect" className="bg-[#131924] text-white">Retangular</option>
+            <option value="contour" className="bg-[#131924] text-white">Contorno</option>
+            <option value="corners" className="bg-[#131924] text-white">4 Cantos</option>
           </select>
 
           {framingActive ? (
             <button
               type="button"
               onClick={handleStopFrame}
-              className="px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap animate-pulse"
-              title="Parar Framing imediatamente e desligar laser (M5)"
+              className="px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+              title="Parar Framing imediatamente (M5)"
             >
               <Square className="w-2.5 h-2.5 fill-current" />
               Parar
@@ -5990,98 +6910,52 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               type="button"
               disabled={(!effectiveMachineState.connected && !isControllingRemote) || effectiveMachineState.jobRunning}
               onClick={() => void handleRunFrame()}
-              className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-200 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap disabled:opacity-40 transition-colors"
-              title="Executar Framing Laser em baixa potência para conferir o posicionamento na chapa antes de gravar"
+              className="px-2 py-0.5 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-primary)] text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-40 transition-colors"
+              title="Executar Framing em baixa potência na chapa"
             >
-              <Frame className="w-3 h-3" />
+              <Frame className="w-3 h-3 text-cyan-400" />
               Framing
             </button>
           )}
         </div>
 
-        {/* Active Material & Sheet Size Readout */}
-        <div className="flex items-center gap-2 shrink-0">
-          <select
-            value={material.id}
-            onChange={(e) => {
-              const found = materials.find((m) => m.id === e.target.value);
-              if (found) handleSelectMaterial(found);
-            }}
-            className="px-2 py-1 rounded border border-hairline surface-panel text-xs font-medium"
-            title="Material ativo e calibração de kerf"
-          >
-            {materials.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name} · {m.thicknessMm}mm (Kerf {m.kerfMm}mm)
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={() => handleOpenMachineSetupModal(false)}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 font-mono text-[11px] text-cyan-200 whitespace-nowrap transition-colors"
-            title="Detectar máquina USB automaticamente ou ajustar potência do laser"
-          >
-            <Cpu className="w-3 h-3 text-cyan-400" />
-            {machine.laserPowerWatts}W · {detectedHardware?.status === 'detected' ? 'USB OK' : 'Detectar Laser'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('studio')}
-            className="hidden lg:inline-flex items-center gap-1 px-2 py-1 rounded border border-hairline surface-panel font-mono text-[11px] text-muted hover:text-[var(--text-primary)] whitespace-nowrap"
-            title="Alterar tamanho da chapa do projeto (padrão 40×40 cm)"
-          >
-            Chapa {sheetConfig.widthMm / 10}×{sheetConfig.heightMm / 10}cm ({sheetCount})
-          </button>
-        </div>
-
-        {/* Utility Controls */}
+        {/* Right: Save, Undo/Redo, Layers & Zen Fullscreen */}
         <div className="flex items-center gap-1.5 shrink-0">
-          {/* Quick Save & 10-Min Crash-Recovery Autosave */}
-          <div className="flex items-center gap-0.5 p-0.5 rounded-md border border-hairline surface-panel">
+          {broadcastInfo && (
             <button
               type="button"
-              onClick={() => {
-                handleSaveLocal();
-                if (user) void handleSaveCloud();
-              }}
-              className={`px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap ${
-                hasUnsavedChanges
-                  ? 'bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
-                  : 'text-emerald-300 hover:bg-emerald-500/15'
-              }`}
-              title={
-                hasUnsavedChanges
-                  ? 'Você tem alterações não salvas — clique para salvar agora (Ctrl+S)'
-                  : 'Projeto salvo — clique para salvar novamente (Ctrl+S)'
-              }
+              onClick={() => setActiveTab('camera')}
+              className="h-7 px-2 rounded-md border border-red-500/40 bg-red-500/12 text-red-300 text-[11px] font-mono inline-flex items-center gap-1 whitespace-nowrap"
+              title="Transmissão remota de câmera ativa"
             >
-              <Save className="w-3 h-3" />
-              <span>{hasUnsavedChanges ? 'Salvar*' : 'Salvo'}</span>
+              <Radio className="w-3 h-3" />
+              Ao Vivo ({broadcastViewers})
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAutosaveCrashPrompt(false);
-                setAutosaveModalOpen(true);
-              }}
-              className="px-1.5 py-0.5 rounded text-[10px] font-mono text-muted hover:text-[var(--text-primary)] flex items-center gap-1 whitespace-nowrap"
-              title="Backup automático a cada 10 minutos (clique para ver/restaurar pontos de recuperação)"
-            >
-              <History className="w-3 h-3 text-emerald-400" />
-              <span>{Math.ceil(nextAutosaveSeconds / 60)}m</span>
-            </button>
-          </div>
+          )}
 
-          {/* Global Undo / Redo */}
-          <div className="flex items-center gap-0.5 p-0.5 rounded-md border border-hairline surface-panel">
+          <button
+            type="button"
+            onClick={() => {
+              handleSaveLocal();
+              if (user) void handleSaveCloud();
+            }}
+            className={`h-7 px-2.5 rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+              hasUnsavedChanges
+                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                : 'border-hairline surface-panel text-muted hover:text-[var(--text-primary)]'
+            }`}
+            title={hasUnsavedChanges ? 'Salvar alterações (Ctrl+S)' : 'Projeto salvo (Ctrl+S)'}
+          >
+            <Save className="w-3 h-3" />
+            <span>{hasUnsavedChanges ? 'Salvar*' : 'Salvo'}</span>
+          </button>
+
+          <div className="flex items-center p-0.5 rounded-md border border-hairline surface-panel">
             <button
               type="button"
               disabled={undoStack.length === 0}
               onClick={handleUndo}
-              className="p-1 rounded text-muted hover:text-[var(--text-primary)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+              className="p-1 rounded text-muted hover:text-[var(--text-primary)] disabled:opacity-30 transition-colors"
               title="Desfazer (Ctrl+Z)"
             >
               <Undo2 className="w-3.5 h-3.5" />
@@ -6090,7 +6964,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               type="button"
               disabled={redoStack.length === 0}
               onClick={handleRedo}
-              className="p-1 rounded text-muted hover:text-[var(--text-primary)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+              className="p-1 rounded text-muted hover:text-[var(--text-primary)] disabled:opacity-30 transition-colors"
               title="Refazer (Ctrl+Y)"
             >
               <Redo2 className="w-3.5 h-3.5" />
@@ -6099,93 +6973,39 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
           <button
             type="button"
-            onClick={() => setShortcutsOpen(true)}
-            className="px-2 py-1 rounded border border-hairline surface-panel hover:border-[var(--accent)] text-[11px] text-muted hover:text-[var(--text-primary)] flex items-center gap-1 whitespace-nowrap transition-colors"
-            title="Painel de Comandos e Customização de Atalhos (Ctrl+K)"
-          >
-            <Keyboard className="w-3.5 h-3.5 text-[var(--accent)]" />
-            Atalhos
-          </button>
-
-          <div className="flex items-center gap-1 border border-hairline rounded-md px-1.5 py-0.5 surface-panel">
-            <Palette className="w-3.5 h-3.5 text-muted" />
-            <select
-              aria-label="Tema visual"
-              value={theme}
-              onChange={(e) => setTheme(e.target.value as ThemeId)}
-              className="bg-transparent text-[11px] focus:outline-none cursor-pointer"
-            >
-              <option value="cad-dark" className="bg-[#131924] text-white">
-                Estúdio CAD Escuro
-              </option>
-              <option value="drafting-light" className="bg-white text-slate-900">
-                Prancheta Clara
-              </option>
-              <option value="minimal-dark" className="bg-[#141414] text-zinc-100">
-                Minimalista Canvas
-              </option>
-            </select>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setLightweightMode((v) => !v)}
-            className={`px-2 py-1 rounded border text-[11px] flex items-center gap-1 whitespace-nowrap ${
-              lightweightMode
-                ? 'border-[var(--accent)] text-[var(--accent)] bg-[var(--accent-soft)]'
-                : 'border-hairline text-muted hover:text-[var(--text-primary)]'
-            }`}
-            title="Modo Leve: simplifica renderização para arquivos densos"
-          >
-            <Gauge className="w-3.5 h-3.5" />
-            Modo Leve
-          </button>
-
-          <button
-            type="button"
             onClick={() => setShowLayersBar((v) => !v)}
-            className={`px-2 py-1 rounded border text-[11px] flex items-center gap-1 whitespace-nowrap ${
+            className={`h-7 px-2 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
               showLayersBar
-                ? 'border-[var(--accent)] text-[var(--accent)] bg-[var(--accent-soft)]'
-                : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+                ? 'border-[var(--accent)]/60 text-[var(--text-primary)] bg-[var(--accent-soft)]'
+                : 'border-hairline surface-panel text-muted hover:text-[var(--text-primary)]'
             }`}
-            title="Mostrar/ocultar tabela Cuts & Layers (Alt+C)"
+            title="Mostrar/ocultar tabela Cortes & Camadas (Alt+C)"
           >
             <Layers className="w-3.5 h-3.5" />
-            Camadas
+            <span className="hidden md:inline">Camadas</span>
           </button>
 
           <button
             type="button"
-            onClick={() => setLibraryOpen(true)}
-            className="px-2.5 py-1 rounded border border-hairline surface-panel hover:border-[var(--accent)] text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap"
+            onClick={() => {
+              if (zenMode) {
+                setZenMode(false);
+                setSidebarCollapsed(false);
+              } else {
+                setZenMode(true);
+                setSidebarCollapsed(true);
+                setShowLayersBar(false);
+              }
+            }}
+            className={`h-7 px-2 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+              zenMode
+                ? 'border-[var(--accent)]/60 text-[var(--text-primary)] bg-[var(--accent-soft)]'
+                : 'border-hairline surface-panel text-muted hover:text-[var(--text-primary)]'
+            }`}
+            title={zenMode ? 'Sair do modo Tela Limpa (Zen)' : 'Tela Limpa (Zen): esconde painéis laterais para área máxima'}
           >
-            <FolderKanban className="w-3.5 h-3.5 text-[var(--accent)]" />
-            Biblioteca {user ? '· Nuvem' : '· Local'}
-          </button>
-
-          {broadcastInfo && (
-            <button
-              type="button"
-              onClick={() => setActiveTab('camera')}
-              className="px-2 py-1 rounded border border-red-500/40 bg-red-500/15 text-red-300 text-[11px] font-mono flex items-center gap-1 whitespace-nowrap"
-              title="Transmissão remota de câmera ativa"
-            >
-              <Radio className="w-3 h-3 animate-pulse" />
-              Ao Vivo ({broadcastViewers})
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setAccountOpen(true)}
-            className="px-2.5 py-1 rounded border border-hairline surface-panel hover:border-[var(--accent)] text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap"
-            title="Conta SaaS, login/senha e plano de assinatura"
-          >
-            <UserIcon className="w-3.5 h-3.5 text-[var(--accent)]" />
-            {user
-              ? `${(userProfile?.displayName || user.displayName || 'Conta').split(' ')[0]} · ${(activePlan?.id || 'free').toUpperCase()}`
-              : 'Entrar'}
+            {zenMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            <span className="hidden lg:inline">{zenMode ? 'Restaurar' : 'Tela Limpa'}</span>
           </button>
         </div>
       </div>
@@ -6261,18 +7081,31 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         />
       ) : (
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Inspector Sidebar */}
-        <aside className="w-[320px] shrink-0 border-r border-hairline surface-panel flex flex-col min-h-0">
+        {/* Resizable & Collapsible Left Inspector Sidebar */}
+        {!sidebarCollapsed && !zenMode && (
+          <aside
+            style={{ width: `${sidebarWidthPx}px` }}
+            className="shrink-0 surface-panel flex flex-col min-h-0"
+          >
           {activeTab === 'boxes' && (
             <BoxGeneratorPanel
               spec={boxSpec}
               traySpec={decorativeTraySpec}
-              activeGeneratorKind={sourceType === 'decorative-tray' ? 'tray' : 'box'}
+              modelSpec={parametricModelSpec}
+              activeGeneratorKind={
+                sourceType === 'decorative-tray'
+                  ? 'tray'
+                  : sourceType === 'parametric-model'
+                    ? 'model'
+                    : 'box'
+              }
               trayGenerating={trayGenerating}
               material={material}
               machine={machine}
               onChangeSpec={handleBoxSpecChange}
               onChangeTraySpec={handleTraySpecChange}
+              onChangeModelSpec={handleModelSpecChange}
+              onSelectModel={handleSelectParametricModel}
               onActivateGeneratorKind={handleActivateGeneratorKind}
               onGenerateCalibration={handleGenerateCalibration}
             />
@@ -6348,13 +7181,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               machine={machine}
               metrics={costMetrics}
               aiAudit={aiAudit}
+              preCutGate={preCutGate}
               lastFixDetails={lastFixDetails}
-              onFocusIssue={(id) => {
-                setFocusedIssueId(id);
-                const found = validationIssues.find((i) => i.id === id);
-                if (found?.sheetIndex !== undefined) setActiveSheetIndex(found.sheetIndex);
-                if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
-              }}
+              onFocusIssue={focusValidationIssueOnCanvas}
               onAutoFix={handleAutoFix}
               onImportPanels={handleImportPanels}
               onImportLacProject={handleImportLacProject}
@@ -6406,6 +7235,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onRunMacro={handleMachineRunMacro}
               onPauseJob={handleMachinePause}
               onResumeJob={handleMachineResume}
+              onCancelJob={handleMachineCancelJob}
               onEmergencyStop={handleMachineEmergencyStop}
               onAdjustFeedOverride={handleMachineFeedOverride}
               onAdjustPowerOverride={handleMachinePowerOverride}
@@ -6422,6 +7252,21 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               machineSetupConfirmed={machineSetupConfirmed}
               onOpenMachineSetup={() => handleOpenMachineSetupModal(false)}
               onRequestStartCut={handleRequestStartCut}
+              preCutGate={preCutGate}
+              onAutoFixIssues={handleAutoFix}
+              onFocusValidationIssue={focusValidationIssueOnCanvas}
+              onOpenValidatorTab={() => setActiveTab('validator')}
+              onOpenLassoForOpenVectors={() => {
+                const firstOpen = validationIssues.find((i) => i.ruleCode === 'OPEN_PATH');
+                if (firstOpen) {
+                  handleOpenLassoAtIssue(firstOpen);
+                } else {
+                  setViewportMode('2d');
+                  window.setTimeout(() => {
+                    canvas2DRef.current?.activateLassoMode();
+                  }, 60);
+                }
+              }}
               isSignedIn={Boolean(user)}
               onOpenAccountModal={() => setAccountOpen(true)}
               onOpenIphoneModal={() => setIphoneModalOpen(true)}
@@ -6434,6 +7279,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               remoteJobs={remoteJobs}
               onDispatchRemoteJob={handleDispatchRemoteJob}
               onSendRemoteJobCommand={handleSendRemoteJobCommand}
+              onDeleteRemoteStation={handleDeleteRemoteStation}
+              onCleanupOfflineStations={handleCleanupOfflineStations}
+              onDeleteRemoteJob={handleDeleteRemoteJob}
+              onClearFinishedRemoteJobs={handleClearFinishedRemoteJobs}
               alignmentConfig={alignmentConfig}
               onChangeAlignmentConfig={handleChangeAlignmentConfig}
               focusActive={focusActive}
@@ -6556,6 +7405,19 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             />
           )}
         </aside>
+        )}
+
+        {/* Draggable Sidebar Width Divider */}
+        {!sidebarCollapsed && !zenMode && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title="Arraste para redimensionar o painel lateral"
+            data-dragging={activeSplitter === 'sidebar' ? 'true' : 'false'}
+            onPointerDown={() => setActiveSplitter('sidebar')}
+            className="cad-splitter-v"
+          />
+        )}
 
         {/* Central Studio Area: Contextual Transform Bar + Left Tool Rail + Viewports + Objects/Booleans Panel + Cuts/Layers */}
         <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
@@ -6571,7 +7433,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             }}
           />
 
-          {viewportMode !== 'webcam' && (
+          {viewportMode !== 'webcam' && !zenMode && (
             <ContextualTransformBar
               selectedPanels={activeSelectedPanels}
               onMirror={handleMirrorSelected}
@@ -6613,12 +7475,17 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               />
             )}
 
-            <div className="flex-1 min-w-0 flex overflow-hidden">
+            <div ref={splitContainerRef} className="flex-1 min-w-0 flex overflow-hidden">
               {(viewportMode === '2d' || viewportMode === 'split') && (
                 <div
+                  style={
+                    viewportMode === 'split'
+                      ? { width: `${Math.round(splitRatio * 100)}%` }
+                      : undefined
+                  }
                   className={
                     viewportMode === 'split'
-                      ? 'w-1/2 h-full border-r border-hairline min-w-0'
+                      ? 'h-full min-w-0 shrink-0'
                       : 'w-full h-full min-w-0'
                   }
                 >
@@ -6676,31 +7543,32 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                 </div>
               )}
 
+              {viewportMode === 'split' && (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  title="Arraste para ajustar a proporção 2D / 3D"
+                  data-dragging={activeSplitter === 'split' ? 'true' : 'false'}
+                  onPointerDown={() => setActiveSplitter('split')}
+                  className="cad-splitter-v"
+                />
+              )}
+
               {(viewportMode === '3d' || viewportMode === 'split') && (
-                <div className={viewportMode === 'split' ? 'w-1/2 h-full min-w-0' : 'w-full h-full min-w-0'}>
+                <div className={viewportMode === 'split' ? 'flex-1 h-full min-w-0' : 'w-full h-full min-w-0'}>
                   <Viewport3D
                     ref={viewport3DRef}
                     panels={effectivePanelsFor3D}
                     material={material}
-                    fitMode={sourceType === 'decorative-tray' ? decorativeTraySpec.fitMode : boxSpec.fitMode}
-                    kerfCompensation={
-                      sourceType === 'decorative-tray'
-                        ? decorativeTraySpec.kerfCompensation
-                        : boxSpec.kerfCompensation
-                    }
+                    fitMode={activeFitMode}
+                    kerfCompensation={activeKerfCompensation}
                     theme={theme}
                     boxDims={
-                      sourceType === 'parametric-box'
-                        ? { widthMm: boxSpec.widthMm, depthMm: boxSpec.depthMm, heightMm: boxSpec.heightMm }
-                        : sourceType === 'decorative-tray'
-                          ? {
-                              widthMm: decorativeTraySpec.widthMm,
-                              depthMm: decorativeTraySpec.depthMm,
-                              heightMm:
-                                decorativeTraySpec.sideHeightMm +
-                                decorativeTraySpec.frontTextExtraHeightMm,
-                            }
-                          : undefined
+                      sourceType === 'parametric-box' ||
+                      sourceType === 'decorative-tray' ||
+                      sourceType === 'parametric-model'
+                        ? dualMonitorBoxDims
+                        : undefined
                     }
                     selectedPanelId={selectedPanelId}
                     onSelectPanel={(id) => {
@@ -6834,7 +7702,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             )}
           </div>
 
-          {showLayersBar && (
+          {showLayersBar && !zenMode && !floatingModules.includes('layers') && (
             <CutsLayersBar
               layers={layers}
               machine={machine}
@@ -6967,6 +7835,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         jobOrigin={jobOrigin}
         onChangePostProcessor={handleChangePostProcessor}
         onOpenQuoteModal={() => setQuoteOpen(true)}
+        validationIssues={validationIssues}
+        onAutoFixIssues={handleAutoFix}
+        onFocusIssue={focusValidationIssueOnCanvas}
       />
 
       <QuoteModal
@@ -7111,6 +7982,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         }}
         onSendCurrentProjectToStation={handleDispatchRemoteJob}
         onSendRemoteJobCommand={handleSendRemoteJobCommand}
+        onDeleteRemoteStation={handleDeleteRemoteStation}
+        onCleanupOfflineStations={handleCleanupOfflineStations}
+        onDeleteRemoteJob={handleDeleteRemoteJob}
         projectName={projectName}
         gcodeLineCount={gcodeProgram.lines.length}
       />
@@ -7170,6 +8044,132 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         }}
       />
 
+      {/* Modular Floating Panels (draggable, resizable, or pop-out to 2nd Monitor) */}
+      {floatingModules.map((modId, idx) => {
+        const zRank = Math.max(0, floatingZOrder.indexOf(modId));
+        return (
+          <FloatingModuleWindow
+            key={modId}
+            moduleId={modId}
+            zIndex={40 + zRank}
+            initialX={Math.max(80, window.innerWidth - 610 - idx * 36)}
+            initialY={88 + idx * 32}
+            onFocus={() => bringFloatingToFront(modId)}
+            onDockBack={() => toggleFloatingModule(modId)}
+          >
+            {modId === '3d' && (
+              <Viewport3D
+                panels={effectivePanelsFor3D}
+                material={material}
+                fitMode={activeFitMode}
+                kerfCompensation={activeKerfCompensation}
+                theme={theme}
+                boxDims={dualMonitorBoxDims}
+                selectedPanelId={selectedPanelId}
+                onSelectPanel={(id) => {
+                  setSelectedPanelId(id);
+                  setSelectedPanelIds(id ? [id] : []);
+                }}
+                onUpdatePanel3D={handleUpdatePanel3D}
+                onAutoReassemble3D={handleAutoReassemble3D}
+                onAutoNest2D={handleRepackSheets}
+                reassemblySummary={reassemblySummary}
+              />
+            )}
+            {modId === '2d' && (
+              <Canvas2DViewport
+                panels={activeSheetPanelsFor2D}
+                allPanelsCountBySheet={allPanelsCountBySheet}
+                textElements={textElements}
+                artworkElements={artworkElements}
+                layers={layers}
+                machine={machine}
+                sheetConfig={sheetConfig}
+                activeSheetIndex={activeSheetIndex}
+                sheetCount={sheetCount}
+                onSelectSheet={setActiveSheetIndex}
+                onAddSheet={handleAddSheet}
+                onRepackSheets={handleRepackSheets}
+                issues={validationIssues}
+                focusedIssueId={focusedIssueId}
+                lightweightMode={lightweightMode}
+                theme={theme}
+                machineState={effectiveMachineState}
+                selectedPanelId={selectedPanelId}
+                selectedPanelIds={activeSelectedIds}
+                onSelectPanel={handleSelectPanelMulti}
+                gcodeProgram={gcodeProgram}
+              />
+            )}
+            {modId === 'gcode' && (
+              <GCodeSimulatorViewport
+                program={gcodeProgram}
+                machine={machine}
+                theme={theme}
+                machineState={effectiveMachineState}
+                activeCutProgram={
+                  isControllingRemote ? remoteLiveProgram : activeCutSession?.program ?? null
+                }
+                activeCutSheetIndex={
+                  isControllingRemote
+                    ? remoteLiveCutMeta?.sheetIndex ?? null
+                    : activeCutSession?.sheetIndex ?? null
+                }
+                liveCutMeta={isControllingRemote ? remoteLiveCutMeta : localLiveCutMeta}
+                sheetCount={sheetCount}
+                activeSheetIndex={activeSheetIndex}
+                sheetPanelCounts={sheetPanelCounts}
+                completedSheetIndices={completedSheetIndices}
+                onSelectSheet={(idxSheet) => setActiveSheetIndex(idxSheet)}
+                remoteStationName={isControllingRemote ? activeRemoteStation?.stationName ?? null : null}
+              />
+            )}
+            {modId === 'camera' && (
+              <div className="h-full w-full flex flex-col items-center justify-center p-3 bg-black/95">
+                {remoteLiveFeed?.frameDataUrl || cameraOverlay.snapshotDataUrl ? (
+                  <img
+                    src={remoteLiveFeed?.frameDataUrl || cameraOverlay.snapshotDataUrl || ''}
+                    alt="Câmera da máquina laser"
+                    className="max-w-full max-h-full object-contain rounded"
+                  />
+                ) : (
+                  <div className="text-center space-y-2 p-4">
+                    <Camera className="w-8 h-8 text-zinc-500 mx-auto" />
+                    <p className="text-xs text-zinc-300 font-medium">
+                      Câmera da máquina sem transmissão ativa
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('camera');
+                        setSidebarCollapsed(false);
+                      }}
+                      className="px-3 py-1.5 rounded-md btn-accent text-xs font-semibold"
+                    >
+                      Abrir Controle de Câmera
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            {modId === 'layers' && (
+              <div className="p-2">
+                <CutsLayersBar
+                  layers={layers}
+                  machine={machine}
+                  material={material}
+                  laserPresetMode={laserPresetMode}
+                  recommendation={laserRecommendation}
+                  onSelectPresetMode={handleSelectLaserPresetMode}
+                  onOpenMachineSetup={() => handleOpenMachineSetupModal(false)}
+                  onUpdateLayer={handleUpdateLayer}
+                />
+              </div>
+            )}
+          </FloatingModuleWindow>
+        );
+      })}
+
       {/* Floating PiP monitor when watching another computer on the same account */}
       {watchingSession && (
         <FloatingMonitorPip
@@ -7190,6 +8190,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 }
 
 export default function App() {
+  const [detachedModule] = useState<DetachableModuleId | null>(() =>
+    parseDetachedModuleFromUrl()
+  );
+
   const [remoteMonitorParams, setRemoteMonitorParams] = useState<{
     sessionId: string;
     shareToken: string;
@@ -7217,6 +8221,15 @@ export default function App() {
     }
     return false;
   });
+
+  if (detachedModule) {
+    return (
+      <ErrorBoundary>
+        <DetachedModuleScreen moduleId={detachedModule} />
+        <OfflineIndicator />
+      </ErrorBoundary>
+    );
+  }
 
   if (remoteMonitorParams) {
     return (

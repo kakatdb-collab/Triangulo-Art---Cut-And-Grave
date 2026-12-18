@@ -1,15 +1,36 @@
 import React, { useEffect, useState } from 'react';
-import { Box, ChevronDown, ChevronUp, Gift, Grid, Loader2, RotateCcw, Ruler, Sparkles } from 'lucide-react';
+import {
+  Box,
+  ChevronDown,
+  ChevronUp,
+  Coffee,
+  Gift,
+  Grid,
+  Headphones,
+  KeyRound,
+  Lamp,
+  Layers,
+  LayoutGrid,
+  Loader2,
+  RotateCcw,
+  Ruler,
+  Smartphone,
+  Sparkles,
+} from 'lucide-react';
 import {
   CalibrationSpec,
+  CoffeePodKind,
   DecorativeTrayOrnament,
   DecorativeTraySpec,
   FitMode,
   JointStyle,
+  LampPatternStyle,
   LidType,
   MachineProfile,
   MaterialPreset,
   ParametricBoxSpec,
+  ParametricModelId,
+  ParametricModelSpec,
 } from '../types/cad';
 import {
   getEffectiveClearanceOffset,
@@ -23,17 +44,29 @@ import {
   DECORATIVE_TRAY_TEXT_PRESETS,
   DEFAULT_DECORATIVE_TRAY_SPEC,
 } from '../engine/decorativeTrayGenerator';
+import {
+  buildParametricModelName,
+  COFFEE_POD_PRESETS,
+  getDefaultModelSpec,
+  LAMP_PATTERN_OPTIONS,
+  PARAMETRIC_MODELS_CATALOG,
+} from '../engine/modelsGenerator';
+
+export type ActiveGeneratorKind = 'box' | 'tray' | 'model';
 
 interface BoxGeneratorPanelProps {
   spec: ParametricBoxSpec;
   traySpec: DecorativeTraySpec;
-  activeGeneratorKind: 'box' | 'tray';
+  modelSpec: ParametricModelSpec;
+  activeGeneratorKind: ActiveGeneratorKind;
   trayGenerating?: boolean;
   material: MaterialPreset;
   machine: MachineProfile;
   onChangeSpec: (next: ParametricBoxSpec) => void;
   onChangeTraySpec: (next: DecorativeTraySpec) => void;
-  onActivateGeneratorKind: (kind: 'box' | 'tray') => void;
+  onChangeModelSpec: (next: ParametricModelSpec) => void;
+  onSelectModel: (modelId: ParametricModelId) => void;
+  onActivateGeneratorKind: (kind: ActiveGeneratorKind) => void;
   onGenerateCalibration: (spec: CalibrationSpec) => void;
 }
 
@@ -328,21 +361,83 @@ function fitModeFromStrength(strength: number): FitMode {
   return 'glue';
 }
 
+type GalleryCategory = 'all' | 'caixas' | 'suportes' | 'organizacao' | 'decoracao';
+
+interface GalleryEntry {
+  key: string;
+  kind: ActiveGeneratorKind;
+  modelId?: ParametricModelId;
+  title: string;
+  subtitle: string;
+  category: Exclude<GalleryCategory, 'all'>;
+  partsBadge: string;
+}
+
+const MODEL_GALLERY_ENTRIES: GalleryEntry[] = [
+  {
+    key: 'box',
+    kind: 'box',
+    title: 'Caixa Paramétrica',
+    subtitle: 'Tampas, flex-tabs e divisórias',
+    category: 'caixas',
+    partsBadge: '5–14 pçs',
+  },
+  {
+    key: 'tray',
+    kind: 'tray',
+    title: 'Bandeja Decorativa',
+    subtitle: 'Texto recortado e soldado',
+    category: 'decoracao',
+    partsBadge: '5 pçs',
+  },
+  ...PARAMETRIC_MODELS_CATALOG.map((m) => ({
+    key: `model:${m.id}`,
+    kind: 'model' as const,
+    modelId: m.id,
+    title: m.shortTitle,
+    subtitle: m.description,
+    category:
+      m.category === 'Suportes'
+        ? ('suportes' as const)
+        : m.category === 'Decoração & Brindes'
+          ? ('decoracao' as const)
+          : ('organizacao' as const),
+    partsBadge: m.partsBadge,
+  })),
+];
+
+const ModelGlyph: React.FC<{ entryKey: string; active: boolean }> = ({ entryKey, active }) => {
+  const cls = `w-4 h-4 shrink-0 ${active ? 'text-[var(--accent)]' : 'text-muted'}`;
+  if (entryKey === 'box') return <Box className={cls} />;
+  if (entryKey === 'tray') return <Gift className={cls} />;
+  if (entryKey === 'model:phone-stand') return <Smartphone className={cls} />;
+  if (entryKey === 'model:headphone-stand') return <Headphones className={cls} />;
+  if (entryKey === 'model:desk-organizer') return <LayoutGrid className={cls} />;
+  if (entryKey === 'model:table-lamp') return <Lamp className={cls} />;
+  if (entryKey === 'model:key-holder') return <KeyRound className={cls} />;
+  return <Coffee className={cls} />;
+};
+
 export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
   spec,
   traySpec,
+  modelSpec,
   activeGeneratorKind,
   trayGenerating = false,
   material,
   machine,
   onChangeSpec,
   onChangeTraySpec,
+  onChangeModelSpec,
+  onSelectModel,
   onActivateGeneratorKind,
   onGenerateCalibration,
 }) => {
-  const [subMode, setSubMode] = useState<'box' | 'tray' | 'calibration'>(
-    activeGeneratorKind === 'tray' ? 'tray' : 'box'
+  const [subMode, setSubMode] = useState<'box' | 'tray' | 'model' | 'calibration'>(
+    activeGeneratorKind
   );
+  const [galleryCategory, setGalleryCategory] = useState<GalleryCategory>('all');
+  const [galleryOpen, setGalleryOpen] = useState<boolean>(true);
   const [calSpec, setCalSpec] = useState<CalibrationSpec>({
     kind: 'kerf-comb',
     kerfStartMm: 0.06,
@@ -358,7 +453,7 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
 
   useEffect(() => {
     if (subMode !== 'calibration') {
-      setSubMode(activeGeneratorKind === 'tray' ? 'tray' : 'box');
+      setSubMode(activeGeneratorKind);
     }
   }, [activeGeneratorKind]);
 
@@ -430,48 +525,165 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
 
   const selectedJointMeta = JOINT_CARDS.find((c) => c.id === jointStyle) ?? JOINT_CARDS[1];
 
+  const updateModel = (patch: Partial<ParametricModelSpec>) => {
+    const merged: ParametricModelSpec = { ...modelSpec, ...patch };
+    if (patch.name === undefined) {
+      merged.name = buildParametricModelName(merged);
+    }
+    onChangeModelSpec(merged);
+  };
+
+  const applyModelProportionScale = (factor: number) => {
+    const nextW = Math.max(70, Math.min(340, Math.round(modelSpec.widthMm * factor)));
+    const nextD = Math.max(40, Math.min(240, Math.round(modelSpec.depthMm * factor)));
+    const nextH = Math.max(85, Math.min(310, Math.round(modelSpec.heightMm * factor)));
+    const nextFrontH = modelSpec.frontHeightMm
+      ? Math.max(36, Math.min(nextH - 22, Math.round(modelSpec.frontHeightMm * factor)))
+      : modelSpec.frontHeightMm;
+    updateModel({
+      widthMm: nextW,
+      depthMm: modelSpec.modelId === 'table-lamp' ? nextW : nextD,
+      heightMm: nextH,
+      frontHeightMm: nextFrontH,
+    });
+  };
+
+  const activeEntryKey =
+    subMode === 'calibration'
+      ? 'calibration'
+      : subMode === 'box'
+        ? 'box'
+        : subMode === 'tray'
+          ? 'tray'
+          : `model:${modelSpec.modelId}`;
+
+  const activeCatalogMeta =
+    PARAMETRIC_MODELS_CATALOG.find((m) => m.id === modelSpec.modelId) ??
+    PARAMETRIC_MODELS_CATALOG[0];
+
+  const filteredEntries =
+    galleryCategory === 'all'
+      ? MODEL_GALLERY_ENTRIES
+      : MODEL_GALLERY_ENTRIES.filter((e) => e.category === galleryCategory);
+
+  const selectedEntryTitle =
+    subMode === 'calibration'
+      ? 'Gabaritos de Calibração'
+      : MODEL_GALLERY_ENTRIES.find((e) => e.key === activeEntryKey)?.title ?? 'Modelos';
+
   return (
     <div className="flex flex-col h-full overflow-y-auto text-xs">
-      {/* Sub-mode switch: Box vs Bandeja Decorativa vs Calibration Wizards */}
-      <div className="p-3 border-b border-hairline">
-        <div className="grid grid-cols-3 gap-1 p-1 rounded-lg surface-elevated">
+      {/* Top Mode Bar: Biblioteca de Modelos vs Calibração */}
+      <div className="p-3 border-b border-hairline space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => {
-              setSubMode('box');
-              onActivateGeneratorKind('box');
-            }}
-            className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
-              subMode === 'box' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
-            }`}
+            onClick={() => setGalleryOpen((o) => !o)}
+            className="flex items-center gap-1.5 text-left min-w-0 group"
           >
-            <Box className="w-3.5 h-3.5 shrink-0" />
-            Caixa
+            <Layers className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+            <span className="font-display font-semibold text-xs truncate">
+              Modelos ({MODEL_GALLERY_ENTRIES.length})
+            </span>
+            <span className="text-[10px] text-subtle truncate">· {selectedEntryTitle}</span>
+            {galleryOpen ? (
+              <ChevronUp className="w-3.5 h-3.5 text-muted shrink-0" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-muted shrink-0" />
+            )}
           </button>
+
           <button
             type="button"
-            onClick={() => {
-              setSubMode('tray');
-              onActivateGeneratorKind('tray');
-            }}
-            className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
-              subMode === 'tray' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
+            onClick={() =>
+              setSubMode((cur) => (cur === 'calibration' ? activeGeneratorKind : 'calibration'))
+            }
+            className={`px-2 py-1 rounded-md text-[10.5px] font-medium flex items-center gap-1 border transition-colors shrink-0 ${
+              subMode === 'calibration'
+                ? 'btn-accent border-transparent'
+                : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
             }`}
           >
-            <Gift className="w-3.5 h-3.5 shrink-0" />
-            Bandeja
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubMode('calibration')}
-            className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
-              subMode === 'calibration' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <Grid className="w-3.5 h-3.5 shrink-0" />
+            <Grid className="w-3 h-3" />
             Calibrar
           </button>
         </div>
+
+        {/* Collapsible Model Gallery */}
+        {galleryOpen && subMode !== 'calibration' && (
+          <div className="space-y-2">
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+              {(
+                [
+                  ['all', 'Todos'],
+                  ['caixas', 'Caixas'],
+                  ['suportes', 'Suportes'],
+                  ['organizacao', 'Organizar'],
+                  ['decoracao', 'Decoração'],
+                ] as Array<[GalleryCategory, string]>
+              ).map(([catId, label]) => (
+                <button
+                  key={catId}
+                  type="button"
+                  onClick={() => setGalleryCategory(catId)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-medium whitespace-nowrap transition-colors ${
+                    galleryCategory === catId
+                      ? 'bg-[var(--accent)] text-white'
+                      : 'surface-elevated text-muted hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              {filteredEntries.map((entry) => {
+                const isActive = activeEntryKey === entry.key;
+                return (
+                  <button
+                    key={entry.key}
+                    type="button"
+                    onClick={() => {
+                      if (entry.kind === 'box') {
+                        setSubMode('box');
+                        onActivateGeneratorKind('box');
+                      } else if (entry.kind === 'tray') {
+                        setSubMode('tray');
+                        onActivateGeneratorKind('tray');
+                      } else if (entry.modelId) {
+                        setSubMode('model');
+                        onSelectModel(entry.modelId);
+                      }
+                    }}
+                    className={`flex flex-col p-2 rounded-lg border text-left transition-all ${
+                      isActive
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)]/50 ring-1 ring-[var(--accent)]/35'
+                        : 'border-hairline surface-elevated hover:border-zinc-500/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 w-full mb-1">
+                      <ModelGlyph entryKey={entry.key} active={isActive} />
+                      <span className="text-[9.5px] font-mono text-subtle tabular-nums">
+                        {entry.partsBadge}
+                      </span>
+                    </div>
+                    <div
+                      className={`text-[11px] font-medium leading-tight truncate ${
+                        isActive ? 'text-[var(--text-primary)]' : 'text-[var(--text-primary)]/90'
+                      }`}
+                    >
+                      {entry.title}
+                    </div>
+                    <div className="text-[9.5px] text-subtle leading-snug mt-0.5 line-clamp-1">
+                      {entry.subtitle}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {subMode === 'box' ? (
@@ -1189,6 +1401,493 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                   </button>
                 ))}
               </div>
+            </div>
+          </div>
+        </div>
+      ) : subMode === 'model' ? (
+        /* Parametric Model Configurator for the 6 new laser-cut models */
+        <div className="p-3.5 space-y-4">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="font-display font-semibold text-xs flex items-center gap-1.5">
+                <ModelGlyph entryKey={`model:${modelSpec.modelId}`} active />
+                {activeCatalogMeta.title}
+              </h3>
+              <p className="text-[10.5px] text-muted mt-0.5 leading-snug">
+                {activeCatalogMeta.description} ({activeCatalogMeta.partsBadge} em{' '}
+                {material.name} {material.thicknessMm} mm).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onChangeModelSpec(getDefaultModelSpec(modelSpec.modelId))}
+              className="text-[10px] text-subtle hover:text-[var(--text-primary)] flex items-center gap-1 shrink-0 mt-0.5"
+              title="Restaurar medidas padrão deste modelo"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Padrão
+            </button>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-medium text-muted mb-1">Nome do Projeto</label>
+            <input
+              type="text"
+              value={modelSpec.name}
+              onChange={(e) => updateModel({ name: e.target.value })}
+              className="w-full px-2.5 py-1.5 rounded-md border border-hairline surface-elevated text-xs focus:outline-none focus:border-[var(--accent)]"
+            />
+          </div>
+
+          {/* Dimensions & Quick Proportional Scaling */}
+          <div className="space-y-2.5 pt-2 border-t border-hairline">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-muted flex items-center gap-1">
+                <Ruler className="w-3.5 h-3.5" />
+                Dimensões (mm)
+              </span>
+              <div className="flex gap-1">
+                {[
+                  { label: '-15%', factor: 0.85 },
+                  { label: '-10%', factor: 0.9 },
+                  { label: '+10%', factor: 1.1 },
+                  { label: '+20%', factor: 1.2 },
+                ].map((s) => (
+                  <button
+                    key={s.label}
+                    type="button"
+                    onClick={() => applyModelProportionScale(s.factor)}
+                    className="px-1.5 py-0.5 rounded border border-hairline surface-elevated text-[10px] font-mono text-muted hover:text-[var(--text-primary)] hover:border-[var(--accent)]"
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {modelSpec.modelId === 'table-lamp' ? (
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <span className="block text-[10px] text-subtle mb-0.5">Lado Quadrado (X/Y)</span>
+                  <EditableNumberInput
+                    ariaLabel="Largura da luminária em mm"
+                    value={modelSpec.widthMm}
+                    min={88}
+                    max={175}
+                    step={5}
+                    integer
+                    onCommit={(val) => updateModel({ widthMm: val, depthMm: val })}
+                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+                <div>
+                  <span className="block text-[10px] text-subtle mb-0.5">Altura (Z)</span>
+                  <EditableNumberInput
+                    ariaLabel="Altura da luminária em mm"
+                    value={modelSpec.heightMm}
+                    min={130}
+                    max={265}
+                    step={5}
+                    integer
+                    onCommit={(val) => updateModel({ heightMm: val })}
+                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <span className="block text-[10px] text-subtle mb-0.5">Largura (X)</span>
+                  <EditableNumberInput
+                    ariaLabel="Largura do modelo em mm"
+                    value={modelSpec.widthMm}
+                    min={70}
+                    max={340}
+                    step={5}
+                    integer
+                    onCommit={(val) => updateModel({ widthMm: val })}
+                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+                <div>
+                  <span className="block text-[10px] text-subtle mb-0.5">Profund. (Y)</span>
+                  <EditableNumberInput
+                    ariaLabel="Profundidade do modelo em mm"
+                    value={modelSpec.depthMm}
+                    min={40}
+                    max={220}
+                    step={5}
+                    integer
+                    onCommit={(val) => updateModel({ depthMm: val })}
+                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+                <div>
+                  <span className="block text-[10px] text-subtle mb-0.5">Altura (Z)</span>
+                  <EditableNumberInput
+                    ariaLabel="Altura do modelo em mm"
+                    value={modelSpec.heightMm}
+                    min={85}
+                    max={310}
+                    step={5}
+                    integer
+                    onCommit={(val) => updateModel({ heightMm: val })}
+                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Model-Specific Parametric Controls */}
+          <div className="space-y-3 pt-2 border-t border-hairline">
+            <span className="block text-[11px] font-medium text-muted">
+              Personalização do Modelo
+            </span>
+
+            {modelSpec.modelId === 'phone-stand' && (
+              <>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[10.5px] text-muted">Ângulo de Inclinação</span>
+                    <span className="font-mono text-[10.5px] text-[var(--accent)] tabular-nums">
+                      {modelSpec.tiltAngleDeg}°
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={55}
+                    max={76}
+                    step={1}
+                    value={modelSpec.tiltAngleDeg}
+                    onChange={(e) => updateModel({ tiltAngleDeg: Number(e.target.value) })}
+                    className="w-full accent-[var(--accent)] cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[9.5px] text-subtle">
+                    <span>55° (Mais inclinado)</span>
+                    <span>65° (Ideal)</span>
+                    <span>76° (Mais vertical)</span>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-muted">Recorte Passagem de Cabo USB</span>
+                  <ToggleSwitch
+                    checked={modelSpec.cableSlot}
+                    onChange={(checked) => updateModel({ cableSlot: checked })}
+                    ariaLabel="Recorte passagem de cabo"
+                  />
+                </div>
+              </>
+            )}
+
+            {modelSpec.modelId === 'headphone-stand' && (
+              <div>
+                <span className="block text-[10.5px] text-muted mb-1">
+                  Largura do Apoio do Arco (mm)
+                </span>
+                <EditableNumberInput
+                  ariaLabel="Largura do apoio superior"
+                  value={modelSpec.frontHeightMm}
+                  min={44}
+                  max={82}
+                  step={2}
+                  integer
+                  onCommit={(val) => updateModel({ frontHeightMm: val })}
+                  className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            )}
+
+            {modelSpec.modelId === 'desk-organizer' && (
+              <>
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Número de Compartimentos
+                  </span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {[2, 3, 4].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => updateModel({ compartments: n })}
+                        className={`py-1.5 rounded border text-[11px] font-medium transition-colors ${
+                          modelSpec.compartments === n
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {n} nichos
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Altura da Parede Frontal (mm)
+                  </span>
+                  <EditableNumberInput
+                    ariaLabel="Altura frontal do organizador"
+                    value={modelSpec.frontHeightMm}
+                    min={36}
+                    max={Math.max(40, modelSpec.heightMm - 22)}
+                    step={2}
+                    integer
+                    onCommit={(val) => updateModel({ frontHeightMm: val })}
+                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+              </>
+            )}
+
+            {modelSpec.modelId === 'table-lamp' && (
+              <>
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Padrão Vazado de Luz (4 Faces)
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {LAMP_PATTERN_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateModel({ lampPattern: opt.id as LampPatternStyle })}
+                        className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                          modelSpec.lampPattern === opt.id
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[10.5px] text-muted">Furo do Soquete na Base (mm)</span>
+                    <div className="flex gap-1">
+                      {[
+                        { label: 'LED Ø28', val: 28 },
+                        { label: 'E27 Ø38', val: 38 },
+                      ].map((p) => (
+                        <button
+                          key={p.label}
+                          type="button"
+                          onClick={() => updateModel({ socketDiameterMm: p.val })}
+                          className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono ${
+                            modelSpec.socketDiameterMm === p.val
+                              ? 'border-[var(--accent)] text-[var(--accent)]'
+                              : 'border-hairline text-subtle hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <EditableNumberInput
+                    ariaLabel="Diâmetro do furo do soquete"
+                    value={modelSpec.socketDiameterMm}
+                    min={24}
+                    max={60}
+                    step={1}
+                    integer
+                    onCommit={(val) => updateModel({ socketDiameterMm: val })}
+                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-muted">Furo Traseiro p/ Fio Elétrico</span>
+                  <ToggleSwitch
+                    checked={modelSpec.cableSlot}
+                    onChange={(checked) => updateModel({ cableSlot: checked })}
+                    ariaLabel="Furo traseiro para cabo elétrico"
+                  />
+                </div>
+              </>
+            )}
+
+            {modelSpec.modelId === 'key-holder' && (
+              <>
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Quantidade de Ganchos Inferiores
+                  </span>
+                  <div className="grid grid-cols-4 gap-1">
+                    {[4, 5, 6, 7].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => updateModel({ hookCount: n })}
+                        className={`py-1.5 rounded border text-[11px] font-mono font-medium transition-colors ${
+                          modelSpec.hookCount === n
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Altura do Bolso Porta-Cartas (mm)
+                  </span>
+                  <EditableNumberInput
+                    ariaLabel="Altura do bolso porta-cartas"
+                    value={modelSpec.frontHeightMm}
+                    min={52}
+                    max={Math.max(60, Math.round(modelSpec.heightMm * 0.55))}
+                    step={2}
+                    integer
+                    onCommit={(val) => updateModel({ frontHeightMm: val })}
+                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+              </>
+            )}
+
+            {modelSpec.modelId === 'coffee-dispenser' && (
+              <>
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Formato das Cápsulas / Sachês
+                  </span>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {(Object.entries(COFFEE_POD_PRESETS) as Array<
+                      [
+                        CoffeePodKind,
+                        { label: string; colWidthMm: number; depthMm: number; pickupHeightMm: number },
+                      ]
+                    >).map(([podId, preset]) => (
+                      <button
+                        key={podId}
+                        type="button"
+                        onClick={() => {
+                          const cols = modelSpec.compartments || 3;
+                          const nextW = Math.max(120, Math.min(280, cols * preset.colWidthMm + 28));
+                          updateModel({
+                            coffeePodKind: podId,
+                            widthMm: nextW,
+                            depthMm: preset.depthMm + 8,
+                          });
+                        }}
+                        className={`py-1.5 px-2.5 rounded border text-left transition-colors flex items-center justify-between ${
+                          modelSpec.coffeePodKind === podId
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span className="text-[11px] font-medium">{preset.label}</span>
+                        <span className="text-[9.5px] font-mono opacity-80">
+                          {preset.colWidthMm}mm / col
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Colunas de Armazenamento
+                  </span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {[2, 3, 4].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => {
+                          const preset = COFFEE_POD_PRESETS[modelSpec.coffeePodKind];
+                          const nextW = Math.max(120, Math.min(280, n * preset.colWidthMm + 28));
+                          updateModel({ compartments: n, widthMm: nextW });
+                        }}
+                        className={`py-1.5 rounded border text-[11px] font-medium transition-colors ${
+                          modelSpec.compartments === n
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {n} colunas
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Engraved text field for all models except lamp */}
+            {modelSpec.modelId !== 'table-lamp' && (
+              <div>
+                <label className="block text-[10.5px] text-muted mb-1">
+                  Texto Gravado a Laser (opcional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={24}
+                  value={modelSpec.engraveText}
+                  onChange={(e) => updateModel({ engraveText: e.target.value })}
+                  placeholder="Deixe vazio para não gravar"
+                  className="w-full px-2.5 py-1.5 rounded-md border border-hairline surface-elevated font-mono text-xs focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Joinery Fit, Kerf & Part Spacing */}
+          <div className="space-y-2.5 pt-2 border-t border-hairline">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-muted">
+                Compensação de Kerf ({material.kerfMm.toFixed(2)} mm)
+              </span>
+              <ToggleSwitch
+                checked={modelSpec.kerfCompensation}
+                onChange={(checked) => updateModel({ kerfCompensation: checked })}
+                ariaLabel="Compensação de kerf no modelo"
+              />
+            </div>
+
+            <div>
+              <span className="block text-[10.5px] text-muted mb-1">Aperto dos Encaixes</span>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { id: 'press', label: 'Pressão' },
+                    { id: 'glue', label: 'Cola' },
+                    { id: 'slip', label: 'Folgado' },
+                  ] as Array<{ id: FitMode; label: string }>
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => updateModel({ fitMode: mode.id })}
+                    className={`py-1 px-2 rounded border text-[10.5px] font-medium transition-colors ${
+                      modelSpec.fitMode === mode.id
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10.5px] text-muted">Espaçamento entre peças (mm)</span>
+              <EditableNumberInput
+                ariaLabel="Espaçamento entre peças"
+                value={modelSpec.partSpacingMm}
+                min={2}
+                max={24}
+                step={1}
+                integer
+                onCommit={(val) => updateModel({ partSpacingMm: val })}
+                className="w-20 px-2 py-1 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs text-right focus:outline-none focus:border-[var(--accent)]"
+              />
             </div>
           </div>
         </div>

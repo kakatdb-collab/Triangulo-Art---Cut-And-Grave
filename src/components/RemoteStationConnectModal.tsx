@@ -13,6 +13,7 @@ import {
   Settings2,
   ShieldAlert,
   Square,
+  Trash2,
   Wifi,
   WifiOff,
   X,
@@ -43,6 +44,9 @@ interface RemoteStationConnectModalProps {
   onDisconnectRemoteStation: () => void;
   onSendCurrentProjectToStation: (station: RemoteCutStation) => Promise<void>;
   onSendRemoteJobCommand: (jobId: string, cmd: RemoteControlCommand) => Promise<void>;
+  onDeleteRemoteStation?: (stationId: string) => Promise<void>;
+  onCleanupOfflineStations?: () => Promise<void>;
+  onDeleteRemoteJob?: (jobId: string) => Promise<void>;
   projectName: string;
   gcodeLineCount: number;
 }
@@ -72,10 +76,15 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
   onDisconnectRemoteStation,
   onSendCurrentProjectToStation,
   onSendRemoteJobCommand,
+  onDeleteRemoteStation,
+  onCleanupOfflineStations,
+  onDeleteRemoteJob,
   projectName,
   gcodeLineCount,
 }) => {
   const [sendingStationId, setSendingStationId] = useState<string | null>(null);
+  const [deletingStationId, setDeletingStationId] = useState<string | null>(null);
+  const [cleaningOffline, setCleaningOffline] = useState(false);
   const [editingPcName, setEditingPcName] = useState(false);
   const [pcNameDraft, setPcNameDraft] = useState(currentInstanceLabel);
   const [statusFeedback, setStatusFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
@@ -259,13 +268,55 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
 
               {/* Discovered Remote Stations List */}
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-xs font-semibold uppercase tracking-wide text-muted">
                     Computadores na Sua Conta ({sortedStations.length})
                   </span>
-                  <span className="text-[11px] text-subtle">
-                    Atualização automática em tempo real
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {(() => {
+                      const offlineCount = sortedStations.filter(
+                        (s) => s.id !== currentInstanceId && !isStationOnline(s)
+                      ).length;
+                      if (offlineCount === 0 || !onCleanupOfflineStations) {
+                        return (
+                          <span className="text-[11px] text-subtle">
+                            Atualização em tempo real
+                          </span>
+                        );
+                      }
+                      return (
+                        <button
+                          type="button"
+                          disabled={cleaningOffline}
+                          onClick={async () => {
+                            setCleaningOffline(true);
+                            try {
+                              await onCleanupOfflineStations();
+                              setStatusFeedback({
+                                type: 'ok',
+                                text: `${offlineCount} máquina(s) offline removida(s) da lista.`,
+                              });
+                            } catch (err) {
+                              setStatusFeedback({
+                                type: 'err',
+                                text: err instanceof Error ? err.message : 'Erro ao limpar máquinas offline.',
+                              });
+                            } finally {
+                              setCleaningOffline(false);
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-lg border border-red-500/40 bg-red-500/10 hover:bg-red-500/20 text-red-300 text-[11px] font-medium flex items-center gap-1.5 disabled:opacity-40 transition-colors"
+                        >
+                          {cleaningOffline ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3 h-3" />
+                          )}
+                          Excluir {offlineCount} offline
+                        </button>
+                      );
+                    })()}
+                  </div>
                 </div>
 
                 {sortedStations.length === 0 ? (
@@ -408,6 +459,40 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                                 Ative "Aceitar Cortes Remotos" naquele PC para disparar.
                               </span>
                             )}
+
+                            {!isSelf && onDeleteRemoteStation && (
+                              <button
+                                type="button"
+                                disabled={deletingStationId === st.id}
+                                onClick={async () => {
+                                  setDeletingStationId(st.id);
+                                  setStatusFeedback(null);
+                                  try {
+                                    await onDeleteRemoteStation(st.id);
+                                    setStatusFeedback({
+                                      type: 'ok',
+                                      text: `Estação "${st.stationName}" excluída da sua lista.`,
+                                    });
+                                  } catch (err) {
+                                    setStatusFeedback({
+                                      type: 'err',
+                                      text: err instanceof Error ? err.message : 'Erro ao excluir estação.',
+                                    });
+                                  } finally {
+                                    setDeletingStationId(null);
+                                  }
+                                }}
+                                className="ml-auto px-2.5 py-1.5 rounded-lg border border-hairline hover:border-red-500/50 hover:bg-red-500/15 text-muted hover:text-red-300 text-xs font-medium flex items-center gap-1 transition-colors disabled:opacity-40"
+                                title={`Remover "${st.stationName}" da lista de estações remotas`}
+                              >
+                                {deletingStationId === st.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                                Excluir
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -458,10 +543,20 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                           <button
                             type="button"
                             onClick={() => void onSendRemoteJobCommand(job.id, 'cancel')}
-                            className="px-2.5 py-1 rounded border border-red-500/40 bg-red-500/15 text-red-200 text-[11px] font-medium flex items-center gap-1"
+                            className="px-2.5 py-1 rounded border border-red-500/40 bg-red-500/15 hover:bg-red-500/25 text-red-200 text-[11px] font-medium flex items-center gap-1"
                           >
-                            <Square className="w-3 h-3" /> Cancelar
+                            <Square className="w-3 h-3" /> Cancelar e Remover
                           </button>
+                          {onDeleteRemoteJob && (
+                            <button
+                              type="button"
+                              onClick={() => void onDeleteRemoteJob(job.id)}
+                              className="p-1.5 rounded border border-hairline hover:border-red-500/50 text-muted hover:text-red-300 transition-colors"
+                              title="Forçar exclusão imediata da fila"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     ))}

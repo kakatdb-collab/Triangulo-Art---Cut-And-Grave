@@ -196,6 +196,18 @@ export function exportToVectorPdfBlob(
             panel.nestedY + p1.y + oy
           );
         }
+        if (path.closed && path.points.length >= 3) {
+          const first = path.points[0];
+          const last = path.points[path.points.length - 1];
+          if (Math.hypot(first.x - last.x, first.y - last.y) > 0.002) {
+            pdf.line(
+              panel.nestedX + last.x + ox,
+              panel.nestedY + last.y + oy,
+              panel.nestedX + first.x + ox,
+              panel.nestedY + first.y + oy
+            );
+          }
+        }
       }
     }
   });
@@ -417,6 +429,8 @@ export function generateGCodeProgram(
       return pDiff !== 0 ? pDiff : a.order - bL.order;
     });
 
+  const preTabOpenCutLoops: Array<{ lineNumber: number; gapMm: number; label: string }> = [];
+
   for (const layer of orderedLayers) {
     // Collect all paths on this layer, sorting Inner Holes BEFORE Outer Perimeters (OpenCAMStudio Hole Nesting)
     type JobItem = {
@@ -429,15 +443,40 @@ export function generateGCodeProgram(
       speedMmMin: number;
       passes: number;
     };
+    const normalizeCutPoints = (rawPts: Point2D[], isClosed: boolean): Point2D[] => {
+      const cleaned: Point2D[] = [];
+      for (const pt of rawPts) {
+        if (
+          cleaned.length === 0 ||
+          Math.hypot(pt.x - cleaned[cleaned.length - 1].x, pt.y - cleaned[cleaned.length - 1].y) > 0.001
+        ) {
+          cleaned.push(pt);
+        }
+      }
+      if (isClosed && cleaned.length >= 2) {
+        const first = cleaned[0];
+        const last = cleaned[cleaned.length - 1];
+        if (Math.hypot(first.x - last.x, first.y - last.y) > 0.002) {
+          cleaned.push({ x: first.x, y: first.y });
+        }
+      }
+      return cleaned;
+    };
+
     const items: JobItem[] = [];
     for (const panel of panels) {
       if (panel.hidden) continue;
       for (const p of panel.paths) {
         if (p.ignored) continue;
         if (p.layerId === layer.id && p.points.length >= 2) {
+          const mapped = normalizeCutPoints(
+            p.points.map((pt) => mapPoint(panel, pt)),
+            Boolean(p.closed)
+          );
+          if (mapped.length < 2) continue;
           items.push({
             panel,
-            points: p.points.map((pt) => mapPoint(panel, pt)),
+            points: mapped,
             closed: Boolean(p.closed),
             isHole: Boolean(p.isHole),
             role: p.role,
@@ -671,6 +710,20 @@ export function generateGCodeProgram(
           continue;
         }
 
+        // Record any cut path that entered G-Code unclosed (even if holding tabs are enabled on other contours)
+        if (pass === 0 && item.role === 'cut' && item.points.length >= 2) {
+          const pFirst = item.points[0];
+          const pLast = item.points[item.points.length - 1];
+          const preTabGap = Math.hypot(pLast.x - pFirst.x, pLast.y - pFirst.y);
+          if (!item.closed || preTabGap > 0.15) {
+            preTabOpenCutLoops.push({
+              lineNumber: lines.length + 1,
+              gapMm: preTabGap,
+              label: itemPartLabel,
+            });
+          }
+        }
+
         // Apply Holding Tabs / Bridges on closed outer cut perimeters (keeps small parts anchored!)
         let subPolylines: Point2D[][] = [item.points];
         if (layerTabsActive && !item.isHole && item.closed) {
@@ -785,8 +838,61 @@ export function generateGCodeProgram(
       idx >= 0 && idx < rawLineToExecIdx.length ? rawLineToExecIdx[idx] : 0;
   }
 
-  // UGS-inspired Pre-Flight G-Code Linter
+  // UGS-inspired Pre-Flight G-Code Linter + Closed-Cut-Loop Integrity Check
   const lintIssues = lintGCodeLines(lines, machine, startFrom);
+
+  // 1) Report any cut path that entered G-Code unclosed (works even when holding tabs are active)
+  if (preTabOpenCutLoops.length > 0) {
+    for (const item of preTabOpenCutLoops.slice(0, 3)) {
+      lintIssues.push({
+        lineNumber: item.lineNumber,
+        severity: 'critical',
+        code: 'OPEN_CUT_LOOP',
+        message: `Vetor de corte aberto em "${item.label}" (falha de ${item.gapMm.toFixed(2)} mm) — feche com Auto-Corrigir ou Laço antes de cortar.`,
+      });
+    }
+  } else if (tabsInserted === 0) {
+    // 2) Also verify every emitted laser-on cut chain closes cleanly to <= 0.15 mm
+    let openChainCount = 0;
+    let chainStart: Point2D | null = null;
+    let chainEnd: Point2D | null = null;
+    let chainLine = 1;
+    const flushChain = () => {
+      if (chainStart && chainEnd) {
+        const gap = Math.hypot(chainEnd.x - chainStart.x, chainEnd.y - chainStart.y);
+        if (gap > 0.15) {
+          openChainCount++;
+          if (openChainCount <= 3) {
+            lintIssues.push({
+              lineNumber: chainLine,
+              severity: 'critical',
+              code: 'OPEN_CUT_LOOP',
+              message: `Contorno de corte no G-Code ficou aberto (falha de ${gap.toFixed(2)} mm) — use Auto-Corrigir antes de cortar.`,
+            });
+          }
+        }
+      }
+      chainStart = null;
+      chainEnd = null;
+    };
+
+    for (const seg of segments) {
+      if (seg.type === 'cut') {
+        if (!chainStart) {
+          chainStart = seg.from;
+          chainLine = seg.lineIndex + 1;
+        } else if (chainEnd && Math.hypot(seg.from.x - chainEnd.x, seg.from.y - chainEnd.y) > 0.05) {
+          flushChain();
+          chainStart = seg.from;
+          chainLine = seg.lineIndex + 1;
+        }
+        chainEnd = seg.to;
+      } else {
+        flushChain();
+      }
+    }
+    flushChain();
+  }
 
   return {
     lines,

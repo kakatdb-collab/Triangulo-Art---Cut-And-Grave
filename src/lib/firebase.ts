@@ -1174,6 +1174,73 @@ export async function sendRemoteJobControlCommand(
   }
 }
 
+export async function deleteRemoteCutJob(jobId: string): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = sanitizeId(jobId);
+  const path = `remoteJobs/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'remoteJobs', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/**
+ * Reliably cancels a remote job AND removes it from the active queue so stuck or cancelled
+ * jobs never linger or block the station.
+ */
+export async function cancelAndRemoveRemoteCutJob(
+  jobId: string,
+  notifyRunningHostFirst = true
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = sanitizeId(jobId);
+  if (notifyRunningHostFirst) {
+    try {
+      await updateDoc(doc(db, 'remoteJobs', safeId), {
+        controlCommand: 'cancel',
+        status: 'cancelled',
+        finishedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Job may already be terminal or offline — proceed directly to delete
+    }
+    // Brief window so an online Host PC listener picks up the cancel signal before deletion
+    await new Promise((r) => window.setTimeout(r, 450));
+  }
+  try {
+    await deleteDoc(doc(db, 'remoteJobs', safeId));
+  } catch {
+    // Host may have already deleted it upon receiving cancel
+  }
+}
+
+export async function deleteRemoteCutStation(stationId: string): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = sanitizeId(stationId);
+  const path = `remoteStations/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'remoteStations', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+  // Best-effort cleanup of auxiliary live-feed & synced workspace documents for this station
+  try {
+    await deleteDoc(doc(db, 'remoteLiveFeeds', safeId));
+  } catch {
+    // ignore if absent
+  }
+  try {
+    await deleteDoc(doc(db, 'remoteWorkspaces', safeId));
+  } catch {
+    // ignore if absent
+  }
+}
+
 export async function listAllRemoteStationsForAdmin(): Promise<RemoteCutStation[]> {
   const path = 'remoteStations';
   try {

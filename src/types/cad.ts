@@ -404,6 +404,37 @@ export interface DecorativeTraySpec {
   partSpacingMm: number;
 }
 
+export type ParametricModelId =
+  | 'phone-stand'
+  | 'headphone-stand'
+  | 'desk-organizer'
+  | 'table-lamp'
+  | 'key-holder'
+  | 'coffee-dispenser';
+
+export type LampPatternStyle = 'diamonds' | 'stars' | 'arches' | 'slats';
+export type CoffeePodKind = 'nespresso' | 'dolce-gusto' | 'tea-bags';
+
+export interface ParametricModelSpec {
+  modelId: ParametricModelId;
+  name: string;
+  widthMm: number;
+  depthMm: number;
+  heightMm: number;
+  frontHeightMm: number;
+  tiltAngleDeg: number;
+  compartments: number;
+  hookCount: number;
+  socketDiameterMm: number;
+  lampPattern: LampPatternStyle;
+  coffeePodKind: CoffeePodKind;
+  cableSlot: boolean;
+  engraveText: string;
+  fitMode: FitMode;
+  kerfCompensation: boolean;
+  partSpacingMm: number;
+}
+
 export interface CalibrationSpec {
   kind: 'kerf-comb' | 'power-speed-grid';
   kerfStartMm: number;
@@ -427,16 +458,52 @@ export interface ValidationIssue {
     | 'MICRO_SEGMENT'
     | 'THIN_WALL'
     | 'SLOT_KERF_MISMATCH'
+    | 'JOINT_MISMATCH'
+    | 'PANEL_OVERLAP'
     | 'OUT_OF_BED'
     | 'OUT_OF_SHEET'
     | 'TINY_HOLE';
   severity: 'critical' | 'warning' | 'info';
   title: string;
   message: string;
+  suggestedFix?: string;
   locationMm?: Point2D;
   panelId?: string;
   sheetIndex?: number;
   autoFixable: boolean;
+}
+
+export interface PreCutGatePillar {
+  id: 'closure' | 'joints' | 'structure' | 'machine';
+  label: string;
+  status: 'pass' | 'warning' | 'fail';
+  detail: string;
+  issueCount: number;
+}
+
+export interface PreCutGateBlocker {
+  id: string;
+  source: 'cad' | 'gcode';
+  code: string;
+  title: string;
+  message: string;
+  suggestedFix: string;
+  autoFixable: boolean;
+  issueId?: string;
+  panelId?: string;
+  sheetIndex?: number;
+}
+
+export interface PreCutGateReport {
+  status: 'approved' | 'warnings' | 'blocked';
+  canCut: boolean;
+  pillars: PreCutGatePillar[];
+  blockers: PreCutGateBlocker[];
+  warnings: PreCutGateBlocker[];
+  autoFixableCount: number;
+  openVectorCount: number;
+  jointIssueCount: number;
+  summary: string;
 }
 
 export interface GCodeSegment {
@@ -530,6 +597,7 @@ export interface SavedLaserProject {
   sourceType:
     | 'parametric-box'
     | 'decorative-tray'
+    | 'parametric-model'
     | 'calibration-test'
     | 'vectorized-image'
     | 'imported-cad'
@@ -542,6 +610,7 @@ export interface SavedLaserProject {
   kerfMm: number;
   parametricSpec?: ParametricBoxSpec;
   decorativeTraySpec?: DecorativeTraySpec;
+  parametricModelSpec?: ParametricModelSpec;
   layers: CutLayerConfig[];
   svgSource?: string;
   sheetConfig?: SheetConfig;
@@ -761,6 +830,7 @@ export interface RemoteWorkspaceSnapshotData {
   sourceType: SavedLaserProject['sourceType'];
   boxSpec: ParametricBoxSpec;
   decorativeTraySpec?: DecorativeTraySpec;
+  parametricModelSpec?: ParametricModelSpec;
   panels: CadPanel[];
   textElements: CadTextElement[];
   artworkElements: CadArtworkElement[];

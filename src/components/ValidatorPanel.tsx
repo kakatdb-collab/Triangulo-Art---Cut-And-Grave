@@ -15,6 +15,7 @@ import {
   CostAndTimeMetrics,
   MachineProfile,
   MaterialPreset,
+  PreCutGateReport,
   ValidationIssue,
 } from '../types/cad';
 import { parseSvgToPanels } from '../engine/cadParsers';
@@ -33,6 +34,7 @@ interface ValidatorPanelProps {
   machine: MachineProfile;
   metrics: CostAndTimeMetrics;
   aiAudit: AiAuditReport | null;
+  preCutGate?: PreCutGateReport;
   lastFixDetails?: string[];
   onFocusIssue: (id: string) => void;
   onAutoFix: () => void;
@@ -67,6 +69,7 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
   machine,
   metrics,
   aiAudit,
+  preCutGate,
   lastFixDetails = [],
   onFocusIssue,
   onAutoFix,
@@ -247,15 +250,41 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
         </div>
       )}
 
+      {/* 4-Pillar Quality Shield Matrix */}
+      {preCutGate && (
+        <div className="grid grid-cols-2 gap-1.5">
+          {preCutGate.pillars.map((pillar) => (
+            <div
+              key={pillar.id}
+              className={`p-2 rounded-lg border text-[10.5px] leading-snug ${
+                pillar.status === 'fail'
+                  ? 'border-red-500/50 bg-red-500/10 text-red-200'
+                  : pillar.status === 'warning'
+                    ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                    : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+              }`}
+            >
+              <div className="font-semibold flex items-center justify-between gap-1">
+                <span className="truncate">{pillar.label}</span>
+                <span className="font-mono">
+                  {pillar.status === 'fail' ? '✕' : pillar.status === 'warning' ? '!' : '✓'}
+                </span>
+              </div>
+              <div className="text-[10px] opacity-85 mt-0.5">{pillar.detail}</div>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Deterministic Issue List */}
       <div className="space-y-2">
         {issues.length === 0 ? (
           <div className="p-3 rounded-lg border border-hairline surface-elevated flex items-start gap-2.5">
             <CheckCircle2 className="w-4 h-4 text-[var(--success)] shrink-0 mt-0.5" />
             <div>
-              <div className="font-medium text-[var(--success)]">Geometria aprovada nas 9 regras CAD</div>
+              <div className="font-medium text-[var(--success)]">Geometria aprovada nas 11 regras CAD</div>
               <div className="text-muted mt-0.5">
-                Sem vetores abertos, ilhas sem sustentação, linhas duplicadas ou violações da mesa {machine.bedWidthMm}×{machine.bedHeightMm} mm.
+                Fechamentos perfeitos (0.00 mm), encaixes calibrados, sem ilhas soltas, duplicatas, colisões ou violações da mesa {machine.bedWidthMm}×{machine.bedHeightMm} mm.
               </div>
             </div>
           </div>
@@ -305,6 +334,11 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
                       )}
                     </div>
                     <div className="text-[11px] text-muted mt-0.5 leading-snug">{issue.message}</div>
+                    {issue.suggestedFix && (
+                      <div className="text-[10.5px] text-[var(--accent)] mt-1 leading-snug">
+                        <span className="font-semibold">Como corrigir:</span> {issue.suggestedFix}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

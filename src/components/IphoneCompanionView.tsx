@@ -35,6 +35,7 @@ import {
   RemoteMonitorSession,
 } from '../types/cad';
 import {
+  cancelAndRemoveRemoteCutJob,
   parseLiveCutMetaFromGcode,
   sendRemoteCameraCommand,
   sendRemoteJobControlCommand,
@@ -425,7 +426,11 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   const handleRemoteControl = async (jobId: string, cmd: 'pause' | 'resume' | 'cancel') => {
     setCmdBusyId(jobId);
     try {
-      await sendRemoteJobControlCommand(jobId, cmd);
+      if (cmd === 'cancel') {
+        await cancelAndRemoveRemoteCutJob(jobId, true);
+      } else {
+        await sendRemoteJobControlCommand(jobId, cmd);
+      }
     } finally {
       setCmdBusyId(null);
     }

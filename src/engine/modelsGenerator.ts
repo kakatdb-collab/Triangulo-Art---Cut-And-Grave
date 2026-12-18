@@ -1,0 +1,1959 @@
+import {
+  CadPanel,
+  CoffeePodKind,
+  LampPatternStyle,
+  MachineProfile,
+  MaterialPreset,
+  ParametricModelId,
+  ParametricModelSpec,
+  Point2D,
+  SheetConfig,
+  VectorPath,
+} from '../types/cad';
+import { createTextVectorPaths, getClearanceOffset } from './boxGenerator';
+import { DEFAULT_SHEET_CONFIG, packPanelsIntoSheets } from './sheetEngine';
+
+export interface ParametricModelMeta {
+  id: ParametricModelId;
+  title: string;
+  shortTitle: string;
+  category: 'Suportes' | 'Organizadores' | 'Decoração & Brindes';
+  description: string;
+  partsBadge: string;
+  defaultSpec: ParametricModelSpec;
+}
+
+export const COFFEE_POD_PRESETS: Record<
+  CoffeePodKind,
+  { label: string; colWidthMm: number; depthMm: number; pickupHeightMm: number }
+> = {
+  nespresso: { label: 'Nespresso (41 mm)', colWidthMm: 42, depthMm: 46, pickupHeightMm: 34 },
+  'dolce-gusto': { label: 'Dolce Gusto (58 mm)', colWidthMm: 58, depthMm: 60, pickupHeightMm: 44 },
+  'tea-bags': { label: 'Sachês de Chá (68 mm)', colWidthMm: 68, depthMm: 78, pickupHeightMm: 42 },
+};
+
+export const LAMP_PATTERN_OPTIONS: Array<{ id: LampPatternStyle; label: string }> = [
+  { id: 'diamonds', label: 'Losangos Geométricos' },
+  { id: 'stars', label: 'Estrelas Vazadas' },
+  { id: 'arches', label: 'Arcos Modernos' },
+  { id: 'slats', label: 'Ripado Minimalista' },
+];
+
+export const PARAMETRIC_MODELS_CATALOG: ParametricModelMeta[] = [
+  {
+    id: 'phone-stand',
+    title: 'Suporte de Celular & Tablet',
+    shortTitle: 'Suporte Celular',
+    category: 'Suportes',
+    description:
+      'Suporte ergonômico de mesa com encaixe cruzado, passagem livre para carregador e gravação personalizada.',
+    partsBadge: '4 peças',
+    defaultSpec: {
+      modelId: 'phone-stand',
+      name: 'Suporte de Celular Ergonômico',
+      widthMm: 92,
+      depthMm: 96,
+      heightMm: 145,
+      frontHeightMm: 22,
+      tiltAngleDeg: 66,
+      compartments: 1,
+      hookCount: 4,
+      socketDiameterMm: 36,
+      lampPattern: 'diamonds',
+      coffeePodKind: 'nespresso',
+      cableSlot: true,
+      engraveText: 'STUDIO',
+      fitMode: 'press',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
+  {
+    id: 'headphone-stand',
+    title: 'Suporte de Headset Gamer',
+    shortTitle: 'Suporte Headset',
+    category: 'Suportes',
+    description:
+      'Suporte estrutural de mesa com haste vertical reforçada, nervura anti-torção e arco superior arredondado.',
+    partsBadge: '4 peças',
+    defaultSpec: {
+      modelId: 'headphone-stand',
+      name: 'Suporte de Headset Gamer',
+      widthMm: 130,
+      depthMm: 120,
+      heightMm: 235,
+      frontHeightMm: 48,
+      tiltAngleDeg: 65,
+      compartments: 1,
+      hookCount: 4,
+      socketDiameterMm: 36,
+      lampPattern: 'diamonds',
+      coffeePodKind: 'nespresso',
+      cableSlot: false,
+      engraveText: 'GAMER SETUP',
+      fitMode: 'press',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
+  {
+    id: 'desk-organizer',
+    title: 'Organizador de Mesa Inclinado',
+    shortTitle: 'Organizador Mesa',
+    category: 'Organizadores',
+    description:
+      'Porta-canetas e acessórios com perfil inclinado e divisórias modulares encaixadas por espiga e rasgo.',
+    partsBadge: '6–8 peças',
+    defaultSpec: {
+      modelId: 'desk-organizer',
+      name: 'Organizador de Mesa 3 Divisões',
+      widthMm: 195,
+      depthMm: 108,
+      heightMm: 112,
+      frontHeightMm: 52,
+      tiltAngleDeg: 65,
+      compartments: 3,
+      hookCount: 4,
+      socketDiameterMm: 36,
+      lampPattern: 'diamonds',
+      coffeePodKind: 'nespresso',
+      cableSlot: false,
+      engraveText: 'MEU ESCRITÓRIO',
+      fitMode: 'press',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
+  {
+    id: 'table-lamp',
+    title: 'Luminária de Mesa Vazada',
+    shortTitle: 'Luminária LED',
+    category: 'Decoração & Brindes',
+    description:
+      'Abajur lanterna 4 faces com janelas geométricas vazadas, base para soquete E27/LED e colar ventilado.',
+    partsBadge: '6 peças',
+    defaultSpec: {
+      modelId: 'table-lamp',
+      name: 'Luminária Geométrica Vazada',
+      widthMm: 115,
+      depthMm: 115,
+      heightMm: 185,
+      frontHeightMm: 50,
+      tiltAngleDeg: 65,
+      compartments: 1,
+      hookCount: 4,
+      socketDiameterMm: 38,
+      lampPattern: 'diamonds',
+      coffeePodKind: 'nespresso',
+      cableSlot: true,
+      engraveText: '',
+      fitMode: 'press',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
+  {
+    id: 'key-holder',
+    title: 'Porta-Chaves & Cartas de Parede',
+    shortTitle: 'Porta-Chaves',
+    category: 'Organizadores',
+    description:
+      'Organizador de entrada com bolso para cartas, furos de fixação, título gravado e barra inferior de ganchos.',
+    partsBadge: '6 peças',
+    defaultSpec: {
+      modelId: 'key-holder',
+      name: 'Porta-Chaves Lar Doce Lar',
+      widthMm: 225,
+      depthMm: 54,
+      heightMm: 168,
+      frontHeightMm: 64,
+      tiltAngleDeg: 65,
+      compartments: 1,
+      hookCount: 5,
+      socketDiameterMm: 36,
+      lampPattern: 'diamonds',
+      coffeePodKind: 'nespresso',
+      cableSlot: false,
+      engraveText: 'LAR DOCE LAR',
+      fitMode: 'press',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
+  {
+    id: 'coffee-dispenser',
+    title: 'Dispenser de Cápsulas & Chá',
+    shortTitle: 'Dispenser Café',
+    category: 'Organizadores',
+    description:
+      'Dispenser vertical por gravidade para Nespresso, Dolce Gusto ou sachês de chá com visor de nível e saída frontal.',
+    partsBadge: '5–8 peças',
+    defaultSpec: {
+      modelId: 'coffee-dispenser',
+      name: 'Dispenser de Café Nespresso',
+      widthMm: 150,
+      depthMm: 52,
+      heightMm: 205,
+      frontHeightMm: 45,
+      tiltAngleDeg: 65,
+      compartments: 3,
+      hookCount: 4,
+      socketDiameterMm: 36,
+      lampPattern: 'diamonds',
+      coffeePodKind: 'nespresso',
+      cableSlot: false,
+      engraveText: 'CANTINHO DO CAFÉ',
+      fitMode: 'press',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
+];
+
+export function getDefaultModelSpec(modelId: ParametricModelId): ParametricModelSpec {
+  const found = PARAMETRIC_MODELS_CATALOG.find((m) => m.id === modelId);
+  return { ...(found ? found.defaultSpec : PARAMETRIC_MODELS_CATALOG[0].defaultSpec) };
+}
+
+export function buildParametricModelName(spec: ParametricModelSpec): string {
+  const cleanText = spec.engraveText.trim();
+  switch (spec.modelId) {
+    case 'phone-stand':
+      return cleanText ? `Suporte Celular · ${cleanText}` : `Suporte Celular ${Math.round(spec.widthMm)}×${Math.round(spec.heightMm)}mm`;
+    case 'headphone-stand':
+      return cleanText ? `Suporte Headset · ${cleanText}` : `Suporte Headset ${Math.round(spec.heightMm)}mm`;
+    case 'desk-organizer':
+      return `Organizador Mesa ${spec.compartments} Divisões`;
+    case 'table-lamp':
+      return `Luminária ${Math.round(spec.widthMm)}×${Math.round(spec.heightMm)}mm`;
+    case 'key-holder':
+      return cleanText ? `Porta-Chaves · ${cleanText}` : `Porta-Chaves ${spec.hookCount} Ganchos`;
+    case 'coffee-dispenser': {
+      const podLabel =
+        spec.coffeePodKind === 'nespresso'
+          ? 'Nespresso'
+          : spec.coffeePodKind === 'dolce-gusto'
+            ? 'Dolce Gusto'
+            : 'Chá';
+      return `Dispenser ${podLabel} (${spec.compartments} col.)`;
+    }
+  }
+}
+
+// ─── Shared Exact-Closure Geometry Helpers ────────────────────────────────────
+
+function r3(n: number): number {
+  return Number(n.toFixed(3));
+}
+
+function ensureClosedRing(raw: Point2D[], minSegMm = 0.2): Point2D[] {
+  const cleaned: Point2D[] = [];
+  for (const pt of raw) {
+    const rounded = { x: r3(pt.x), y: r3(pt.y) };
+    const prev = cleaned[cleaned.length - 1];
+    if (!prev || Math.hypot(rounded.x - prev.x, rounded.y - prev.y) >= minSegMm) {
+      cleaned.push(rounded);
+    }
+  }
+  if (cleaned.length < 3) return cleaned;
+  const first = cleaned[0];
+  const last = cleaned[cleaned.length - 1];
+  const gap = Math.hypot(first.x - last.x, first.y - last.y);
+  if (gap < minSegMm) {
+    cleaned[cleaned.length - 1] = { x: first.x, y: first.y };
+  } else {
+    cleaned.push({ x: first.x, y: first.y });
+  }
+  return cleaned;
+}
+
+function makeRectPath(
+  id: string,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  isHole: boolean
+): VectorPath {
+  return {
+    id,
+    layerId: 'layer-cut',
+    role: 'cut',
+    closed: true,
+    isHole,
+    points: ensureClosedRing(
+      [
+        { x, y },
+        { x: x + w, y },
+        { x: x + w, y: y + h },
+        { x, y: y + h },
+      ],
+      0.05
+    ),
+  };
+}
+
+function makeRoundedRectPoints(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+  cornerSegs = 6
+): Point2D[] {
+  const r = Math.max(0, Math.min(radius, w / 2 - 0.5, h / 2 - 0.5));
+  if (r < 0.8) {
+    return ensureClosedRing(
+      [
+        { x, y },
+        { x: x + w, y },
+        { x: x + w, y: y + h },
+        { x, y: y + h },
+      ],
+      0.05
+    );
+  }
+  const pts: Point2D[] = [];
+  const corners = [
+    { cx: x + w - r, cy: y + r, a0: -Math.PI / 2, a1: 0 },
+    { cx: x + w - r, cy: y + h - r, a0: 0, a1: Math.PI / 2 },
+    { cx: x + r, cy: y + h - r, a0: Math.PI / 2, a1: Math.PI },
+    { cx: x + r, cy: y + r, a0: Math.PI, a1: Math.PI * 1.5 },
+  ];
+  for (const c of corners) {
+    for (let i = 0; i <= cornerSegs; i++) {
+      const a = c.a0 + ((c.a1 - c.a0) * i) / cornerSegs;
+      pts.push({ x: c.cx + Math.cos(a) * r, y: c.cy + Math.sin(a) * r });
+    }
+  }
+  return ensureClosedRing(pts, 0.22);
+}
+
+function makeCircleHole(id: string, cx: number, cy: number, radius: number, segs = 36): VectorPath {
+  const pts: Point2D[] = [];
+  for (let i = 0; i < segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    pts.push({ x: cx + Math.cos(a) * radius, y: cy + Math.sin(a) * radius });
+  }
+  return {
+    id,
+    layerId: 'layer-cut',
+    role: 'cut',
+    closed: true,
+    isHole: true,
+    points: ensureClosedRing(pts, 0.22),
+  };
+}
+
+interface TabInterval {
+  start: number;
+  end: number;
+}
+
+function computeEvenTabs(
+  spanStart: number,
+  spanEnd: number,
+  count: number,
+  tabWidth: number
+): TabInterval[] {
+  const avail = spanEnd - spanStart;
+  const safeCount = Math.max(1, count);
+  const w = Math.min(tabWidth, Math.max(8, (avail * 0.55) / safeCount));
+  const totalTabs = w * safeCount;
+  const gap = (avail - totalTabs) / (safeCount + 1);
+  const out: TabInterval[] = [];
+  for (let i = 0; i < safeCount; i++) {
+    const s = spanStart + gap * (i + 1) + w * i;
+    out.push({ start: r3(s), end: r3(s + w) });
+  }
+  return out;
+}
+
+function buildTabbedRectOutline(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  t: number,
+  kerfAdj: number,
+  tabs: {
+    top?: TabInterval[];
+    right?: TabInterval[];
+    bottom?: TabInterval[];
+    left?: TabInterval[];
+  }
+): Point2D[] {
+  const halfK = kerfAdj / 2;
+  const pts: Point2D[] = [{ x: x0, y: y0 }];
+
+  // Top edge (x0 -> x1, y=y0), protruding to y0 - t
+  if (tabs.top && tabs.top.length > 0) {
+    for (const iv of [...tabs.top].sort((a, b) => a.start - b.start)) {
+      const s = Math.max(x0 + 1, iv.start - halfK);
+      const e = Math.min(x1 - 1, iv.end + halfK);
+      pts.push({ x: s, y: y0 }, { x: s, y: y0 - t }, { x: e, y: y0 - t }, { x: e, y: y0 });
+    }
+  }
+  pts.push({ x: x1, y: y0 });
+
+  // Right edge (y0 -> y1, x=x1), protruding to x1 + t
+  if (tabs.right && tabs.right.length > 0) {
+    for (const iv of [...tabs.right].sort((a, b) => a.start - b.start)) {
+      const s = Math.max(y0 + 1, iv.start - halfK);
+      const e = Math.min(y1 - 1, iv.end + halfK);
+      pts.push({ x: x1, y: s }, { x: x1 + t, y: s }, { x: x1 + t, y: e }, { x: x1, y: e });
+    }
+  }
+  pts.push({ x: x1, y: y1 });
+
+  // Bottom edge (x1 -> x0, y=y1), protruding to y1 + t
+  if (tabs.bottom && tabs.bottom.length > 0) {
+    for (const iv of [...tabs.bottom].sort((a, b) => b.start - a.start)) {
+      const s = Math.max(x0 + 1, iv.start - halfK);
+      const e = Math.min(x1 - 1, iv.end + halfK);
+      pts.push({ x: e, y: y1 }, { x: e, y: y1 + t }, { x: s, y: y1 + t }, { x: s, y: y1 });
+    }
+  }
+  pts.push({ x: x0, y: y1 });
+
+  // Left edge (y1 -> y0, x=x0), protruding to x0 - t
+  if (tabs.left && tabs.left.length > 0) {
+    for (const iv of [...tabs.left].sort((a, b) => b.start - a.start)) {
+      const s = Math.max(y0 + 1, iv.start - halfK);
+      const e = Math.min(y1 - 1, iv.end + halfK);
+      pts.push({ x: x0, y: e }, { x: x0 - t, y: e }, { x: x0 - t, y: s }, { x: x0, y: s });
+    }
+  }
+
+  return ensureClosedRing(pts, 0.12);
+}
+
+/**
+ * Builds a slanted trapezoid wall (tall on left/back, lower on right/front) with orthogonal
+ * tabs along the left (back), bottom, and right (front) edges.
+ */
+function buildSlantedTabbedWall(
+  x0: number,
+  x1: number,
+  hLeft: number,
+  hRight: number,
+  yBottom: number,
+  t: number,
+  kerfAdj: number,
+  tabs: {
+    left?: TabInterval[];
+    bottom?: TabInterval[];
+    right?: TabInterval[];
+  }
+): Point2D[] {
+  const halfK = kerfAdj / 2;
+  const yTopLeft = yBottom - hLeft;
+  const yTopRight = yBottom - hRight;
+  const pts: Point2D[] = [{ x: x0, y: yTopLeft }, { x: x1, y: yTopRight }];
+
+  // Right edge (yTopRight -> yBottom), protruding right to x1 + t
+  if (tabs.right && tabs.right.length > 0) {
+    for (const iv of [...tabs.right].sort((a, b) => a.start - b.start)) {
+      const s = Math.max(yTopRight + 1.5, iv.start - halfK);
+      const e = Math.min(yBottom - 1.5, iv.end + halfK);
+      pts.push({ x: x1, y: s }, { x: x1 + t, y: s }, { x: x1 + t, y: e }, { x: x1, y: e });
+    }
+  }
+  pts.push({ x: x1, y: yBottom });
+
+  // Bottom edge (x1 -> x0), protruding down to yBottom + t
+  if (tabs.bottom && tabs.bottom.length > 0) {
+    for (const iv of [...tabs.bottom].sort((a, b) => b.start - a.start)) {
+      const s = Math.max(x0 + 1.5, iv.start - halfK);
+      const e = Math.min(x1 - 1.5, iv.end + halfK);
+      pts.push({ x: e, y: yBottom }, { x: e, y: yBottom + t }, { x: s, y: yBottom + t }, { x: s, y: yBottom });
+    }
+  }
+  pts.push({ x: x0, y: yBottom });
+
+  // Left edge (yBottom -> yTopLeft), protruding left to x0 - t
+  if (tabs.left && tabs.left.length > 0) {
+    for (const iv of [...tabs.left].sort((a, b) => b.start - a.start)) {
+      const s = Math.max(yTopLeft + 1.5, iv.start - halfK);
+      const e = Math.min(yBottom - 1.5, iv.end + halfK);
+      pts.push({ x: x0, y: e }, { x: x0 - t, y: e }, { x: x0 - t, y: s }, { x: x0, y: s });
+    }
+  }
+
+  return ensureClosedRing(pts, 0.12);
+}
+
+function normalizePanelGeometry(panel: CadPanel): CadPanel {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const path of panel.paths) {
+    for (const pt of path.points) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+  }
+  if (!Number.isFinite(minX)) return panel;
+  return {
+    ...panel,
+    widthMm: Number((maxX - minX).toFixed(2)),
+    heightMm: Number((maxY - minY).toFixed(2)),
+    paths: panel.paths.map((p) => ({
+      ...p,
+      points: p.points.map((pt) => ({ x: r3(pt.x - minX), y: r3(pt.y - minY) })),
+    })),
+  };
+}
+
+function addCenteredEngraveText(
+  paths: VectorPath[],
+  text: string,
+  centerX: number,
+  centerY: number,
+  maxWidthMm: number,
+  targetHeightMm: number,
+  prefix: string
+): void {
+  const clean = text.trim();
+  if (!clean || maxWidthMm < 14 || targetHeightMm < 4) return;
+  const charEst = Math.max(1, clean.length);
+  const h = Math.max(4.5, Math.min(targetHeightMm, (maxWidthMm / (charEst * 0.78))));
+  const estW = charEst * h * 0.68;
+  const startX = Math.max(6, centerX - estW / 2);
+  const startY = Math.max(4, centerY - h / 2);
+  const textPaths = createTextVectorPaths(clean, startX, startY, h, 'engrave', prefix);
+  paths.push(...textPaths);
+}
+
+function getJointCalibration(material: MaterialPreset, spec: ParametricModelSpec) {
+  const t = Math.max(1.5, Math.min(12, material.thicknessMm));
+  const clearance = getClearanceOffset(spec.fitMode);
+  const kerfAdj = spec.kerfCompensation ? material.kerfMm - clearance : 0;
+  const slotT = r3(Math.max(0.8, t - kerfAdj));
+  return { t, kerfAdj, slotT };
+}
+
+// ─── MODEL 1: Suporte de Celular & Tablet ─────────────────────────────────────
+
+function buildPhoneStandPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const W = Math.max(70, Math.min(220, spec.widthMm));
+  const D = Math.max(75, Math.min(165, spec.depthMm));
+  const H = Math.max(105, Math.min(240, spec.heightMm));
+  const tabW = r3(Math.max(18, Math.min(30, D * 0.28)));
+  const halfK = kerfAdj / 2;
+
+  const sideOffsetX = r3(Math.max(16, Math.min(W * 0.24, 34)));
+  const leftSlotX = sideOffsetX;
+  const rightSlotX = W - sideOffsetX - slotT;
+  const baseSideSlotY = r3((D - tabW) / 2);
+  const rearSlotY = r3(D - Math.max(12, t * 3.5) - slotT);
+  const rearTabX0 = r3((W - tabW) / 2);
+
+  // 1. Base Plana (W × D) with 2 side cradle slots + 1 rear brace slot (all exact tabW!)
+  const basePaths: VectorPath[] = [
+    {
+      id: 'phone-base-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: makeRoundedRectPoints(0, 0, W, D, 10),
+    },
+    makeRectPath('phone-base-slot-l', leftSlotX, baseSideSlotY, slotT, tabW, true),
+    makeRectPath('phone-base-slot-r', rightSlotX, baseSideSlotY, slotT, tabW, true),
+    makeRectPath('phone-base-slot-back', rearTabX0, rearSlotY, tabW, slotT, true),
+  ];
+
+  // 2 & 3. Lateral Apoio Esq. & Dir. (angled ergonomic phone cradle with bottom tabW × t)
+  const tiltRad = ((Math.max(55, Math.min(76, spec.tiltAngleDeg)) * Math.PI) / 180);
+  const footLen = D - 12;
+  const legTabStart = r3((footLen - tabW) / 2);
+  const lipH = 14;
+  const lipD = 15;
+  const cradleBackH = Math.min(H * 0.72, 118);
+  const cradleDx = cradleBackH / Math.tan(tiltRad);
+  const frontLipX = 0;
+  const cradleBaseX = lipD;
+  const cradleTopX = Math.min(footLen - 16, cradleBaseX + cradleDx);
+  const cradleTopY = 0;
+  const baseY = cradleBackH;
+
+  const buildSideLegOutline = (): Point2D[] => {
+    const s = legTabStart - halfK;
+    const e = legTabStart + tabW + halfK;
+    return ensureClosedRing(
+      [
+        // Top of tilted backrest
+        { x: cradleTopX, y: cradleTopY },
+        { x: cradleTopX + 12, y: cradleTopY },
+        // Graceful straight back spine down to rear foot
+        { x: footLen, y: baseY - 12 },
+        { x: footLen, y: baseY },
+        // Bottom edge with protruding tabW × t
+        { x: e, y: baseY },
+        { x: e, y: baseY + t },
+        { x: s, y: baseY + t },
+        { x: s, y: baseY },
+        { x: frontLipX, y: baseY },
+        // Front phone retaining hook lip
+        { x: frontLipX, y: baseY - lipH },
+        { x: frontLipX + 7, y: baseY - lipH },
+        { x: frontLipX + 7, y: baseY - 7 },
+        { x: cradleBaseX, y: baseY - 7 },
+      ],
+      0.22
+    );
+  };
+
+  const makeLegPanel = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const x3D = isLeft ? -(W / 2 - leftSlotX - t / 2) : W / 2 - leftSlotX - t / 2;
+    return normalizePanelGeometry({
+      id: `phone-leg-${side}`,
+      label: isLeft ? 'Lateral Apoio Esq.' : 'Lateral Apoio Dir.',
+      widthMm: footLen,
+      heightMm: baseY + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: [
+        {
+          id: `phone-leg-${side}-outer`,
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: true,
+          isHole: false,
+          points: buildSideLegOutline(),
+        },
+      ],
+      transform3D: {
+        position: [x3D, (baseY + t) / 2, 0],
+        rotation: [0, Math.PI / 2, 0],
+        explodeVector: [isLeft ? -28 : 28, 12, 0],
+      },
+    });
+  };
+
+  // 4. Painel Traseiro com Gravação & Passagem de Cabo (W × backH, bottom tab tabW × t)
+  const backH = Math.max(76, H * 0.78);
+  const backPaths: VectorPath[] = [
+    {
+      id: 'phone-back-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(0, 0, W, backH, t, kerfAdj, {
+        bottom: [{ start: rearTabX0, end: rearTabX0 + tabW }],
+      }),
+    },
+  ];
+  if (spec.cableSlot) {
+    const cw = Math.min(22, W * 0.28);
+    const ch = 16;
+    backPaths.push({
+      id: 'phone-cable-hole',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: true,
+      points: makeRoundedRectPoints((W - cw) / 2, backH - ch - 12, cw, ch, 6),
+    });
+  }
+  addCenteredEngraveText(backPaths, spec.engraveText, W / 2, backH * 0.34, W - 20, 14, 'phone-txt');
+
+  const panels: CadPanel[] = [
+    normalizePanelGeometry({
+      id: 'phone-base',
+      label: 'Base do Suporte',
+      widthMm: W,
+      heightMm: D,
+      nestedX: 0,
+      nestedY: 0,
+      paths: basePaths,
+      transform3D: {
+        position: [0, t / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, -24, 0],
+      },
+    }),
+    makeLegPanel('left'),
+    makeLegPanel('right'),
+    normalizePanelGeometry({
+      id: 'phone-back',
+      label: 'Encosto Traseiro',
+      widthMm: W,
+      heightMm: backH + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: backPaths,
+      transform3D: {
+        position: [0, (backH + t) / 2, -(D / 2 - (D - rearSlotY - slotT / 2))],
+        rotation: [0, 0, 0],
+        explodeVector: [0, 14, -30],
+      },
+    }),
+  ];
+
+  return panels;
+}
+
+// ─── MODEL 2: Suporte de Headset Gamer ────────────────────────────────────────
+
+function buildHeadphoneStandPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const W = Math.max(105, Math.min(185, spec.widthMm));
+  const D = Math.max(95, Math.min(165, spec.depthMm));
+  const H = Math.max(185, Math.min(285, spec.heightMm));
+  const cradleW = Math.max(44, Math.min(82, spec.frontHeightMm || 54));
+  const stemW = Math.max(36, Math.min(54, W * 0.34));
+  const tabW = r3(Math.max(16, Math.min(26, stemW * 0.56)));
+
+  // 1. Base Pesada (W × D) with 1 main stem slot + 1 perpendicular brace slot (both length = tabW)
+  const mainSlotX = r3((W - tabW) / 2);
+  const mainSlotY = r3(D * 0.52 - slotT / 2);
+  const braceSlotX = r3(W / 2 - slotT / 2);
+  const braceSlotY = r3(mainSlotY + slotT + 10);
+
+  const basePaths: VectorPath[] = [
+    {
+      id: 'hs-base-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: makeRoundedRectPoints(0, 0, W, D, 14),
+    },
+    makeRectPath('hs-base-slot-stem', mainSlotX, mainSlotY, tabW, slotT, true),
+    makeRectPath('hs-base-slot-brace', braceSlotX, braceSlotY, slotT, tabW, true),
+  ];
+  addCenteredEngraveText(basePaths, spec.engraveText, W / 2, D * 0.24, W - 26, 12, 'hs-txt');
+
+  // 2. Haste Vertical (stemW × H) with bottom tab (tabW) + top tab (tabW)
+  const stemTabStart = r3((stemW - tabW) / 2);
+  const stemOutline = buildTabbedRectOutline(0, t, stemW, H + t, t, kerfAdj, {
+    top: [{ start: stemTabStart, end: stemTabStart + tabW }],
+    bottom: [{ start: stemTabStart, end: stemTabStart + tabW }],
+  });
+  // Add clean decorative weight-saving rounded cutout in center of stem (width >= 12 mm)
+  const cutoutW = Math.max(12, Math.min(18, stemW - 18));
+  const cutoutH = Math.max(42, H * 0.42);
+  const stemPaths: VectorPath[] = [
+    {
+      id: 'hs-stem-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: stemOutline,
+    },
+    {
+      id: 'hs-stem-cutout',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: true,
+      points: makeRoundedRectPoints((stemW - cutoutW) / 2, t + (H - cutoutH) / 2, cutoutW, cutoutH, cutoutW / 2 - 1),
+    },
+  ];
+
+  // 3. Reforço Traseiro Triangular (gusset) with bottom tab (tabW × t)
+  const braceW = Math.max(tabW + 14, D - (braceSlotY + 6));
+  const braceH = Math.min(95, H * 0.42);
+  const braceTabS = r3((braceW - tabW) / 2);
+  const halfK = kerfAdj / 2;
+  const braceOutline = ensureClosedRing(
+    [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: braceW, y: braceH - 12 },
+      { x: braceW, y: braceH },
+      { x: braceTabS + tabW + halfK, y: braceH },
+      { x: braceTabS + tabW + halfK, y: braceH + t },
+      { x: braceTabS - halfK, y: braceH + t },
+      { x: braceTabS - halfK, y: braceH },
+      { x: 0, y: braceH },
+    ],
+    0.2
+  );
+
+  // 4. Apoio Superior do Arco (cradleW × cradleD) with centered mortise slot (tabW × slotT)
+  const cradleD = Math.max(58, Math.min(96, D * 0.65));
+  const cradlePaths: VectorPath[] = [
+    {
+      id: 'hs-cradle-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: makeRoundedRectPoints(0, 0, cradleW, cradleD, 14),
+    },
+    makeRectPath(
+      'hs-cradle-slot',
+      (cradleW - tabW) / 2,
+      (cradleD - slotT) / 2,
+      tabW,
+      slotT,
+      true
+    ),
+  ];
+
+  const stemZ = mainSlotY - D / 2 + slotT / 2;
+
+  return [
+    normalizePanelGeometry({
+      id: 'hs-base',
+      label: 'Base do Headset',
+      widthMm: W,
+      heightMm: D,
+      nestedX: 0,
+      nestedY: 0,
+      paths: basePaths,
+      transform3D: {
+        position: [0, t / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, -26, 0],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'hs-stem',
+      label: 'Haste Vertical',
+      widthMm: stemW,
+      heightMm: H + 2 * t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: stemPaths,
+      transform3D: {
+        position: [0, (H + 2 * t) / 2, stemZ],
+        rotation: [0, 0, 0],
+        explodeVector: [0, 12, 0],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'hs-brace',
+      label: 'Reforço Traseiro',
+      widthMm: braceW,
+      heightMm: braceH + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: [
+        {
+          id: 'hs-brace-outer',
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: true,
+          isHole: false,
+          points: braceOutline,
+        },
+      ],
+      transform3D: {
+        position: [0, (braceH + t) / 2, stemZ - braceW / 2 - t],
+        rotation: [0, Math.PI / 2, 0],
+        explodeVector: [0, 8, -32],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'hs-cradle',
+      label: 'Apoio Superior (Arco)',
+      widthMm: cradleW,
+      heightMm: cradleD,
+      nestedX: 0,
+      nestedY: 0,
+      paths: cradlePaths,
+      transform3D: {
+        position: [0, H + t * 1.5, stemZ],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, 36, 0],
+      },
+    }),
+  ];
+}
+
+// ─── MODEL 3: Organizador de Mesa Inclinado ───────────────────────────────────
+
+function buildDeskOrganizerPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const W = Math.max(120, Math.min(300, spec.widthMm));
+  const D = Math.max(80, Math.min(180, spec.depthMm));
+  const HBack = Math.max(85, Math.min(165, spec.heightMm));
+  const HFront = Math.max(36, Math.min(HBack - 22, spec.frontHeightMm || 52));
+  const cols = Math.max(2, Math.min(4, Math.round(spec.compartments || 3)));
+
+  const innerW = W - 2 * t;
+  const innerD = D - 2 * t;
+  const baseLift = 6;
+
+  // Shared tab intervals (100% matched across Base, Front, Back, Sides, and Dividers!)
+  const fbCount = W >= 180 ? 3 : 2;
+  const fbTabW = r3(Math.min(24, Math.max(14, innerW / (fbCount * 2.5))));
+  const baseFBTabs = computeEvenTabs(t, t + innerW, fbCount, fbTabW);
+
+  const sideTabW = r3(Math.min(22, Math.max(14, innerD * 0.28)));
+  const baseSideTabs = computeEvenTabs(t, t + innerD, 2, sideTabW);
+
+  const backCornerTabs = computeEvenTabs(10, HBack - baseLift - 12, 2, 16);
+  const frontCornerTabs = computeEvenTabs(8, HFront - baseLift - 8, 1, Math.min(18, Math.max(12, HFront * 0.36)));
+
+  const dividerXPositions: number[] = [];
+  for (let i = 1; i < cols; i++) {
+    dividerXPositions.push(r3(t + (innerW * i) / cols));
+  }
+  const divBottomTabs = computeEvenTabs(t + 8, t + innerD - 8, 2, sideTabW);
+
+  // 1. Base (outer W × D with protruding tabs on all 4 sides + divider mortise slots)
+  const basePaths: VectorPath[] = [
+    {
+      id: 'desk-base-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(t, t, t + innerW, t + innerD, t, kerfAdj, {
+        top: baseFBTabs,
+        bottom: baseFBTabs,
+        left: baseSideTabs,
+        right: baseSideTabs,
+      }),
+    },
+  ];
+  dividerXPositions.forEach((dx, idx) => {
+    divBottomTabs.forEach((iv, j) => {
+      basePaths.push(
+        makeRectPath(`desk-base-div-${idx}-${j}`, dx - slotT / 2, iv.start, slotT, iv.end - iv.start, true)
+      );
+    });
+  });
+
+  // 2. Parede Traseira Alta (W × HBack)
+  const baseSlotYBack = r3(HBack - baseLift - slotT);
+  const backPaths: VectorPath[] = [
+    makeRectPath('desk-back-outer', 0, 0, W, HBack, false),
+  ];
+  baseFBTabs.forEach((iv, i) => {
+    backPaths.push(makeRectPath(`desk-back-base-${i}`, iv.start, baseSlotYBack, iv.end - iv.start, slotT, true));
+  });
+  backCornerTabs.forEach((iv, i) => {
+    backPaths.push(makeRectPath(`desk-back-l-${i}`, 0 + (t - slotT) / 2 + 2.5, iv.start, slotT, iv.end - iv.start, true));
+    backPaths.push(makeRectPath(`desk-back-r-${i}`, W - 2.5 - slotT - (t - slotT) / 2, iv.start, slotT, iv.end - iv.start, true));
+  });
+  // Keep side walls inset by sideInset = 2.5 mm from outer width so corner slots have solid outer bridge!
+  const sideInset = 2.5;
+  // Recompute base innerW for exact sideInset alignment:
+  const alignedInnerW = W - 2 * sideInset - 2 * t;
+  const alignedBaseFBTabs = computeEvenTabs(t + sideInset, W - t - sideInset, fbCount, fbTabW);
+
+  // Rebuild clean aligned paths using sideInset = 3.0 mm (identical to our proven tray engineering!)
+  const inset = Math.max(3.5, t * 1.15);
+  const bodyW = W - 2 * inset - 2 * t;
+  const bodyD = D - 2 * t;
+  const fbTabs = computeEvenTabs(inset + t, W - inset - t, fbCount, fbTabW);
+  const lrTabs = computeEvenTabs(t, D - t, 2, sideTabW);
+  const divXs: number[] = [];
+  for (let i = 1; i < cols; i++) {
+    divXs.push(r3(inset + t + (bodyW * i) / cols));
+  }
+  const divBackTabs = computeEvenTabs(14, HBack - baseLift - 12, 2, 16);
+  const divFrontTabs = computeEvenTabs(
+    Math.max(8, (HFront - baseLift) * 0.26),
+    HFront - baseLift - 8,
+    1,
+    Math.min(18, Math.max(10, (HFront - baseLift) * 0.45))
+  );
+  const divBaseTabs = computeEvenTabs(t + 6, D - t - 6, 2, sideTabW);
+
+  // Clean Base (shifted to local 0..bodyW+2t)
+  const cleanBasePaths: VectorPath[] = [
+    {
+      id: 'desk-base-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(t, t, t + bodyW, t + bodyD, t, kerfAdj, {
+        top: fbTabs.map((iv) => ({ start: iv.start - inset, end: iv.end - inset })),
+        bottom: fbTabs.map((iv) => ({ start: iv.start - inset, end: iv.end - inset })),
+        left: lrTabs,
+        right: lrTabs,
+      }),
+    },
+  ];
+  divXs.forEach((dx, idx) => {
+    divBaseTabs.forEach((iv, j) => {
+      cleanBasePaths.push(
+        makeRectPath(`desk-base-dslot-${idx}-${j}`, dx - inset - slotT / 2, iv.start, slotT, iv.end - iv.start, true)
+      );
+    });
+  });
+
+  // Clean Back Wall (W × HBack)
+  const cleanBackPaths: VectorPath[] = [makeRectPath('desk-back-outer', 0, 0, W, HBack, false)];
+  fbTabs.forEach((iv, i) => {
+    cleanBackPaths.push(makeRectPath(`desk-back-bslot-${i}`, iv.start, HBack - baseLift - slotT, iv.end - iv.start, slotT, true));
+  });
+  backCornerTabs.forEach((iv, i) => {
+    cleanBackPaths.push(makeRectPath(`desk-back-lslot-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
+    cleanBackPaths.push(makeRectPath(`desk-back-rslot-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+  });
+  divXs.forEach((dx, idx) => {
+    divBackTabs.forEach((iv, j) => {
+      cleanBackPaths.push(makeRectPath(`desk-back-dslot-${idx}-${j}`, dx - slotT / 2, iv.start, slotT, iv.end - iv.start, true));
+    });
+  });
+  addCenteredEngraveText(cleanBackPaths, spec.engraveText, W / 2, 16, W - 2 * inset - 24, 11, 'desk-txt');
+
+  // Clean Front Wall (W × HFront)
+  const cleanFrontPaths: VectorPath[] = [makeRectPath('desk-front-outer', 0, 0, W, HFront, false)];
+  fbTabs.forEach((iv, i) => {
+    cleanFrontPaths.push(makeRectPath(`desk-front-bslot-${i}`, iv.start, HFront - baseLift - slotT, iv.end - iv.start, slotT, true));
+  });
+  frontCornerTabs.forEach((iv, i) => {
+    cleanFrontPaths.push(makeRectPath(`desk-front-lslot-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
+    cleanFrontPaths.push(makeRectPath(`desk-front-rslot-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+  });
+  divXs.forEach((dx, idx) => {
+    divFrontTabs.forEach((iv, j) => {
+      cleanFrontPaths.push(makeRectPath(`desk-front-dslot-${idx}-${j}`, dx - slotT / 2, iv.start, slotT, iv.end - iv.start, true));
+    });
+  });
+
+  // Left & Right Slanted Side Walls (D × HBack, sloping down to HFront)
+  const makeSidePanel = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const outline = buildSlantedTabbedWall(t, t + bodyD, HBack, HFront, HBack, t, kerfAdj, {
+      left: backCornerTabs,
+      right: frontCornerTabs.map((iv) => ({
+        start: HBack - HFront + iv.start,
+        end: HBack - HFront + iv.end,
+      })),
+    });
+    const sPaths: VectorPath[] = [
+      { id: `desk-side-${side}-outer`, layerId: 'layer-cut', role: 'cut', closed: true, isHole: false, points: outline },
+    ];
+    lrTabs.forEach((iv, i) => {
+      sPaths.push(
+        makeRectPath(`desk-side-${side}-bslot-${i}`, iv.start, HBack - baseLift - slotT, iv.end - iv.start, slotT, true)
+      );
+    });
+    const x3D = isLeft ? -(W / 2 - inset - t / 2) : W / 2 - inset - t / 2;
+    return normalizePanelGeometry({
+      id: `desk-side-${side}`,
+      label: isLeft ? 'Lateral Esquerda' : 'Lateral Direita',
+      widthMm: D,
+      heightMm: HBack,
+      nestedX: 0,
+      nestedY: 0,
+      paths: sPaths,
+      transform3D: {
+        position: [x3D, HBack / 2, 0],
+        rotation: [0, -Math.PI / 2, 0],
+        explodeVector: [isLeft ? -34 : 34, 0, 0],
+      },
+    });
+  };
+
+  // Internal Slanted Dividers
+  const dividerPanels: CadPanel[] = divXs.map((dx, idx) => {
+    const dBackH = HBack - baseLift - 4;
+    const dFrontH = HFront - baseLift - 2;
+    const outline = buildSlantedTabbedWall(t, t + bodyD, dBackH, dFrontH, dBackH, t, kerfAdj, {
+      left: divBackTabs.map((iv) => ({ start: Math.max(4, iv.start - 4), end: Math.min(dBackH - 4, iv.end - 4) })),
+      right: divFrontTabs.map((iv) => ({
+        start: Math.max(dBackH - dFrontH + 3, dBackH - dFrontH + iv.start - 2),
+        end: Math.min(dBackH - 3, dBackH - dFrontH + iv.end - 2),
+      })),
+      bottom: divBaseTabs,
+    });
+    const x3D = dx - W / 2;
+    return normalizePanelGeometry({
+      id: `desk-div-${idx + 1}`,
+      label: `Divisória ${idx + 1}`,
+      widthMm: D,
+      heightMm: dBackH + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: [
+        { id: `desk-div-${idx + 1}-outer`, layerId: 'layer-cut', role: 'cut', closed: true, isHole: false, points: outline },
+      ],
+      transform3D: {
+        position: [x3D, baseLift + (dBackH + t) / 2, 0],
+        rotation: [0, -Math.PI / 2, 0],
+        explodeVector: [0, 32 + idx * 8, 0],
+      },
+    });
+  });
+
+  // Unused helper vars suppressed cleanly
+  void basePaths;
+  void backPaths;
+  void alignedInnerW;
+  void alignedBaseFBTabs;
+
+  return [
+    normalizePanelGeometry({
+      id: 'desk-base',
+      label: 'Base Organizador',
+      widthMm: bodyW + 2 * t,
+      heightMm: D,
+      nestedX: 0,
+      nestedY: 0,
+      paths: cleanBasePaths,
+      transform3D: {
+        position: [0, baseLift + t / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, -28, 0],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'desk-back',
+      label: 'Parede Traseira',
+      widthMm: W,
+      heightMm: HBack,
+      nestedX: 0,
+      nestedY: 0,
+      paths: cleanBackPaths,
+      transform3D: {
+        position: [0, HBack / 2, -(D / 2 - t / 2)],
+        rotation: [0, Math.PI, 0],
+        explodeVector: [0, 0, -34],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'desk-front',
+      label: 'Parede Frontal',
+      widthMm: W,
+      heightMm: HFront,
+      nestedX: 0,
+      nestedY: 0,
+      paths: cleanFrontPaths,
+      transform3D: {
+        position: [0, HFront / 2, D / 2 - t / 2],
+        rotation: [0, 0, 0],
+        explodeVector: [0, 0, 34],
+      },
+    }),
+    makeSidePanel('left'),
+    makeSidePanel('right'),
+    ...dividerPanels,
+  ];
+}
+
+// ─── MODEL 4: Luminária de Mesa Geométrica ────────────────────────────────────
+
+function addLampCutoutPattern(
+  paths: VectorPath[],
+  x0: number,
+  y0: number,
+  w: number,
+  h: number,
+  style: LampPatternStyle,
+  prefix: string
+): void {
+  if (w < 24 || h < 36) return;
+
+  if (style === 'slats') {
+    const cols = Math.max(3, Math.min(5, Math.floor(w / 16)));
+    const bridge = 5.5;
+    const slotW = (w - bridge * (cols - 1)) / cols;
+    if (slotW >= 6.5) {
+      for (let i = 0; i < cols; i++) {
+        const sx = x0 + i * (slotW + bridge);
+        paths.push({
+          id: `${prefix}-slat-${i}`,
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: true,
+          isHole: true,
+          points: makeRoundedRectPoints(sx, y0, slotW, h, Math.min(4, slotW * 0.42)),
+        });
+      }
+    }
+    return;
+  }
+
+  if (style === 'arches') {
+    const cols = w >= 72 ? 2 : 1;
+    const gap = 7;
+    const aw = (w - gap * (cols - 1)) / cols;
+    for (let i = 0; i < cols; i++) {
+      const ax = x0 + i * (aw + gap);
+      const r = Math.min(aw / 2 - 0.5, 22);
+      const pts: Point2D[] = [];
+      const segs = 14;
+      for (let s = 0; s <= segs; s++) {
+        const a = Math.PI + (s / segs) * Math.PI;
+        pts.push({ x: ax + aw / 2 + Math.cos(a) * r, y: y0 + r + Math.sin(a) * r });
+      }
+      pts.push({ x: ax + aw / 2 + r, y: y0 + h }, { x: ax + aw / 2 - r, y: y0 + h });
+      paths.push({
+        id: `${prefix}-arch-${i}`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: true,
+        points: ensureClosedRing(pts, 0.25),
+      });
+    }
+    return;
+  }
+
+  if (style === 'stars') {
+    const cols = w >= 66 ? 2 : 1;
+    const rows = Math.max(2, Math.min(4, Math.floor(h / 36)));
+    const cellW = w / cols;
+    const cellH = h / rows;
+    const outerR = Math.min(cellW, cellH) * 0.36;
+    const innerR = outerR * 0.46;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const cx = x0 + (c + 0.5) * cellW;
+        const cy = y0 + (r + 0.5) * cellH;
+        const pts: Point2D[] = [];
+        for (let k = 0; k < 16; k++) {
+          const rad = k % 2 === 0 ? outerR : innerR;
+          const a = (-Math.PI / 2) + (k / 16) * Math.PI * 2;
+          pts.push({ x: cx + Math.cos(a) * rad, y: cy + Math.sin(a) * rad });
+        }
+        paths.push({
+          id: `${prefix}-star-${r}-${c}`,
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: true,
+          isHole: true,
+          points: ensureClosedRing(pts, 0.22),
+        });
+      }
+    }
+    return;
+  }
+
+  // Default: 'diamonds' geometric lattice
+  const cols = w >= 62 ? 2 : 1;
+  const rows = Math.max(2, Math.min(5, Math.floor(h / 32)));
+  const cellW = w / cols;
+  const cellH = h / rows;
+  const rx = cellW * 0.37;
+  const ry = cellH * 0.37;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const cx = x0 + (c + 0.5) * cellW;
+      const cy = y0 + (r + 0.5) * cellH;
+      paths.push({
+        id: `${prefix}-dia-${r}-${c}`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: true,
+        points: ensureClosedRing(
+          [
+            { x: cx, y: cy - ry },
+            { x: cx + rx, y: cy },
+            { x: cx, y: cy + ry },
+            { x: cx - rx, y: cy },
+          ],
+          0.2
+        ),
+      });
+    }
+  }
+}
+
+function buildTableLampPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const W = Math.max(88, Math.min(175, spec.widthMm));
+  const H = Math.max(130, Math.min(265, spec.heightMm));
+  const socketD = Math.max(24, Math.min(W * 0.52, spec.socketDiameterMm || 38));
+
+  const inset = Math.max(4, t * 1.3);
+  const bodyW = W - 2 * inset - 2 * t;
+  const ringLift = Math.max(12, Math.ceil(t * 2.5));
+
+  const capTabW = r3(Math.min(24, Math.max(14, bodyW * 0.32)));
+  const capTabs = computeEvenTabs(t, t + bodyW, 2, capTabW);
+  const sideTabCount = H >= 190 ? 3 : 2;
+  const sideTabW = r3(Math.min(22, Math.max(14, (H - 2 * ringLift) / (sideTabCount * 2.6))));
+  const sideVertTabs = computeEvenTabs(ringLift + 8, H - ringLift - 8, sideTabCount, sideTabW);
+
+  // 1. Base with Socket Hole
+  const basePaths: VectorPath[] = [
+    {
+      id: 'lamp-base-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(t, t, t + bodyW, t + bodyW, t, kerfAdj, {
+        top: capTabs,
+        right: capTabs,
+        bottom: capTabs,
+        left: capTabs,
+      }),
+    },
+    makeCircleHole('lamp-socket-hole', t + bodyW / 2, t + bodyW / 2, socketD / 2, 36),
+  ];
+
+  // 2. Top Collar with Heat-Vent Circular Cutout
+  const topVentR = Math.max(socketD / 2, bodyW * 0.32);
+  const topPaths: VectorPath[] = [
+    {
+      id: 'lamp-top-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(t, t, t + bodyW, t + bodyW, t, kerfAdj, {
+        top: capTabs,
+        right: capTabs,
+        bottom: capTabs,
+        left: capTabs,
+      }),
+    },
+    makeCircleHole('lamp-top-vent', t + bodyW / 2, t + bodyW / 2, topVentR, 36),
+  ];
+
+  // 3 & 4. Front & Back Walls (W × H, mortise slots for Base, Top Collar & Left/Right walls)
+  const makePrimaryFace = (side: 'front' | 'back'): CadPanel => {
+    const isFront = side === 'front';
+    const fPaths: VectorPath[] = [makeRectPath(`lamp-${side}-outer`, 0, 0, W, H, false)];
+    capTabs.forEach((iv, i) => {
+      const sx = inset + iv.start;
+      fPaths.push(makeRectPath(`lamp-${side}-top-${i}`, sx, ringLift, iv.end - iv.start, slotT, true));
+      fPaths.push(makeRectPath(`lamp-${side}-bot-${i}`, sx, H - ringLift - slotT, iv.end - iv.start, slotT, true));
+    });
+    sideVertTabs.forEach((iv, i) => {
+      fPaths.push(makeRectPath(`lamp-${side}-l-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
+      fPaths.push(makeRectPath(`lamp-${side}-r-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+    });
+    // Optional rear cable pass-through hole near bottom with generous wall bridge for all thicknesses
+    if (!isFront && spec.cableSlot) {
+      const minBridge = Math.max(3.2, t * 0.65);
+      const cableR = Math.max(2.4, Math.min(3.8, (ringLift - minBridge * 1.6) / 2));
+      fPaths.push(makeCircleHole('lamp-cable-pass', W / 2, H - ringLift / 2, cableR, 20));
+    }
+    addLampCutoutPattern(
+      fPaths,
+      inset + slotT + 8,
+      ringLift + slotT + 9,
+      W - 2 * (inset + slotT + 8),
+      H - 2 * (ringLift + slotT + 9),
+      spec.lampPattern,
+      `lamp-${side}`
+    );
+
+    const z3D = isFront ? bodyW / 2 + t / 2 : -(bodyW / 2 + t / 2);
+    return normalizePanelGeometry({
+      id: `lamp-${side}`,
+      label: isFront ? 'Face Frontal Luminária' : 'Face Traseira Luminária',
+      widthMm: W,
+      heightMm: H,
+      nestedX: 0,
+      nestedY: 0,
+      paths: fPaths,
+      transform3D: {
+        position: [0, H / 2, z3D],
+        rotation: [0, isFront ? 0 : Math.PI, 0],
+        explodeVector: [0, 0, isFront ? 34 : -34],
+      },
+    });
+  };
+
+  // 5 & 6. Left & Right Side Walls (bodyW + 2t × H, protruding side tabs into Front/Back + slots for Base/Top)
+  const makeSideFace = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const sOutline = buildTabbedRectOutline(t, 0, t + bodyW, H, t, kerfAdj, {
+      left: sideVertTabs,
+      right: sideVertTabs,
+    });
+    const sPaths: VectorPath[] = [
+      { id: `lamp-${side}-outer`, layerId: 'layer-cut', role: 'cut', closed: true, isHole: false, points: sOutline },
+    ];
+    capTabs.forEach((iv, i) => {
+      sPaths.push(makeRectPath(`lamp-${side}-top-${i}`, iv.start, ringLift, iv.end - iv.start, slotT, true));
+      sPaths.push(makeRectPath(`lamp-${side}-bot-${i}`, iv.start, H - ringLift - slotT, iv.end - iv.start, slotT, true));
+    });
+    addLampCutoutPattern(
+      sPaths,
+      t + 8,
+      ringLift + slotT + 9,
+      bodyW - 16,
+      H - 2 * (ringLift + slotT + 9),
+      spec.lampPattern,
+      `lamp-${side}`
+    );
+    const x3D = isLeft ? -(bodyW / 2 + t / 2) : bodyW / 2 + t / 2;
+    return normalizePanelGeometry({
+      id: `lamp-${side}`,
+      label: isLeft ? 'Face Lateral Esq.' : 'Face Lateral Dir.',
+      widthMm: bodyW + 2 * t,
+      heightMm: H,
+      nestedX: 0,
+      nestedY: 0,
+      paths: sPaths,
+      transform3D: {
+        position: [x3D, H / 2, 0],
+        rotation: [0, isLeft ? -Math.PI / 2 : Math.PI / 2, 0],
+        explodeVector: [isLeft ? -34 : 34, 0, 0],
+      },
+    });
+  };
+
+  return [
+    normalizePanelGeometry({
+      id: 'lamp-base',
+      label: 'Base c/ Furo Soquete',
+      widthMm: bodyW + 2 * t,
+      heightMm: bodyW + 2 * t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: basePaths,
+      transform3D: {
+        position: [0, ringLift + t / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, -32, 0],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'lamp-top',
+      label: 'Colar Superior Ventilado',
+      widthMm: bodyW + 2 * t,
+      heightMm: bodyW + 2 * t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: topPaths,
+      transform3D: {
+        position: [0, H - ringLift - t / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, 32, 0],
+      },
+    }),
+    makePrimaryFace('front'),
+    makePrimaryFace('back'),
+    makeSideFace('left'),
+    makeSideFace('right'),
+  ];
+}
+
+// ─── MODEL 5: Porta-Chaves & Cartas de Parede ─────────────────────────────────
+
+function buildKeyHolderPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const W = Math.max(170, Math.min(310, spec.widthMm));
+  const pocketD = Math.max(40, Math.min(76, spec.depthMm));
+  const H = Math.max(135, Math.min(220, spec.heightMm));
+  const pocketH = Math.max(52, Math.min(H * 0.55, spec.frontHeightMm || 66));
+  const hookCount = Math.max(4, Math.min(7, Math.round(spec.hookCount || 5)));
+
+  const inset = Math.max(4.5, t * 1.4);
+  const bodyW = W - 2 * inset - 2 * t;
+  const bodyD = pocketD - t; // Front wall sits at front edge, backplate is rear
+  const shelfLiftFromBottom = 18; // Room below shelf for sturdy backplate lip + hooks
+
+  const shelfTabW = r3(Math.min(24, Math.max(15, bodyW * 0.14)));
+  const shelfTabs = computeEvenTabs(inset + t, W - inset - t, 3, shelfTabW);
+  const sideVertTabs = computeEvenTabs(10, pocketH - 12, 2, Math.min(16, Math.max(10, pocketH * 0.24)));
+  const sideBotTabW = r3(Math.min(20, Math.max(12, bodyD * 0.42)));
+  const sideBotTabs = computeEvenTabs(t + 4, t + bodyD - 4, 1, sideBotTabW);
+  const hookRailTabW = shelfTabW;
+  const hookRailTabs = computeEvenTabs(inset + t, W - inset - t, 2, hookRailTabW);
+
+  const shelfYOnBack = H - shelfLiftFromBottom - slotT;
+  const pocketTopOnBack = shelfYOnBack - pocketH;
+
+  // 1. Painel Traseiro (W × H) with rounded top corners, 2 mounting screw holes, title, & slots
+  const backPaths: VectorPath[] = [
+    {
+      id: 'key-back-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: makeRoundedRectPoints(0, 0, W, H, 12),
+    },
+    makeCircleHole('key-mount-l', 18, 18, 2.6, 20),
+    makeCircleHole('key-mount-r', W - 18, 18, 2.6, 20),
+  ];
+  shelfTabs.forEach((iv, i) => {
+    backPaths.push(makeRectPath(`key-back-shelf-${i}`, iv.start, shelfYOnBack, iv.end - iv.start, slotT, true));
+  });
+  sideVertTabs.forEach((iv, i) => {
+    backPaths.push(makeRectPath(`key-back-l-${i}`, inset, pocketTopOnBack + iv.start, slotT, iv.end - iv.start, true));
+    backPaths.push(makeRectPath(`key-back-r-${i}`, W - inset - slotT, pocketTopOnBack + iv.start, slotT, iv.end - iv.start, true));
+  });
+  addCenteredEngraveText(backPaths, spec.engraveText, W / 2, Math.max(30, pocketTopOnBack * 0.5), W - 56, 15, 'key-txt');
+
+  // 2. Frente Porta-Cartas (W × (pocketH + 6)) with smooth top scoop dip
+  const frontH = pocketH + 6;
+  const scoopW = Math.min(72, W * 0.36);
+  const scoopD = Math.min(18, pocketH * 0.28);
+  const frontOutlinePts: Point2D[] = [
+    { x: 0, y: 0 },
+    { x: (W - scoopW) / 2, y: 0 },
+  ];
+  for (let i = 1; i <= 10; i++) {
+    const u = i / 10;
+    const x = (W - scoopW) / 2 + u * scoopW;
+    const y = Math.sin(u * Math.PI) * scoopD;
+    frontOutlinePts.push({ x, y });
+  }
+  frontOutlinePts.push({ x: W, y: 0 }, { x: W, y: frontH }, { x: 0, y: frontH });
+
+  const frontPaths: VectorPath[] = [
+    {
+      id: 'key-front-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: ensureClosedRing(frontOutlinePts, 0.22),
+    },
+  ];
+  shelfTabs.forEach((iv, i) => {
+    frontPaths.push(makeRectPath(`key-front-shelf-${i}`, iv.start, pocketH - slotT, iv.end - iv.start, slotT, true));
+  });
+  sideVertTabs.forEach((iv, i) => {
+    frontPaths.push(makeRectPath(`key-front-l-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
+    frontPaths.push(makeRectPath(`key-front-r-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+  });
+
+  // 3 & 4. Lateral Esq. & Dir.
+  const makeSide = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const outline = buildTabbedRectOutline(t, 0, t + bodyD, pocketH, t, kerfAdj, {
+      left: sideVertTabs,
+      right: sideVertTabs,
+    });
+    const sPaths: VectorPath[] = [
+      { id: `key-side-${side}-outer`, layerId: 'layer-cut', role: 'cut', closed: true, isHole: false, points: outline },
+    ];
+    sideBotTabs.forEach((iv, i) => {
+      sPaths.push(makeRectPath(`key-side-${side}-bot-${i}`, iv.start, pocketH - slotT - 4, iv.end - iv.start, slotT, true));
+    });
+    const x3D = isLeft ? -(W / 2 - inset - t / 2) : W / 2 - inset - t / 2;
+    return normalizePanelGeometry({
+      id: `key-side-${side}`,
+      label: isLeft ? 'Lateral Porta-Cartas Esq.' : 'Lateral Porta-Cartas Dir.',
+      widthMm: bodyD + 2 * t,
+      heightMm: pocketH,
+      nestedX: 0,
+      nestedY: 0,
+      paths: sPaths,
+      transform3D: {
+        position: [x3D, shelfLiftFromBottom + pocketH / 2, bodyD / 2 + t],
+        rotation: [0, -Math.PI / 2, 0],
+        explodeVector: [isLeft ? -30 : 30, 0, 12],
+      },
+    });
+  };
+
+  // 5. Prateleira Base (bodyW × bodyD with tabs into Back, Front, Sides + slots for Hook Bar!)
+  const shelfPaths: VectorPath[] = [
+    {
+      id: 'key-shelf-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(t, t, t + bodyW, t + bodyD, t, kerfAdj, {
+        top: shelfTabs.map((iv) => ({ start: iv.start - inset, end: iv.end - inset })),
+        bottom: shelfTabs.map((iv) => ({ start: iv.start - inset, end: iv.end - inset })),
+        left: sideBotTabs,
+        right: sideBotTabs,
+      }),
+    },
+  ];
+  hookRailTabs.forEach((iv, i) => {
+    shelfPaths.push(
+      makeRectPath(`key-shelf-hookslot-${i}`, iv.start - inset, t + bodyD / 2 - slotT / 2, iv.end - iv.start, slotT, true)
+    );
+  });
+
+  // 6. Barra de Ganchos Inferior (bodyW × 32 mm) with top tabs locking into Shelf + N sculpted hooks
+  const railH = 30;
+  const barTopH = 12;
+  const hookPitch = (bodyW - 16) / hookCount;
+  const halfK = kerfAdj / 2;
+  const hookPts: Point2D[] = [{ x: 0, y: t }];
+  for (const iv of [...hookRailTabs].sort((a, b) => a.start - b.start)) {
+    const s = iv.start - inset - t - halfK;
+    const e = iv.end - inset - t + halfK;
+    hookPts.push({ x: s, y: t }, { x: s, y: 0 }, { x: e, y: 0 }, { x: e, y: t });
+  }
+  hookPts.push({ x: bodyW, y: t }, { x: bodyW, y: t + barTopH });
+  // Walk right-to-left along bottom edge drawing smooth ergonomic rounded teardrop hooks
+  for (let i = hookCount - 1; i >= 0; i--) {
+    const cx = 8 + (i + 0.5) * hookPitch;
+    const neckHalf = Math.max(3.4, Math.min(5.2, hookPitch * 0.16));
+    const bulbR = neckHalf + 2.0;
+    const bulbCy = t + railH - bulbR;
+    hookPts.push({ x: cx + neckHalf, y: t + barTopH });
+    // Smooth semicircular bottom knob (0 -> PI) so keys stay hooked without sharp corners
+    const arcSegs = 8;
+    for (let s = 0; s <= arcSegs; s++) {
+      const a = (s / arcSegs) * Math.PI;
+      hookPts.push({
+        x: cx + Math.cos(a) * bulbR,
+        y: bulbCy + Math.sin(a) * bulbR,
+      });
+    }
+    hookPts.push({ x: cx - neckHalf, y: t + barTopH });
+  }
+  hookPts.push({ x: 0, y: t + barTopH });
+
+  return [
+    normalizePanelGeometry({
+      id: 'key-back',
+      label: 'Painel Traseiro (Parede)',
+      widthMm: W,
+      heightMm: H,
+      nestedX: 0,
+      nestedY: 0,
+      paths: backPaths,
+      transform3D: {
+        position: [0, H / 2, 0],
+        rotation: [0, 0, 0],
+        explodeVector: [0, 0, -28],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'key-front',
+      label: 'Frente Porta-Cartas',
+      widthMm: W,
+      heightMm: frontH,
+      nestedX: 0,
+      nestedY: 0,
+      paths: frontPaths,
+      transform3D: {
+        position: [0, shelfLiftFromBottom + pocketH / 2 - 3, bodyD + t * 1.5],
+        rotation: [0, 0, 0],
+        explodeVector: [0, 0, 36],
+      },
+    }),
+    makeSide('left'),
+    makeSide('right'),
+    normalizePanelGeometry({
+      id: 'key-shelf',
+      label: 'Prateleira Base',
+      widthMm: bodyW + 2 * t,
+      heightMm: bodyD + 2 * t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: shelfPaths,
+      transform3D: {
+        position: [0, shelfLiftFromBottom + t / 2, bodyD / 2 + t],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, -24, 14],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'key-hooks',
+      label: `Barra com ${hookCount} Ganchos`,
+      widthMm: bodyW,
+      heightMm: railH + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: [
+        {
+          id: 'key-hooks-outer',
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: true,
+          isHole: false,
+          points: ensureClosedRing(hookPts, 0.2),
+        },
+      ],
+      transform3D: {
+        position: [0, shelfLiftFromBottom - railH / 2, bodyD / 2 + t],
+        rotation: [0, 0, 0],
+        explodeVector: [0, -36, 18],
+      },
+    }),
+  ];
+}
+
+// ─── MODEL 6: Dispenser Vertical de Cápsulas & Chá ────────────────────────────
+
+function buildCoffeeDispenserPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const pod = COFFEE_POD_PRESETS[spec.coffeePodKind] ?? COFFEE_POD_PRESETS.nespresso;
+  const cols = Math.max(1, Math.min(4, Math.round(spec.compartments || 3)));
+  const H = Math.max(150, Math.min(265, spec.heightMm));
+
+  const inset = Math.max(4, t * 1.3);
+  const bodyW = cols * pod.colWidthMm + (cols - 1) * t;
+  const W = r3(bodyW + 2 * inset + 2 * t);
+  const bodyD = pod.depthMm;
+  const D = r3(bodyD + 2 * t);
+  const baseLift = 6;
+
+  const fbTabCount = cols >= 2 ? Math.min(3, cols) : 2;
+  const fbTabW = r3(Math.min(22, Math.max(12, bodyW / (fbTabCount * 2.5))));
+  const fbTabs = computeEvenTabs(inset + t, W - inset - t, fbTabCount, fbTabW);
+
+  const sideBotTabW = r3(Math.min(20, Math.max(12, bodyD * 0.38)));
+  const lrTabs = computeEvenTabs(t + 4, D - t - 4, 1, sideBotTabW);
+
+  const vertTabCount = H >= 200 ? 3 : 2;
+  const vertTabW = r3(Math.min(22, Math.max(14, (H - baseLift) / (vertTabCount * 2.8))));
+  const sideVertTabs = computeEvenTabs(12, H - baseLift - 12, vertTabCount, vertTabW);
+
+  const divXs: number[] = [];
+  for (let i = 1; i < cols; i++) {
+    divXs.push(r3(inset + t + i * pod.colWidthMm + (i - 0.5) * t));
+  }
+
+  // 1. Base
+  const basePaths: VectorPath[] = [
+    {
+      id: 'cof-base-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(t, t, t + bodyW, t + bodyD, t, kerfAdj, {
+        top: fbTabs.map((iv) => ({ start: iv.start - inset, end: iv.end - inset })),
+        bottom: fbTabs.map((iv) => ({ start: iv.start - inset, end: iv.end - inset })),
+        left: lrTabs,
+        right: lrTabs,
+      }),
+    },
+  ];
+  divXs.forEach((dx, idx) => {
+    lrTabs.forEach((iv, j) => {
+      basePaths.push(
+        makeRectPath(`cof-base-div-${idx}-${j}`, dx - inset - slotT / 2, iv.start, slotT, iv.end - iv.start, true)
+      );
+    });
+  });
+
+  // 2. Parede Traseira
+  const backPaths: VectorPath[] = [makeRectPath('cof-back-outer', 0, 0, W, H, false)];
+  fbTabs.forEach((iv, i) => {
+    backPaths.push(makeRectPath(`cof-back-bot-${i}`, iv.start, H - baseLift - slotT, iv.end - iv.start, slotT, true));
+  });
+  sideVertTabs.forEach((iv, i) => {
+    backPaths.push(makeRectPath(`cof-back-l-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
+    backPaths.push(makeRectPath(`cof-back-r-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+  });
+  divXs.forEach((dx, idx) => {
+    sideVertTabs.forEach((iv, j) => {
+      backPaths.push(makeRectPath(`cof-back-div-${idx}-${j}`, dx - slotT / 2, iv.start, slotT, iv.end - iv.start, true));
+    });
+  });
+
+  // 3. Parede Frontal (com visor de nível + abertura de retirada em cada coluna!)
+  const frontPaths: VectorPath[] = [makeRectPath('cof-front-outer', 0, 0, W, H, false)];
+  fbTabs.forEach((iv, i) => {
+    frontPaths.push(makeRectPath(`cof-front-bot-${i}`, iv.start, H - baseLift - slotT, iv.end - iv.start, slotT, true));
+  });
+  sideVertTabs.forEach((iv, i) => {
+    frontPaths.push(makeRectPath(`cof-front-l-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
+    frontPaths.push(makeRectPath(`cof-front-r-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+  });
+  divXs.forEach((dx, idx) => {
+    sideVertTabs.forEach((iv, j) => {
+      frontPaths.push(makeRectPath(`cof-front-div-${idx}-${j}`, dx - slotT / 2, iv.start, slotT, iv.end - iv.start, true));
+    });
+  });
+
+  const headerBandH = spec.engraveText.trim() ? 28 : 16;
+  addCenteredEngraveText(frontPaths, spec.engraveText, W / 2, 15, W - 2 * inset - 20, 10, 'cof-txt');
+
+  // Column viewing window + bottom pickup arch cutout (keeping >= 10 mm solid rail above bottom slot!)
+  const bottomSafeY = H - baseLift - slotT - 10;
+  for (let c = 0; c < cols; c++) {
+    const colX0 = inset + t + c * (pod.colWidthMm + t);
+    const colCx = colX0 + pod.colWidthMm / 2;
+    const pickupW = Math.max(24, pod.colWidthMm - 10);
+    const pickupH = Math.min(pod.pickupHeightMm, bottomSafeY - headerBandH - 36);
+    const pickupY = bottomSafeY - pickupH;
+
+    // Rounded pickup opening at bottom
+    frontPaths.push({
+      id: `cof-pickup-${c}`,
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: true,
+      points: makeRoundedRectPoints(colCx - pickupW / 2, pickupY, pickupW, pickupH, Math.min(9, pickupW * 0.35)),
+    });
+
+    // Vertical stock-level viewing window above pickup
+    const viewW = Math.max(10, Math.min(14, pod.colWidthMm * 0.3));
+    const viewY0 = headerBandH + 6;
+    const viewH = pickupY - viewY0 - 10;
+    if (viewH >= 24) {
+      frontPaths.push({
+        id: `cof-view-${c}`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: true,
+        points: makeRoundedRectPoints(colCx - viewW / 2, viewY0, viewW, viewH, viewW / 2 - 0.5),
+      });
+    }
+  }
+
+  // 4 & 5. Laterais
+  const makeSide = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const sOutline = buildTabbedRectOutline(t, 0, t + bodyD, H, t, kerfAdj, {
+      left: sideVertTabs,
+      right: sideVertTabs,
+    });
+    const sPaths: VectorPath[] = [
+      { id: `cof-side-${side}-outer`, layerId: 'layer-cut', role: 'cut', closed: true, isHole: false, points: sOutline },
+    ];
+    lrTabs.forEach((iv, i) => {
+      sPaths.push(makeRectPath(`cof-side-${side}-bot-${i}`, iv.start, H - baseLift - slotT, iv.end - iv.start, slotT, true));
+    });
+    const x3D = isLeft ? -(W / 2 - inset - t / 2) : W / 2 - inset - t / 2;
+    return normalizePanelGeometry({
+      id: `cof-side-${side}`,
+      label: isLeft ? 'Lateral Esquerda' : 'Lateral Direita',
+      widthMm: D,
+      heightMm: H,
+      nestedX: 0,
+      nestedY: 0,
+      paths: sPaths,
+      transform3D: {
+        position: [x3D, H / 2, 0],
+        rotation: [0, isLeft ? -Math.PI / 2 : Math.PI / 2, 0],
+        explodeVector: [isLeft ? -34 : 34, 0, 0],
+      },
+    });
+  };
+
+  // Internal Dividers
+  const divH = H - baseLift - 4;
+  const dividerPanels: CadPanel[] = divXs.map((dx, idx) => {
+    const dOutline = buildTabbedRectOutline(t, 0, t + bodyD, divH, t, kerfAdj, {
+      left: sideVertTabs.map((iv) => ({ start: Math.max(4, iv.start - 4), end: Math.min(divH - 4, iv.end - 4) })),
+      right: sideVertTabs.map((iv) => ({ start: Math.max(4, iv.start - 4), end: Math.min(divH - 4, iv.end - 4) })),
+      bottom: lrTabs,
+    });
+    return normalizePanelGeometry({
+      id: `cof-div-${idx + 1}`,
+      label: `Divisória Coluna ${idx + 1}`,
+      widthMm: D,
+      heightMm: divH + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: [
+        { id: `cof-div-${idx + 1}-outer`, layerId: 'layer-cut', role: 'cut', closed: true, isHole: false, points: dOutline },
+      ],
+      transform3D: {
+        position: [dx - W / 2, baseLift + (divH + t) / 2, 0],
+        rotation: [0, -Math.PI / 2, 0],
+        explodeVector: [0, 32 + idx * 8, 0],
+      },
+    });
+  });
+
+  return [
+    normalizePanelGeometry({
+      id: 'cof-base',
+      label: 'Base Dispenser',
+      widthMm: bodyW + 2 * t,
+      heightMm: D,
+      nestedX: 0,
+      nestedY: 0,
+      paths: basePaths,
+      transform3D: {
+        position: [0, baseLift + t / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, -28, 0],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'cof-back',
+      label: 'Parede Traseira',
+      widthMm: W,
+      heightMm: H,
+      nestedX: 0,
+      nestedY: 0,
+      paths: backPaths,
+      transform3D: {
+        position: [0, H / 2, -(D / 2 - t / 2)],
+        rotation: [0, Math.PI, 0],
+        explodeVector: [0, 0, -34],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'cof-front',
+      label: 'Frontal c/ Visor & Saída',
+      widthMm: W,
+      heightMm: H,
+      nestedX: 0,
+      nestedY: 0,
+      paths: frontPaths,
+      transform3D: {
+        position: [0, H / 2, D / 2 - t / 2],
+        rotation: [0, 0, 0],
+        explodeVector: [0, 0, 34],
+      },
+    }),
+    makeSide('left'),
+    makeSide('right'),
+    ...dividerPanels,
+  ];
+}
+
+// ─── Unified Entry Point ──────────────────────────────────────────────────────
+
+export function generateParametricModelPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset,
+  machine: MachineProfile,
+  sheetConfig: SheetConfig = DEFAULT_SHEET_CONFIG
+): CadPanel[] {
+  let panels: CadPanel[];
+  switch (spec.modelId) {
+    case 'phone-stand':
+      panels = buildPhoneStandPanels(spec, material);
+      break;
+    case 'headphone-stand':
+      panels = buildHeadphoneStandPanels(spec, material);
+      break;
+    case 'desk-organizer':
+      panels = buildDeskOrganizerPanels(spec, material);
+      break;
+    case 'table-lamp':
+      panels = buildTableLampPanels(spec, material);
+      break;
+    case 'key-holder':
+      panels = buildKeyHolderPanels(spec, material);
+      break;
+    case 'coffee-dispenser':
+      panels = buildCoffeeDispenserPanels(spec, material);
+      break;
+  }
+
+  const effW = Math.min(sheetConfig.widthMm, machine.bedWidthMm);
+  const effH = Math.min(sheetConfig.heightMm, machine.bedHeightMm);
+  return packPanelsIntoSheets(panels, {
+    ...sheetConfig,
+    widthMm: effW,
+    heightMm: effH,
+    spacingMm: Math.max(sheetConfig.spacingMm, spec.partSpacingMm || 5),
+  });
+}

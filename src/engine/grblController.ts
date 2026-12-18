@@ -1895,9 +1895,82 @@ export class GrblController {
     this.pushLog('sys', 'Cycle Start (~) — Trabalho retomado.');
   }
 
+  private async writeImmediateSafe(bytes: Uint8Array, timeoutMs = 450): Promise<void> {
+    if (!this.writer || !this.state.connected || this.state.mode !== 'web-serial') return;
+    try {
+      await Promise.race([
+        this.writer.write(bytes),
+        new Promise<void>((resolve) => window.setTimeout(resolve, timeoutMs)),
+      ]);
+    } catch {
+      // ignore broken pipe errors during abort/reset
+    }
+  }
+
+  /**
+   * Clean Cut Cancellation:
+   * Immediately stops the active laser job (synchronously clears UI/queue locks in 0ms),
+   * sends GRBL Soft Reset (0x18) + M5 S0 + $X unlock with bounded timeouts so serial never hangs,
+   * and returns the controller cleanly to Idle so the next cut can start immediately.
+   */
+  public async cancelJob(reason = 'Corte cancelado pelo operador.'): Promise<void> {
+    this.jobAborted = true;
+    this.jobAbortReason = reason;
+    this.framingAbortRequested = true;
+    this.framingInProgress = false;
+
+    if (this.virtualJobTimer !== null) {
+      clearTimeout(this.virtualJobTimer);
+      this.virtualJobTimer = null;
+    }
+
+    for (const item of this.inFlight) {
+      item.resolveAck?.(false);
+    }
+    this.inFlight = [];
+    this.inFlightBytes = 0;
+    this.wakeBufferWaiters();
+
+    // Synchronously release job state BEFORE any serial I/O so UI never freezes
+    this.state.jobRunning = false;
+    this.state.jobPaused = false;
+    this.state.jobLineCurrent = 0;
+    this.state.jobLineTotal = 0;
+    this.state.activeLineIndex = -1;
+    this.state.activeLineText = '';
+    this.state.liveSpindleS = 0;
+    this.state.liveFeedMmMin = 0;
+    this.state.status = this.state.connected ? 'Idle' : 'Offline';
+    this.state.alarmCode = null;
+    this.emitState();
+
+    // Flush any stalled TX queue chain so subsequent commands never deadlock
+    this.txChain = Promise.resolve();
+
+    if (this.state.connected && this.state.mode === 'web-serial') {
+      await this.writeImmediateSafe(new Uint8Array([0x18]), 450); // Soft Reset (instant stop + laser off)
+      await sleep(160);
+      await this.writeImmediateSafe(this.encoder.encode('M5 S0\n'), 450);
+      await sleep(80);
+      await this.writeImmediateSafe(this.encoder.encode('$X\n'), 450); // Unlock post-reset alarm cleanly
+      await sleep(60);
+      await this.writeImmediateSafe(this.encoder.encode('G90\n'), 350);
+      this.txChain = Promise.resolve();
+      // Keep machine cleanly unlocked in Idle state
+      this.state.status = this.state.connected ? 'Idle' : 'Offline';
+      this.state.alarmCode = null;
+      this.emitState();
+    }
+
+    this.pushLog('sys', `${reason} Laser desligado (M5) e máquina liberada em Idle.`);
+  }
+
   public async emergencyStop() {
     this.jobAborted = true;
     this.jobAbortReason = 'Parada de emergência acionada pelo operador.';
+    this.framingAbortRequested = true;
+    this.framingInProgress = false;
+
     if (this.virtualJobTimer !== null) {
       clearTimeout(this.virtualJobTimer);
       this.virtualJobTimer = null;
@@ -1909,22 +1982,31 @@ export class GrblController {
     this.inFlightBytes = 0;
     this.wakeBufferWaiters();
 
-    await this.sendRealtimeByte(0x18); // GRBL Soft Reset (stops all steppers & laser instantly)
-    await sleep(120);
-    if (this.state.mode === 'web-serial') {
-      await this.enqueueSerialBytes(this.encoder.encode('M5\n'));
-    }
+    // Synchronously clear job state first so the app NEVER freezes waiting on USB serial
     this.state.jobRunning = false;
     this.state.jobPaused = false;
+    this.state.jobLineCurrent = 0;
+    this.state.jobLineTotal = 0;
     this.state.activeLineIndex = -1;
     this.state.activeLineText = '';
     this.state.liveSpindleS = 0;
+    this.state.liveFeedMmMin = 0;
     this.state.status = this.state.connected ? 'Alarm' : 'Offline';
-    this.state.alarmCode = 3;
+    this.state.alarmCode = this.state.connected ? 3 : null;
     this.emitState();
+
+    this.txChain = Promise.resolve();
+
+    if (this.state.connected && this.state.mode === 'web-serial') {
+      await this.writeImmediateSafe(new Uint8Array([0x18]), 450); // GRBL Soft Reset
+      await sleep(120);
+      await this.writeImmediateSafe(this.encoder.encode('M5 S0\n'), 450);
+      this.txChain = Promise.resolve();
+    }
+
     this.pushLog(
       'err',
-      'PARADA DE EMERGÊNCIA (0x18 + M5) — Laser desligado. Faça Homing ($H) antes de continuar.'
+      'PARADA DE EMERGÊNCIA (0x18 + M5) — Laser desligado. Clique em "Destravar ($X)" ou "Fazer Home ($H)" para continuar.'
     );
   }
 

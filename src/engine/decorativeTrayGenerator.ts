@@ -74,7 +74,7 @@ export const DECORATIVE_TRAY_TEXT_PRESETS: DecorativeTrayTextPreset[] = [
     ornament: 'balloons-hearts',
     fontFamily: 'Lobster',
     fontWeight: 400,
-    strokeBoostMm: 0.7,
+    strokeBoostMm: 0.35,
   },
   {
     id: 'te-amo',
@@ -83,7 +83,7 @@ export const DECORATIVE_TRAY_TEXT_PRESETS: DecorativeTrayTextPreset[] = [
     ornament: 'hearts',
     fontFamily: 'Pacifico',
     fontWeight: 400,
-    strokeBoostMm: 0.75,
+    strokeBoostMm: 0.45,
   },
   {
     id: 'feliz-natal',
@@ -92,7 +92,7 @@ export const DECORATIVE_TRAY_TEXT_PRESETS: DecorativeTrayTextPreset[] = [
     ornament: 'christmas',
     fontFamily: 'Lobster',
     fontWeight: 400,
-    strokeBoostMm: 0.75,
+    strokeBoostMm: 0.4,
   },
   {
     id: 'dia-das-maes',
@@ -101,7 +101,7 @@ export const DECORATIVE_TRAY_TEXT_PRESETS: DecorativeTrayTextPreset[] = [
     ornament: 'flowers',
     fontFamily: 'Pacifico',
     fontWeight: 400,
-    strokeBoostMm: 0.75,
+    strokeBoostMm: 0.45,
   },
   {
     id: 'amor-e-cafe',
@@ -110,7 +110,7 @@ export const DECORATIVE_TRAY_TEXT_PRESETS: DecorativeTrayTextPreset[] = [
     ornament: 'hearts',
     fontFamily: 'Lobster',
     fontWeight: 400,
-    strokeBoostMm: 0.75,
+    strokeBoostMm: 0.4,
   },
   {
     id: 'gratidao',
@@ -119,7 +119,7 @@ export const DECORATIVE_TRAY_TEXT_PRESETS: DecorativeTrayTextPreset[] = [
     ornament: 'stars',
     fontFamily: 'Pacifico',
     fontWeight: 400,
-    strokeBoostMm: 0.8,
+    strokeBoostMm: 0.45,
   },
   {
     id: 'bom-dia',
@@ -128,7 +128,7 @@ export const DECORATIVE_TRAY_TEXT_PRESETS: DecorativeTrayTextPreset[] = [
     ornament: 'flowers',
     fontFamily: 'Titan One',
     fontWeight: 400,
-    strokeBoostMm: 0.55,
+    strokeBoostMm: 0.3,
   },
   {
     id: 'boas-festas',
@@ -137,7 +137,7 @@ export const DECORATIVE_TRAY_TEXT_PRESETS: DecorativeTrayTextPreset[] = [
     ornament: 'christmas',
     fontFamily: 'Righteous',
     fontWeight: 400,
-    strokeBoostMm: 0.65,
+    strokeBoostMm: 0.35,
   },
   {
     id: 'feliz-pascoa',
@@ -146,7 +146,7 @@ export const DECORATIVE_TRAY_TEXT_PRESETS: DecorativeTrayTextPreset[] = [
     ornament: 'flowers',
     fontFamily: 'Lobster',
     fontWeight: 400,
-    strokeBoostMm: 0.75,
+    strokeBoostMm: 0.4,
   },
 ];
 
@@ -225,7 +225,7 @@ export const DEFAULT_DECORATIVE_TRAY_SPEC: DecorativeTraySpec = {
   sideHeightMm: 60,
   frontTextExtraHeightMm: 16,
   bottomRailHeightMm: 15,
-  strokeBoostMm: 0.7,
+  strokeBoostMm: 0.35,
   includeSideHandles: true,
   handleWidthPct: 0.42,
   fitMode: 'press',
@@ -249,6 +249,48 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
+/**
+ * Normalizes any closed polygon ring for laser cutting:
+ * 1) Removes consecutive duplicate or micro-segments (< minSegMm) that stall GRBL
+ * 2) Explicitly repeats the first vertex at the end (gap === 0.000 mm)
+ */
+function ensureClosedCleanRing(pts: Point2D[], minSegMm = 0.22): Point2D[] {
+  if (pts.length < 3) return pts;
+  const cleaned: Point2D[] = [];
+  for (const raw of pts) {
+    const pt = { x: Number(raw.x.toFixed(3)), y: Number(raw.y.toFixed(3)) };
+    if (cleaned.length === 0) {
+      cleaned.push(pt);
+    } else {
+      const prev = cleaned[cleaned.length - 1];
+      if (Math.hypot(pt.x - prev.x, pt.y - prev.y) >= minSegMm) {
+        cleaned.push(pt);
+      }
+    }
+  }
+  while (
+    cleaned.length > 3 &&
+    Math.hypot(
+      cleaned[cleaned.length - 1].x - cleaned[0].x,
+      cleaned[cleaned.length - 1].y - cleaned[0].y
+    ) < minSegMm
+  ) {
+    cleaned.pop();
+  }
+  if (cleaned.length < 3) {
+    const fallback = pts.map((p) => ({ x: Number(p.x.toFixed(3)), y: Number(p.y.toFixed(3)) }));
+    const f0 = fallback[0];
+    const fl = fallback[fallback.length - 1];
+    if (Math.hypot(f0.x - fl.x, f0.y - fl.y) > 0.002) {
+      fallback.push({ x: f0.x, y: f0.y });
+    }
+    return fallback;
+  }
+  // Explicitly close the loop back to vertex 0 (required by GRBL G-Code & Validator)
+  cleaned.push({ x: cleaned[0].x, y: cleaned[0].y });
+  return cleaned;
+}
+
 function makeRectHole(id: string, x: number, y: number, w: number, h: number): VectorPath {
   return {
     id,
@@ -257,12 +299,15 @@ function makeRectHole(id: string, x: number, y: number, w: number, h: number): V
     closed: true,
     isHole: true,
     source: 'geometry',
-    points: [
-      { x, y },
-      { x: x + w, y },
-      { x: x + w, y: y + h },
-      { x, y: y + h },
-    ],
+    points: ensureClosedCleanRing(
+      [
+        { x, y },
+        { x: x + w, y },
+        { x: x + w, y: y + h },
+        { x, y: y + h },
+      ],
+      0.05
+    ),
   };
 }
 
@@ -307,7 +352,7 @@ function makeRoundedRectHole(
     isHole: true,
     source: 'geometry',
     label: 'Alça Lateral',
-    points: pts,
+    points: ensureClosedCleanRing(pts, 0.22),
   };
 }
 
@@ -418,7 +463,7 @@ function buildTabbedRectOutline(
     pts.push({ x: xMin, y: s });
   }
 
-  return pts;
+  return ensureClosedCleanRing(pts, 0.05);
 }
 
 // ─── Decorative Ornaments Canvas Drawing (mm coords via ctx.scale) ───────────
@@ -496,42 +541,27 @@ function drawFlankingOrnament(
   ctx.lineJoin = 'round';
 
   if (ornament === 'balloons-hearts') {
-    // Signature double heart-balloons with curved ribbon stems anchored to rail & bridged to corner stile
-    const bigX = cx - ornamentSpanMm * 0.08;
-    const bigY = Math.max(scaleSize * 0.56 + 1.5, centerY - 2);
-    const bigSize = scaleSize * 0.88;
+    // Sculptural overlapping double heart-balloons directly fused into the corner stile & bottom rail
+    // (clean commercial silhouette matching the reference tray — zero boxy ladder windows!)
+    const bigSize = Math.min(ornamentSpanMm * 1.15, availH * 0.78);
+    const bigX = stileW + bigSize * 0.34;
+    const bigY = Math.max(bigSize * 0.52 + 1.5, railTopY - bigSize * 0.58);
 
-    const smX = cx + ornamentSpanMm * 0.28;
-    const smY = bigY + bigSize * 0.18;
-    const smSize = bigSize * 0.62;
+    const smSize = bigSize * 0.68;
+    const smX = bigX + bigSize * 0.36;
+    const smY = Math.min(railTopY - smSize * 0.36, bigY + bigSize * 0.22);
 
-    // Curved balloon strings down into the bottom rail
-    ctx.lineWidth = Math.max(2.4, scaleSize * 0.095);
+    // Sleek solid tapered base connecting the heart tips smoothly down into the bottom rail
     ctx.beginPath();
-    ctx.moveTo(bigX - 1.2, bigY + bigSize * 0.34);
-    ctx.quadraticCurveTo(bigX - 3.5, (bigY + railTopY) * 0.56, bigX + 0.5, railTopY + 3.5);
-    ctx.stroke();
+    ctx.moveTo(stileW - 1.5, bigY - bigSize * 0.12);
+    ctx.lineTo(bigX, bigY + bigSize * 0.26);
+    ctx.lineTo(smX + smSize * 0.14, smY + smSize * 0.28);
+    ctx.quadraticCurveTo(bigX + bigSize * 0.28, railTopY - 2, bigX + bigSize * 0.14, railTopY + 3.5);
+    ctx.lineTo(stileW - 1.5, railTopY + 3.5);
+    ctx.closePath();
+    ctx.fill();
 
-    ctx.beginPath();
-    ctx.moveTo(smX, smY + smSize * 0.34);
-    ctx.quadraticCurveTo(smX + 2.4, (smY + railTopY) * 0.56, smX - 1.5, railTopY + 3.5);
-    ctx.stroke();
-
-    // Solid horizontal weld bar connecting big heart to corner stile
-    ctx.lineWidth = Math.max(3.0, scaleSize * 0.13);
-    ctx.beginPath();
-    ctx.moveTo(leftAnchorX, bigY + bigSize * 0.05);
-    ctx.lineTo(bigX, bigY + bigSize * 0.05);
-    ctx.stroke();
-
-    // Secondary lower bridge to stile for rock-solid rigidity
-    ctx.lineWidth = Math.max(2.4, scaleSize * 0.09);
-    ctx.beginPath();
-    ctx.moveTo(leftAnchorX, Math.min(railTopY - 5, bigY + bigSize * 0.48));
-    ctx.lineTo(bigX - 1.0, Math.min(railTopY - 5, bigY + bigSize * 0.48));
-    ctx.stroke();
-
-    // Back smaller balloon heart
+    // Companion inner heart-balloon
     ctx.save();
     ctx.translate(smX, smY);
     ctx.rotate(0.24);
@@ -539,22 +569,22 @@ function drawFlankingOrnament(
     ctx.fill();
     ctx.restore();
 
-    // Foreground big balloon heart (slightly tilted like the reference photo!)
+    // Foreground big tilted heart-balloon
     ctx.save();
     ctx.translate(bigX, bigY);
-    ctx.rotate(-0.18);
+    ctx.rotate(-0.14);
     drawHeartPath(ctx, 0, 0, bigSize);
     ctx.fill();
     ctx.restore();
 
-    // Cute crescent highlight cutout inside the big heart (matching the glossy balloon cutout look!)
-    if (bigSize >= 18) {
+    // Clean inner crescent highlight cutout (only when heart is large enough for >= 2.4mm MDF wall)
+    if (bigSize >= 21) {
       ctx.save();
       ctx.fillStyle = '#ffffff';
-      ctx.translate(bigX + bigSize * 0.14, bigY - bigSize * 0.06);
-      ctx.rotate(-0.15);
+      ctx.translate(bigX + bigSize * 0.14, bigY - bigSize * 0.08);
+      ctx.rotate(-0.18);
       ctx.beginPath();
-      ctx.ellipse(0, 0, bigSize * 0.11, bigSize * 0.17, 0.25, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, bigSize * 0.11, bigSize * 0.17, 0.22, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
@@ -1112,25 +1142,30 @@ function synthesizeFrontDecorativeContours(
   railH: number,
   stileW: number
 ): { outer: Point2D[]; holes: Point2D[][] } {
-  const pxPerMm = clamp(1120 / W, 2.5, 4.6);
-  const padPx = 5;
+  const pxPerMm = clamp(1500 / W, 4.5, 6.4);
+  const padPx = 6;
   const cw = Math.ceil(W * pxPerMm) + padPx * 2;
   const ch = Math.ceil(frontH * pxPerMm) + padPx * 2;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = cw;
-  canvas.height = ch;
-  const ctx = canvas.getContext('2d');
+  const canvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+  if (canvas) {
+    canvas.width = cw;
+    canvas.height = ch;
+  }
+  const ctx = canvas ? canvas.getContext('2d') : null;
 
   if (!ctx) {
-    // Headless fallback: clean rectangular front wall
+    // Headless fallback: guaranteed closed rectangular front wall
     return {
-      outer: [
-        { x: 0, y: 0 },
-        { x: W, y: 0 },
-        { x: W, y: frontH },
-        { x: 0, y: frontH },
-      ],
+      outer: ensureClosedCleanRing(
+        [
+          { x: 0, y: 0 },
+          { x: W, y: 0 },
+          { x: W, y: frontH },
+          { x: 0, y: frontH },
+        ],
+        0.05
+      ),
       holes: [],
     };
   }
@@ -1155,9 +1190,9 @@ function synthesizeFrontDecorativeContours(
 
   // Compute ornament horizontal footprint
   const hasOrnament = spec.ornament !== 'none';
-  const rawOrnamentSpan = hasOrnament ? clamp(W * 0.125, 18, Math.min(44, sideH * 0.62)) : 0;
-  // Ensure text always gets at least 55% of width even on narrow trays
-  const ornamentSpanMm = hasOrnament ? Math.min(rawOrnamentSpan, (W - stileW * 2) * 0.22) : 0;
+  const rawOrnamentSpan = hasOrnament ? clamp(W * 0.115, 16, Math.min(40, sideH * 0.58)) : 0;
+  // Ensure text always gets generous room so long phrases remain crisp and legible
+  const ornamentSpanMm = hasOrnament ? Math.min(rawOrnamentSpan, (W - stileW * 2) * 0.2) : 0;
 
   // 3. Symmetrical left & right flanking ornaments
   if (hasOrnament && ornamentSpanMm > 6) {
@@ -1165,12 +1200,12 @@ function synthesizeFrontDecorativeContours(
     drawFlankingOrnament(ctx, spec.ornament, 1, W, frontH, sideH, railH, stileW, ornamentSpanMm);
   }
 
-  // 4. Custom Cutout Front Text — auto-fitted & welded cleanly into the bottom rail and side frames
+  // 4. Custom Cutout Front Text — proportionally stroked so every letter stays crisp & legible
   const textValue = (spec.frontText || 'Feliz Aniversário').trim() || 'Feliz Aniversário';
-  const textAreaLeft = stileW + ornamentSpanMm - (hasOrnament ? 3.2 : 1.5);
-  const textAreaRight = W - stileW - ornamentSpanMm + (hasOrnament ? 3.2 : 1.5);
+  const textAreaLeft = stileW + ornamentSpanMm - (hasOrnament ? 2.5 : 1.5);
+  const textAreaRight = W - stileW - ornamentSpanMm + (hasOrnament ? 2.5 : 1.5);
   const textAreaWidth = Math.max(30, textAreaRight - textAreaLeft);
-  const maxTextHeight = Math.max(18, railTopY - 2.2);
+  const maxTextHeight = Math.max(18, railTopY - 2.0);
 
   const fontWeight = spec.fontWeight || 400;
   const fontStyle = spec.italic ? 'italic ' : '';
@@ -1182,13 +1217,18 @@ function synthesizeFrontDecorativeContours(
   const mRef = ctx.measureText(textValue);
   const refW = Math.max(10, mRef.width);
   const refAscent =
-    (mRef.actualBoundingBoxAscent && mRef.actualBoundingBoxAscent > 10
+    mRef.actualBoundingBoxAscent && mRef.actualBoundingBoxAscent > 10
       ? mRef.actualBoundingBoxAscent
-      : refSize * 0.76);
+      : refSize * 0.76;
 
-  // Target width fills ~94% of available width; height capped so top stays cleanly inside frontH
-  const strokeBoost = clamp(spec.strokeBoostMm, 0, 2.5);
-  const baseStrokeMm = 1.55 + strokeBoost * 2.0;
+  // Estimate font size first so stroke reinforcement scales proportionally (never bloating long words!)
+  const strokeBoost = clamp(spec.strokeBoostMm, 0, 2.0);
+  const prelimSizeByW = (textAreaWidth / refW) * refSize * 0.96;
+  const prelimSizeByH = (maxTextHeight / refAscent) * refSize * 0.96;
+  const prelimSize = clamp(Math.min(prelimSizeByW, prelimSizeByH), 14, maxTextHeight * 1.4);
+
+  // Proportional stroke: ~0.85-1.15mm for 22mm text (keeps all letter counters open & sharp!)
+  const baseStrokeMm = clamp(prelimSize * 0.03 + strokeBoost * 0.55, 0.45, 1.55);
 
   const sizeByWidth = ((textAreaWidth - baseStrokeMm) / refW) * refSize * 0.96;
   const sizeByHeight = ((maxTextHeight - baseStrokeMm * 0.5) / refAscent) * refSize * 0.97;
@@ -1204,8 +1244,8 @@ function synthesizeFrontDecorativeContours(
   ctx.lineCap = 'round';
 
   const textCenterX = W / 2;
-  // Sink baseline 2.2 mm into the top of the bottom rail so every letter welds solidly into the base rail!
-  const textBaselineY = railTopY + 2.2;
+  // Sink baseline 1.6 mm into the top of the bottom rail so every letter welds cleanly without clipping letter bottoms
+  const textBaselineY = railTopY + 1.6;
 
   ctx.strokeText(textValue, textCenterX, textBaselineY);
   ctx.fillText(textValue, textCenterX, textBaselineY);
@@ -1213,16 +1253,16 @@ function synthesizeFrontDecorativeContours(
   // Re-stamp a clean crisp bottom rail bar on top of descenders so the rail bottom stays 100% straight
   ctx.fillRect(0, railTopY, W, railH);
 
-  // Connect the leftmost & rightmost letter edges into the adjacent ornament/stile with a subtle lower rail bridge
+  // Subtle rail bridge connecting outer text edges smoothly to ornament/stile without intruding into letters
   const measuredFinal = ctx.measureText(textValue);
-  const actualLeft = textCenterX - measuredFinal.width / 2 - baseStrokeMm * 0.4;
-  const actualRight = textCenterX + measuredFinal.width / 2 + baseStrokeMm * 0.4;
-  const linkY = railTopY - 2.6;
+  const actualLeft = textCenterX - measuredFinal.width / 2 - baseStrokeMm * 0.35;
+  const actualRight = textCenterX + measuredFinal.width / 2 + baseStrokeMm * 0.35;
+  const linkY = railTopY - 1.2;
   if (actualLeft > stileW + ornamentSpanMm - 1) {
-    ctx.fillRect(stileW - 1, linkY, actualLeft - stileW + 5, 4.8);
+    ctx.fillRect(stileW - 1, linkY, actualLeft - stileW + 4, 3.2);
   }
   if (actualRight < W - stileW - ornamentSpanMm + 1) {
-    ctx.fillRect(actualRight - 4, linkY, W - stileW - actualRight + 5, 4.8);
+    ctx.fillRect(actualRight - 3, linkY, W - stileW - actualRight + 4, 3.2);
   }
 
   ctx.restore();
@@ -1251,20 +1291,23 @@ function synthesizeFrontDecorativeContours(
 
   // Automatic anti-floating-island bridge pass (welds i/j dots & Portuguese accents into letters!)
   const railSeedY = padPx + (frontH - railH * 0.5) * pxPerMm;
-  const bridgeHalfPx = Math.max(2, Math.round(1.05 * pxPerMm));
+  const bridgeHalfPx = Math.max(2, Math.round(0.9 * pxPerMm));
   bridgeFloatingIslandsInMask(solid, cw, ch, railSeedY, bridgeHalfPx);
 
   // Trace crisp closed contours at high resolution
-  const contours = traceBinaryMaskContoursMm(solid, cw, ch, padPx, pxPerMm, 0.18);
+  const contours = traceBinaryMaskContoursMm(solid, cw, ch, padPx, pxPerMm, 0.16);
 
   if (contours.length === 0) {
     return {
-      outer: [
-        { x: 0, y: 0 },
-        { x: W, y: 0 },
-        { x: W, y: frontH },
-        { x: 0, y: frontH },
-      ],
+      outer: ensureClosedCleanRing(
+        [
+          { x: 0, y: 0 },
+          { x: W, y: 0 },
+          { x: W, y: frontH },
+          { x: 0, y: frontH },
+        ],
+        0.05
+      ),
       holes: [],
     };
   }
@@ -1276,22 +1319,27 @@ function synthesizeFrontDecorativeContours(
   }));
   withArea.sort((a, b) => b.absArea - a.absArea);
 
-  const outer = withArea[0].pts.map((p) => ({
-    x: clamp(p.x, 0, W),
-    y: clamp(p.y, 0, frontH),
-  }));
+  const outer = ensureClosedCleanRing(
+    withArea[0].pts.map((p) => ({
+      x: clamp(p.x, 0, W),
+      y: clamp(p.y, 0, frontH),
+    })),
+    0.22
+  );
 
-  // Keep clean interior holes (letter counters like a, e, o, d, b, p, R and ornament cutouts)
-  // Ignore microscopic specks < 1.8 mm² that would burn out MDF
+  // Keep clean closed interior holes (letter counters like a, e, o, d, b, p, R and ornament cutouts)
+  // Ignore microscopic specks < 2.2 mm² that would burn out MDF
   const holes: Point2D[][] = [];
   for (let i = 1; i < withArea.length; i++) {
-    if (withArea[i].absArea < 1.8) continue;
-    // Clamp strictly inside panel & above bottom rail so holes never collide with bottom mortise slots
+    if (withArea[i].absArea < 2.2) continue;
     const pts = withArea[i].pts;
     let maxHy = -Infinity;
     for (const pt of pts) if (pt.y > maxHy) maxHy = pt.y;
-    if (maxHy > railTopY + 0.5) continue;
-    holes.push(pts);
+    if (maxHy > railTopY + 0.4) continue;
+    const cleanHole = ensureClosedCleanRing(pts, 0.22);
+    if (cleanHole.length >= 4) {
+      holes.push(cleanHole);
+    }
     if (holes.length >= 160) break;
   }
 
@@ -1443,12 +1491,15 @@ export async function generateDecorativeTrayPanels(
       closed: true,
       isHole: false,
       source: 'geometry',
-      points: [
-        { x: 0, y: 0 },
-        { x: W, y: 0 },
-        { x: W, y: H },
-        { x: 0, y: H },
-      ],
+      points: ensureClosedCleanRing(
+        [
+          { x: 0, y: 0 },
+          { x: W, y: 0 },
+          { x: W, y: H },
+          { x: 0, y: H },
+        ],
+        0.05
+      ),
     },
   ];
 

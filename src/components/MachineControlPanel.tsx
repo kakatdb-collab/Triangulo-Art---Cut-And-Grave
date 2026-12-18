@@ -9,10 +9,12 @@ import {
   CheckCircle2,
   Cpu,
   Crosshair,
+  Eye,
   Frame,
   Gauge,
   HeartPulse,
   Home,
+  Lasso,
   Lock,
   Pause,
   Play,
@@ -32,6 +34,7 @@ import {
   Unplug,
   UploadCloud,
   Usb,
+  Wrench,
   Zap,
 } from 'lucide-react';
 import {
@@ -46,6 +49,7 @@ import {
   LaserPresetMode,
   MachineProfile,
   MaterialPreset,
+  PreCutGateReport,
   RemoteControlCommand,
   RemoteCutJob,
   RemoteCutStation,
@@ -109,6 +113,11 @@ interface MachineControlPanelProps {
   machineSetupConfirmed: boolean;
   onOpenMachineSetup: () => void;
   onRequestStartCut: (gcodeLines: string[]) => void;
+  preCutGate?: PreCutGateReport;
+  onAutoFixIssues?: () => void;
+  onFocusValidationIssue?: (issueId: string) => void;
+  onOpenValidatorTab?: () => void;
+  onOpenLassoForOpenVectors?: () => void;
   // Remote Cutting Station & Fire-and-Forget Job Queue
   isSignedIn: boolean;
   onOpenAccountModal: () => void;
@@ -122,6 +131,11 @@ interface MachineControlPanelProps {
   remoteJobs: RemoteCutJob[];
   onDispatchRemoteJob: (station: RemoteCutStation) => Promise<void>;
   onSendRemoteJobCommand: (jobId: string, command: RemoteControlCommand) => Promise<void>;
+  onCancelJob?: () => Promise<void>;
+  onDeleteRemoteStation?: (stationId: string) => Promise<void>;
+  onCleanupOfflineStations?: () => Promise<void>;
+  onDeleteRemoteJob?: (jobId: string) => Promise<void>;
+  onClearFinishedRemoteJobs?: () => Promise<void>;
   // Shared Optical Focus & Multi-Mode Framing Controls
   alignmentConfig: LaserAlignmentConfig;
   onChangeAlignmentConfig: (patch: Partial<LaserAlignmentConfig>) => void;
@@ -181,6 +195,11 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   machineSetupConfirmed,
   onOpenMachineSetup,
   onRequestStartCut,
+  preCutGate,
+  onAutoFixIssues,
+  onFocusValidationIssue,
+  onOpenValidatorTab,
+  onOpenLassoForOpenVectors,
   isSignedIn,
   onOpenAccountModal,
   onOpenIphoneModal,
@@ -193,6 +212,11 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   remoteJobs,
   onDispatchRemoteJob,
   onSendRemoteJobCommand,
+  onCancelJob,
+  onDeleteRemoteStation,
+  onCleanupOfflineStations,
+  onDeleteRemoteJob,
+  onClearFinishedRemoteJobs,
   alignmentConfig,
   onChangeAlignmentConfig,
   focusActive,
@@ -216,7 +240,6 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
     focus8mm: false,
     airAssist: false,
   });
-  const [allowLintOverride, setAllowLintOverride] = useState(false);
   const [eepromModalOpen, setEepromModalOpen] = useState(false);
   const [customMacros, setCustomMacros] = useState<GrblMacro[]>(() => loadCustomMacros());
   const [addingMacro, setAddingMacro] = useState(false);
@@ -235,7 +258,9 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
     () => gcodeProgram.lintIssues.filter((i) => i.severity === 'warning'),
     [gcodeProgram.lintIssues]
   );
-  const lintBlocked = criticalLintIssues.length > 0 && !allowLintOverride;
+  const cutBlocked = preCutGate ? !preCutGate.canCut : criticalLintIssues.length > 0;
+  const totalBlockers = preCutGate ? preCutGate.blockers.length : criticalLintIssues.length;
+  const totalWarnings = preCutGate ? preCutGate.warnings.length : warningLintIssues.length;
 
   const allSafe = safetyChecked.goggles && safetyChecked.focus8mm && safetyChecked.airAssist;
   const pctDone =
@@ -347,6 +372,14 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
       } else {
         await grblController.pauseJob();
       }
+    }
+  };
+
+  const execCancelJob = async () => {
+    if (onCancelJob) {
+      await onCancelJob();
+    } else {
+      await grblController.cancelJob();
     }
   };
 
@@ -1116,64 +1149,142 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           </label>
         </div>
 
-        {/* Pre-Cut Bed Collision & G-Code Safety Linter (UGS / CNCjs style) */}
+        {/* Pre-Cut Quality Shield: Closures, Mechanical Joints, Structure & G-Code Bed Safety */}
         <div
-          className={`p-2 rounded-md border text-[10.5px] space-y-1 ${
-            criticalLintIssues.length > 0
-              ? 'border-red-500/50 bg-red-500/10 text-red-200'
-              : warningLintIssues.length > 0
-                ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
-                : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+          className={`p-2.5 rounded-md border text-[10.5px] space-y-2 ${
+            cutBlocked
+              ? 'border-red-500/60 bg-red-500/12 text-red-100'
+              : totalWarnings > 0
+                ? 'border-amber-500/45 bg-amber-500/10 text-amber-100'
+                : 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
           }`}
         >
           <div className="flex items-center justify-between gap-2 font-semibold">
             <span className="flex items-center gap-1.5">
-              {criticalLintIssues.length > 0 ? (
+              {cutBlocked ? (
                 <AlertOctagon className="w-3.5 h-3.5 text-red-400 shrink-0" />
-              ) : warningLintIssues.length > 0 ? (
+              ) : totalWarnings > 0 ? (
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               ) : (
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               )}
-              Linter Pré-Corte (Limites da Mesa)
+              Escudo Pré-Corte · Fechamento & Encaixes
             </span>
             <span className="font-mono text-[10px]">
-              {criticalLintIssues.length > 0
-                ? `${criticalLintIssues.length} crítico(s)`
-                : warningLintIssues.length > 0
-                  ? `${warningLintIssues.length} aviso(s)`
-                  : 'Mesa OK'}
+              {cutBlocked
+                ? `BLOQUEADO (${totalBlockers})`
+                : totalWarnings > 0
+                  ? `${totalWarnings} aviso(s)`
+                  : 'APROVADO'}
             </span>
           </div>
 
-          {gcodeProgram.lintIssues.length === 0 ? (
+          {/* 4-Pillar Status Matrix */}
+          {preCutGate && (
+            <div className="grid grid-cols-2 gap-1.5">
+              {preCutGate.pillars.map((pillar) => (
+                <div
+                  key={pillar.id}
+                  className={`px-2 py-1 rounded border text-[9.5px] leading-tight ${
+                    pillar.status === 'fail'
+                      ? 'border-red-500/50 bg-red-950/50 text-red-200'
+                      : pillar.status === 'warning'
+                        ? 'border-amber-500/40 bg-amber-950/40 text-amber-200'
+                        : 'border-emerald-500/35 bg-emerald-950/35 text-emerald-200'
+                  }`}
+                >
+                  <div className="font-semibold flex items-center justify-between gap-1">
+                    <span className="truncate">{pillar.label}</span>
+                    <span>
+                      {pillar.status === 'fail' ? '✕' : pillar.status === 'warning' ? '!' : '✓'}
+                    </span>
+                  </div>
+                  <div className="opacity-85 truncate mt-0.5" title={pillar.detail}>
+                    {pillar.detail}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {!cutBlocked && totalWarnings === 0 ? (
             <div className="text-[10px] opacity-90">
-              Trajetória verificada dentro de {machine.bedWidthMm}×{machine.bedHeightMm} mm · M5 seguro
+              Fechamentos 0.00 mm · Encaixes p/ {material.thicknessMm} mm · Mesa {machine.bedWidthMm}×{machine.bedHeightMm} mm · M5 seguro
               {gcodeProgram.rapidSavedMm && gcodeProgram.rapidSavedMm > 1
                 ? ` · -${gcodeProgram.rapidSavedMm.toFixed(0)} mm G0`
                 : ''}
-              {gcodeProgram.tabsInserted ? ` · ${gcodeProgram.tabsInserted} tabs` : ''}
-              {gcodeProgram.overscanLines ? ` · Overscan ativo` : ''}.
+              {gcodeProgram.tabsInserted ? ` · ${gcodeProgram.tabsInserted} tabs` : ''}.
             </div>
           ) : (
-            <div className="space-y-1">
-              {gcodeProgram.lintIssues.slice(0, 3).map((issue, idx) => (
-                <div key={`${issue.code}-${idx}`} className="text-[10px] leading-snug">
-                  <span className="font-mono font-semibold">L{issue.lineNumber} [{issue.code}]:</span>{' '}
-                  {issue.message}
+            <div className="space-y-1.5">
+              {(preCutGate
+                ? [...preCutGate.blockers, ...preCutGate.warnings].slice(0, 3)
+                : gcodeProgram.lintIssues.slice(0, 3).map((i, idx) => ({
+                    id: `${i.code}-${idx}`,
+                    code: i.code,
+                    title: `L${i.lineNumber} [${i.code}]`,
+                    message: i.message,
+                    suggestedFix: 'Corrija antes de iniciar o corte.',
+                    issueId: undefined as string | undefined,
+                  }))
+              ).map((item) => (
+                <div
+                  key={item.id}
+                  className="p-1.5 rounded bg-black/25 border border-white/10 text-[10px] leading-snug space-y-0.5"
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="font-semibold">{item.title}</span>
+                    {item.issueId && onFocusValidationIssue && (
+                      <button
+                        type="button"
+                        onClick={() => onFocusValidationIssue(item.issueId!)}
+                        className="px-1.5 py-0.5 rounded border border-white/25 hover:bg-white/10 text-[9.5px] flex items-center gap-0.5 shrink-0"
+                        title="Mostrar exatamente onde está o problema no 2D"
+                      >
+                        <Eye className="w-2.5 h-2.5" />
+                        Ver 2D
+                      </button>
+                    )}
+                  </div>
+                  <div className="opacity-90">{item.message}</div>
+                  <div className="text-[9.5px] text-amber-200/95">
+                    <strong>Como corrigir:</strong> {item.suggestedFix}
+                  </div>
                 </div>
               ))}
-              {criticalLintIssues.length > 0 && (
-                <label className="flex items-center gap-1.5 pt-1 text-[10px] text-red-100 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={allowLintOverride}
-                    onChange={(e) => setAllowLintOverride(e.target.checked)}
-                    className="accent-red-500"
-                  />
-                  <span>Assumir risco e liberar corte mesmo com alerta de colisão/limite</span>
-                </label>
-              )}
+
+              {/* Guided 1-click Repair Actions */}
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {preCutGate && preCutGate.autoFixableCount > 0 && onAutoFixIssues && (
+                  <button
+                    type="button"
+                    onClick={onAutoFixIssues}
+                    className="flex-1 py-1.5 px-2 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[10.5px] flex items-center justify-center gap-1"
+                  >
+                    <Wrench className="w-3 h-3" />
+                    Auto-Corrigir ({preCutGate.autoFixableCount})
+                  </button>
+                )}
+                {preCutGate && preCutGate.openVectorCount > 0 && onOpenLassoForOpenVectors && (
+                  <button
+                    type="button"
+                    onClick={onOpenLassoForOpenVectors}
+                    className="py-1.5 px-2 rounded border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 font-semibold text-[10.5px] flex items-center gap-1"
+                  >
+                    <Lasso className="w-3 h-3" />
+                    Laço Unir
+                  </button>
+                )}
+                {onOpenValidatorTab && (
+                  <button
+                    type="button"
+                    onClick={onOpenValidatorTab}
+                    className="py-1.5 px-2 rounded border border-white/20 hover:bg-white/10 text-[10.5px] font-medium"
+                  >
+                    Abrir Validador
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -1181,36 +1292,57 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
         {/* Job Action Buttons */}
         <div className="grid grid-cols-2 gap-1.5 pt-1">
           {!machineState.jobRunning ? (
-            <button
-              type="button"
-              disabled={!machineState.connected || !allSafe || lintBlocked}
-              onClick={() => onRequestStartCut(gcodeProgram.lines)}
-              className="col-span-2 py-2 px-3 rounded-md btn-accent font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
-            >
-              <Play className="w-4 h-4" />
-              {lintBlocked
-                ? 'Bloqueado pelo Linter (Fora dos Limites)'
-                : isRemoteMode
-                  ? `Iniciar Corte Remoto (${gcodeProgram.lines.length} linhas)`
-                  : `Iniciar Corte (${gcodeProgram.lines.length} linhas)`}
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={!machineState.connected || !allSafe || cutBlocked}
+                onClick={() => onRequestStartCut(gcodeProgram.lines)}
+                className="col-span-2 py-2 px-3 rounded-md btn-accent font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
+              >
+                {cutBlocked ? <Lock className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+                {cutBlocked
+                  ? `Corte Bloqueado · Corrija ${totalBlockers} Falha(s) Crítica(s)`
+                  : isRemoteMode
+                    ? `Iniciar Corte Remoto (${gcodeProgram.lines.length} linhas)`
+                    : `Iniciar Corte (${gcodeProgram.lines.length} linhas)`}
+              </button>
+              {machineState.connected && machineState.status === 'Alarm' && (
+                <button
+                  type="button"
+                  onClick={() => void execSendCommand('$X')}
+                  className="col-span-2 py-1.5 px-3 rounded-md border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 font-semibold text-[11px] flex items-center justify-center gap-1.5"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Destravar Alarme ($X) e Liberar Máquina
+                </button>
+              )}
+            </>
           ) : (
             <>
               <button
                 type="button"
                 onClick={() => void execPauseOrResume()}
-                className="py-2 px-3 rounded-md border border-[var(--warning)] text-[var(--warning)] font-medium flex items-center justify-center gap-1.5"
+                className="py-2 px-2.5 rounded-md border border-[var(--warning)] text-[var(--warning)] font-medium flex items-center justify-center gap-1.5"
               >
                 {machineState.jobPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
                 {machineState.jobPaused ? 'Retomar (~)' : 'Pausar (!)'}
               </button>
               <button
                 type="button"
+                onClick={() => void execCancelJob()}
+                className="py-2 px-2.5 rounded-md border border-red-500/60 bg-red-500/15 hover:bg-red-500/25 text-red-200 font-semibold flex items-center justify-center gap-1.5"
+                title="Para o laser, cancela o corte, remove da fila e devolve a máquina em Idle sem travar"
+              >
+                <Square className="w-3.5 h-3.5" />
+                Cancelar Corte
+              </button>
+              <button
+                type="button"
                 onClick={() => void execEmergencyStop()}
-                className="py-2 px-3 rounded-md bg-[#dc2626] text-white font-semibold flex items-center justify-center gap-1.5"
+                className="col-span-2 py-1.5 px-3 rounded-md bg-[#dc2626] hover:bg-red-500 text-white font-semibold flex items-center justify-center gap-1.5 text-[11px]"
               >
                 <AlertOctagon className="w-3.5 h-3.5" />
-                EMERGÊNCIA
+                PARADA DE EMERGÊNCIA (0x18)
               </button>
             </>
           )}
@@ -1368,9 +1500,28 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
 
             {/* Online Stations List & Send Remote Cut */}
             <div className="space-y-1.5">
-              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted flex items-center justify-between">
-                <span>Estações na Sua Conta ({remoteStations.length})</span>
-              </div>
+              {(() => {
+                const offlineRemovableCount = remoteStations.filter((st) => {
+                  const isFresh = Date.now() - new Date(st.updatedAt).getTime() < 90_000;
+                  return st.id !== stationId && !(st.connected && isFresh);
+                }).length;
+                return (
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-muted flex items-center justify-between gap-2">
+                    <span>Estações na Conta ({remoteStations.length})</span>
+                    {offlineRemovableCount > 0 && onCleanupOfflineStations && (
+                      <button
+                        type="button"
+                        onClick={() => void onCleanupOfflineStations()}
+                        className="px-1.5 py-0.5 rounded border border-red-500/35 bg-red-500/10 hover:bg-red-500/20 text-red-300 text-[9.5px] font-medium normal-case tracking-normal flex items-center gap-1"
+                        title="Excluir todas as máquinas remotas offline que não estão em uso"
+                      >
+                        <Trash2 className="w-2.5 h-2.5" />
+                        Limpar offline ({offlineRemovableCount})
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
 
               {remoteStations.length === 0 ? (
                 <div className="p-2 rounded border border-hairline surface-elevated text-[10px] text-muted">
@@ -1382,6 +1533,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                     const isFresh = Date.now() - new Date(st.updatedAt).getTime() < 90_000;
                     const isReady = st.connected && st.acceptingRemoteJobs && isFresh;
                     const isThisPc = st.id === stationId;
+                    const canDeleteStation = !isThisPc && Boolean(onDeleteRemoteStation);
                     return (
                       <div
                         key={st.id}
@@ -1390,9 +1542,9 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span
-                              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                              className={`w-2 h-2 rounded-full shrink-0 ${
                                 isReady
-                                  ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                                  ? 'bg-emerald-400'
                                   : st.connected && isFresh
                                     ? 'bg-amber-400'
                                     : 'bg-slate-600'
@@ -1403,9 +1555,21 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                               {isThisPc ? ' (Este PC)' : ''}
                             </span>
                           </div>
-                          <span className="font-mono text-[10px] text-muted shrink-0">
-                            {isReady ? st.machineStatus : 'Offline'}
-                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="font-mono text-[10px] text-muted">
+                              {isReady ? st.machineStatus : 'Offline'}
+                            </span>
+                            {canDeleteStation && (
+                              <button
+                                type="button"
+                                onClick={() => void onDeleteRemoteStation?.(st.id)}
+                                className="p-1 rounded border border-hairline hover:border-red-500/50 hover:bg-red-500/15 text-muted hover:text-red-300 transition-colors"
+                                title={`Excluir estação remota "${st.stationName}" da lista`}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <div className="text-[10px] text-muted truncate">
                           {st.machineName} · {st.laserPowerWatts}W
@@ -1413,7 +1577,12 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                         </div>
                         <button
                           type="button"
-                          disabled={!isReady || dispatchingStationId === st.id || gcodeProgram.lines.length === 0}
+                          disabled={
+                            !isReady ||
+                            dispatchingStationId === st.id ||
+                            gcodeProgram.lines.length === 0 ||
+                            cutBlocked
+                          }
                           onClick={async () => {
                             setDispatchFeedback(null);
                             setDispatchingStationId(st.id);
@@ -1432,10 +1601,12 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                           }}
                           className="w-full py-1.5 px-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
                         >
-                          <Radio className="w-3 h-3" />
-                          {dispatchingStationId === st.id
-                            ? 'Enviando G-Code...'
-                            : `Enviar Projeto p/ ${st.stationName}`}
+                          {cutBlocked ? <Lock className="w-3 h-3" /> : <Radio className="w-3 h-3" />}
+                          {cutBlocked
+                            ? 'Bloqueado · Corrija Falhas Antes de Enviar'
+                            : dispatchingStationId === st.id
+                              ? 'Enviando G-Code...'
+                              : `Enviar Projeto p/ ${st.stationName}`}
                         </button>
                       </div>
                     );
@@ -1453,11 +1624,25 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             {/* Active / Recent Remote Queue */}
             {remoteJobs.length > 0 && (
               <div className="space-y-1.5">
-                <div className="text-[10px] font-semibold uppercase tracking-wide text-muted">
-                  Fila Remota Recente
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-muted flex items-center justify-between gap-2">
+                  <span>Fila Remota ({remoteJobs.length})</span>
+                  {onClearFinishedRemoteJobs &&
+                    remoteJobs.some((j) =>
+                      ['completed', 'cancelled', 'failed'].includes(j.status)
+                    ) && (
+                      <button
+                        type="button"
+                        onClick={() => void onClearFinishedRemoteJobs()}
+                        className="px-1.5 py-0.5 rounded border border-hairline hover:border-red-500/40 text-muted hover:text-red-300 text-[9.5px] font-medium normal-case tracking-normal flex items-center gap-1"
+                        title="Remover cortes finalizados ou cancelados da fila"
+                      >
+                        <Trash2 className="w-2.5 h-2.5" />
+                        Limpar histórico
+                      </button>
+                    )}
                 </div>
-                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
-                  {remoteJobs.slice(0, 6).map((job) => {
+                <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
+                  {remoteJobs.slice(0, 8).map((job) => {
                     const isActive =
                       job.status === 'queued' || job.status === 'running' || job.status === 'paused';
                     return (
@@ -1467,31 +1652,47 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <span className="font-medium text-[11px] truncate">{job.projectName}</span>
-                          <span
-                            className={`text-[10px] font-mono font-semibold shrink-0 ${
-                              job.status === 'completed'
-                                ? 'text-emerald-400'
-                                : job.status === 'running'
-                                  ? 'text-cyan-300'
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={`text-[10px] font-mono font-semibold ${
+                                job.status === 'completed'
+                                  ? 'text-emerald-400'
+                                  : job.status === 'running'
+                                    ? 'text-cyan-300'
+                                    : job.status === 'paused'
+                                      ? 'text-amber-300'
+                                      : job.status === 'failed'
+                                        ? 'text-red-400'
+                                        : 'text-muted'
+                              }`}
+                            >
+                              {job.status === 'running'
+                                ? `${job.progressPct}%`
+                                : job.status === 'queued'
+                                  ? 'Na fila'
                                   : job.status === 'paused'
-                                    ? 'text-amber-300'
-                                    : job.status === 'failed'
-                                      ? 'text-red-400'
-                                      : 'text-muted'
-                            }`}
-                          >
-                            {job.status === 'running'
-                              ? `${job.progressPct}%`
-                              : job.status === 'queued'
-                                ? 'Na fila'
-                                : job.status === 'paused'
-                                  ? `Pausado ${job.progressPct}%`
-                                  : job.status === 'completed'
-                                    ? 'Concluído'
-                                    : job.status === 'failed'
-                                      ? 'Erro'
-                                      : 'Cancelado'}
-                          </span>
+                                    ? `Pausado ${job.progressPct}%`
+                                    : job.status === 'completed'
+                                      ? 'Concluído'
+                                      : job.status === 'failed'
+                                        ? 'Erro'
+                                        : 'Cancelado'}
+                            </span>
+                            {onDeleteRemoteJob && (
+                              <button
+                                type="button"
+                                onClick={() => void onDeleteRemoteJob(job.id)}
+                                className="p-0.5 rounded text-muted hover:text-red-300 transition-colors"
+                                title={
+                                  isActive
+                                    ? 'Cancelar e excluir imediatamente da fila'
+                                    : 'Excluir da fila'
+                                }
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <div className="text-[10px] text-muted truncate">
                           Destino: {job.targetStationName} · {job.currentLine}/{job.totalLines} lin
@@ -1530,9 +1731,9 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                               <button
                                 type="button"
                                 onClick={() => void onSendRemoteJobCommand(job.id, 'cancel')}
-                                className="flex-1 py-0.5 rounded border border-red-500/40 text-red-300 text-[10px] font-medium flex items-center justify-center gap-1"
+                                className="flex-1 py-0.5 rounded border border-red-500/40 bg-red-500/10 hover:bg-red-500/20 text-red-300 text-[10px] font-medium flex items-center justify-center gap-1"
                               >
-                                <Square className="w-2.5 h-2.5" /> Cancelar
+                                <Square className="w-2.5 h-2.5" /> Cancelar e Remover
                               </button>
                             </div>
                           </div>
