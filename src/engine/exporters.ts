@@ -574,8 +574,15 @@ export function generateGCodeProgram(
         curZ = targetZ;
       }
 
+      let lastPartTag = '';
       for (const item of orderedItems) {
         if (pass >= Math.max(1, item.passes)) continue;
+        const itemPartLabel = item.panel.label || item.panel.id || 'Peça';
+        const partTag = `${itemPartLabel} | ${layer.name}`;
+        if (partTag !== lastPartTag) {
+          lines.push(`; @PART:${partTag}`);
+          lastPartTag = partTag;
+        }
         const itemSValue = Math.round((item.powerPct / 100) * machine.sMax);
         const itemFeedMmSec = Math.max(1, item.speedMmMin / 60);
 
@@ -605,6 +612,8 @@ export function generateGCodeProgram(
               powerPct: 0,
               feedMmMin: machine.rapidSpeedMmMin,
               layerId: layer.id,
+              panelLabel: itemPartLabel,
+              layerName: layer.name,
             });
             rapidLengthMm += rDist;
             estimatedSeconds += rDist / rapidMmSec;
@@ -640,6 +649,8 @@ export function generateGCodeProgram(
             powerPct: item.powerPct,
             feedMmMin: item.speedMmMin,
             layerId: layer.id,
+            panelLabel: itemPartLabel,
+            layerName: layer.name,
           });
           cutLengthMm += burnDist;
           estimatedSeconds += burnDist / itemFeedMmSec;
@@ -692,6 +703,8 @@ export function generateGCodeProgram(
               powerPct: 0,
               feedMmMin: machine.rapidSpeedMmMin,
               layerId: layer.id,
+              panelLabel: itemPartLabel,
+              layerName: layer.name,
             });
             rapidLengthMm += rDist;
             estimatedSeconds += rDist / rapidMmSec;
@@ -718,6 +731,8 @@ export function generateGCodeProgram(
               powerPct: item.powerPct,
               feedMmMin: item.speedMmMin,
               layerId: layer.id,
+              panelLabel: itemPartLabel,
+              layerName: layer.name,
             });
             cutLengthMm += segDist;
             estimatedSeconds += segDist / itemFeedMmSec;
@@ -754,6 +769,22 @@ export function generateGCodeProgram(
     `; Resumo CAM: Corte ${cutLengthMm.toFixed(1)}mm | G0 ${rapidLengthMm.toFixed(1)}mm (economia G0: ${rapidSavedMm.toFixed(1)}mm) | Tabs: ${tabsInserted} | Overscan: ${overscanLines} linhas`
   );
 
+  // Map raw lineIndex -> 1-based executable line count (matches grblController.jobLineCurrent)
+  const rawLineToExecIdx = new Int32Array(lines.length);
+  let executableLineCount = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const clean = lines[i].split(';')[0].trim();
+    if (clean.length > 0) {
+      executableLineCount++;
+    }
+    rawLineToExecIdx[i] = executableLineCount;
+  }
+  for (let s = 0; s < segments.length; s++) {
+    const idx = segments[s].lineIndex;
+    segments[s].execLineIndex =
+      idx >= 0 && idx < rawLineToExecIdx.length ? rawLineToExecIdx[idx] : 0;
+  }
+
   // UGS-inspired Pre-Flight G-Code Linter
   const lintIssues = lintGCodeLines(lines, machine, startFrom);
 
@@ -768,6 +799,7 @@ export function generateGCodeProgram(
     tabsInserted,
     overscanLines,
     rapidSavedMm: Number(rapidSavedMm.toFixed(1)),
+    executableLineCount,
   };
 }
 

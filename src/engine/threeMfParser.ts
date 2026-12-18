@@ -2,13 +2,13 @@ import JSZip from 'jszip';
 import { CadPanel, Point2D, VectorPath } from '../types/cad';
 import { tagInnerHoles } from './cadParsers';
 
-interface Vec3 {
+export interface Vec3 {
   x: number;
   y: number;
   z: number;
 }
 
-interface Mesh3mf {
+export interface Mesh3DData {
   id: string;
   name: string;
   vertices: Vec3[];
@@ -29,8 +29,6 @@ const UNIT_TO_MM: Record<string, number> = {
 
 function applyTransform3mf(v: Vec3, matrix?: number[]): Vec3 {
   if (!matrix || matrix.length !== 12) return v;
-  // 3MF 3x4 row-major affine matrix:
-  // m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32
   const [m00, m01, m02, m10, m11, m12, m20, m21, m22, m30, m31, m32] = matrix;
   return {
     x: v.x * m00 + v.y * m10 + v.z * m20 + m30,
@@ -75,7 +73,6 @@ function chainSegmentsIntoLoops(segments: Array<[Point2D, Point2D]>): Point2D[][
     for (const edge of startNode.edges) {
       if (edge.used) continue;
       edge.used = true;
-      // Mark reverse edge used as well
       const revList = adj.get(edge.toKey)?.edges;
       if (revList) {
         const rev = revList.find((e) => !e.used && e.toKey === startKey);
@@ -100,7 +97,6 @@ function chainSegmentsIntoLoops(segments: Array<[Point2D, Point2D]>): Point2D[][
       }
 
       if (loop.length >= 4) {
-        // Close cleanly if endpoints are near
         const first = loop[0];
         const last = loop[loop.length - 1];
         if (Math.hypot(first.x - last.x, first.y - last.y) < 1.5) {
@@ -163,7 +159,6 @@ function extractFlatFaceBoundaryLoops(
 
   if (flatTriCount === 0) return [];
 
-  // Boundary edges belong to exactly 1 coplanar triangle (interior triangulation diagonals appear twice)
   const boundarySegments: Array<[Point2D, Point2D]> = [];
   for (const entry of edgeMap.values()) {
     if (entry.count === 1) {
@@ -210,15 +205,22 @@ function sliceMeshAtZ(
   return chainSegmentsIntoLoops(segments);
 }
 
-function meshToCadPanel(
-  mesh: Mesh3mf,
+/**
+ * Generic 3D mesh-to-2D laser panel flattener shared by .3MF, .STL, and .OBJ importers.
+ * Automatically detects the thinnest principal axis (X, Y, or Z) so vertical laser-cut panels
+ * inside 3D assemblies flatten cleanly without needing manual pre-rotation, and preserves
+ * original 3D center & orientation for instant 3D reassembly!
+ */
+export function meshDataToCadPanel(
+  mesh: Mesh3DData,
   transformMatrix: number[] | undefined,
   unitScale: number,
-  index: number
+  index: number,
+  prefix = '3mf'
 ): CadPanel | null {
   if (mesh.vertices.length < 3 || mesh.triangles.length < 1) return null;
 
-  const verts = mesh.vertices.map((raw) => {
+  const worldVerts = mesh.vertices.map((raw) => {
     const t = applyTransform3mf(raw, transformMatrix);
     return {
       x: t.x * unitScale,
@@ -227,75 +229,129 @@ function meshToCadPanel(
     };
   });
 
-  let minZ = Infinity;
-  let maxZ = -Infinity;
-  for (const v of verts) {
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+  for (const v of worldVerts) {
+    if (v.x < minX) minX = v.x;
+    if (v.x > maxX) maxX = v.x;
+    if (v.y < minY) minY = v.y;
+    if (v.y > maxY) maxY = v.y;
     if (v.z < minZ) minZ = v.z;
     if (v.z > maxZ) maxZ = v.z;
   }
-  const heightZ = maxZ - minZ;
 
-  // Strategy 1: Flat bottom face boundary (exact match for laser-cuttable plates, coasters, boxes in 3MF)
-  let loops = extractFlatFaceBoundaryLoops(verts, mesh.triangles, minZ, Math.max(0.08, heightZ * 0.015));
+  const spanX = maxX - minX;
+  const spanY = maxY - minY;
+  const spanZ = maxZ - minZ;
 
-  // Strategy 2: Horizontal cross-section slice (ideal for bevelled or organic 3D models)
-  if (loops.length === 0 && heightZ > 0.05) {
-    loops = sliceMeshAtZ(verts, mesh.triangles, minZ + heightZ * 0.25);
+  // Choose thinnest axis as local extrusion thickness (Z) so vertical walls flatten properly
+  let thinAxis: 'x' | 'y' | 'z' = 'z';
+  if (spanX < spanY && spanX < spanZ && spanX <= Math.min(spanY, spanZ) * 0.45) {
+    thinAxis = 'x';
+  } else if (spanY < spanX && spanY < spanZ && spanY <= Math.min(spanX, spanZ) * 0.45) {
+    thinAxis = 'y';
   }
-  if (loops.length === 0 && heightZ > 0.05) {
-    loops = sliceMeshAtZ(verts, mesh.triangles, minZ + heightZ * 0.5);
+
+  const projectedVerts: Vec3[] =
+    thinAxis === 'z'
+      ? worldVerts
+      : thinAxis === 'x'
+      ? worldVerts.map((v) => ({ x: v.y, y: v.z, z: v.x }))
+      : worldVerts.map((v) => ({ x: v.x, y: v.z, z: v.y }));
+
+  let pMinZ = Infinity;
+  let pMaxZ = -Infinity;
+  for (const v of projectedVerts) {
+    if (v.z < pMinZ) pMinZ = v.z;
+    if (v.z > pMaxZ) pMaxZ = v.z;
+  }
+  const thickness = pMaxZ - pMinZ;
+
+  // Strategy 1: Flat bottom face boundary
+  let loops = extractFlatFaceBoundaryLoops(
+    projectedVerts,
+    mesh.triangles,
+    pMinZ,
+    Math.max(0.08, thickness * 0.015)
+  );
+
+  // Strategy 2: Mid-plane cross-section slice
+  if (loops.length === 0 && thickness > 0.05) {
+    loops = sliceMeshAtZ(projectedVerts, mesh.triangles, pMinZ + thickness * 0.25);
+  }
+  if (loops.length === 0 && thickness > 0.05) {
+    loops = sliceMeshAtZ(projectedVerts, mesh.triangles, pMinZ + thickness * 0.5);
   }
 
   // Strategy 3: Flat top face boundary
   if (loops.length === 0) {
-    loops = extractFlatFaceBoundaryLoops(verts, mesh.triangles, maxZ, 0.15);
+    loops = extractFlatFaceBoundaryLoops(projectedVerts, mesh.triangles, pMaxZ, 0.15);
   }
 
   if (loops.length === 0) return null;
 
-  // Normalize to local panel coordinates (0..widthMm, 0..heightMm), flipping Y for CAD top-down 2D view
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
+  let lMinX = Infinity, lMinY = Infinity, lMaxX = -Infinity, lMaxY = -Infinity;
   for (const loop of loops) {
     for (const pt of loop) {
-      if (pt.x < minX) minX = pt.x;
-      if (pt.y < minY) minY = pt.y;
-      if (pt.x > maxX) maxX = pt.x;
-      if (pt.y > maxY) maxY = pt.y;
+      if (pt.x < lMinX) lMinX = pt.x;
+      if (pt.y < lMinY) lMinY = pt.y;
+      if (pt.x > lMaxX) lMaxX = pt.x;
+      if (pt.y > lMaxY) lMaxY = pt.y;
     }
   }
 
-  const widthMm = Number((maxX - minX).toFixed(2));
-  const heightMm = Number((maxY - minY).toFixed(2));
+  const widthMm = Number((lMaxX - lMinX).toFixed(2));
+  const heightMm = Number((lMaxY - lMinY).toFixed(2));
   if (widthMm < 1 || heightMm < 1) return null;
 
   const paths: VectorPath[] = loops.map((loop, lIdx) => ({
-    id: `3mf-${mesh.id}-${index}-${lIdx}`,
+    id: `${prefix}-${mesh.id}-${index}-${lIdx}`,
     layerId: 'layer-cut',
     role: 'cut',
     closed: true,
     points: loop.map((pt) => ({
-      x: Number((pt.x - minX).toFixed(3)),
-      y: Number((maxY - pt.y).toFixed(3)),
+      x: Number((pt.x - lMinX).toFixed(3)),
+      y: Number((lMaxY - pt.y).toFixed(3)),
     })),
   }));
 
   const tagged = tagInnerHoles(paths);
 
+  // Preserve original 3D orientation when part was vertical in a 3D assembly
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const cz = (minZ + maxZ) / 2;
+  const rotation: [number, number, number] =
+    thinAxis === 'x'
+      ? [0, Math.PI / 2, 0]
+      : thinAxis === 'y'
+      ? [0, 0, 0]
+      : [-Math.PI / 2, 0, 0];
+
+  // Map Z-up CAD coords (X, Y, Z) to Three.js Y-up coords (X, Z, -Y)
+  const pos3D: [number, number, number] =
+    thinAxis === 'z'
+      ? [Number(cx.toFixed(2)), Number(Math.max(1.5, cz).toFixed(2)), Number((-cy).toFixed(2))]
+      : [Number(cx.toFixed(2)), Number(Math.max(heightMm / 2, cz).toFixed(2)), Number((-cy).toFixed(2))];
+
   return {
-    id: `panel-3mf-${Date.now()}-${index}`,
-    label: mesh.name || `Peça 3MF #${index + 1}`,
+    id: `panel-${prefix}-${Date.now()}-${index}`,
+    label: mesh.name || `Peça ${prefix.toUpperCase()} #${index + 1}`,
     widthMm,
     heightMm,
     nestedX: 10,
     nestedY: 10,
+    sheetIndex: 0,
     paths: tagged,
     transform3D: {
-      position: [0, Math.max(1.5, Math.min(heightZ / 2, 6)), 0],
-      rotation: [-Math.PI / 2, 0, 0],
-      explodeVector: [0, 0, 0],
+      position: pos3D,
+      rotation,
+      explodeVector: [
+        Number((cx * 0.25).toFixed(2)),
+        Number(Math.max(8, cz * 0.25).toFixed(2)),
+        Number((-cy * 0.25).toFixed(2)),
+      ],
     },
   };
 }
@@ -311,7 +367,6 @@ export async function parse3mfToPanels(
 ): Promise<{ panels: CadPanel[]; objectCount: number; unitDetected: string }> {
   const zip = await JSZip.loadAsync(arrayBuffer);
 
-  // Locate all .model XML files inside the 3MF container
   const modelFiles = Object.keys(zip.files).filter(
     (name) => name.toLowerCase().endsWith('.model') && !zip.files[name].dir
   );
@@ -320,7 +375,6 @@ export async function parse3mfToPanels(
     throw new Error('Arquivo .3MF inválido: nenhum modelo XML (.model) encontrado no pacote.');
   }
 
-  // Prefer main 3D/3dmodel.model first
   modelFiles.sort((a, b) => {
     const aMain = a.toLowerCase().endsWith('3dmodel.model') ? 0 : 1;
     const bMain = b.toLowerCase().endsWith('3dmodel.model') ? 0 : 1;
@@ -328,7 +382,7 @@ export async function parse3mfToPanels(
   });
 
   const parser = new DOMParser();
-  const meshesByKey = new Map<string, Mesh3mf>();
+  const meshesByKey = new Map<string, Mesh3DData>();
   let unitDetected = 'millimeter';
   let unitScale = 1;
 
@@ -359,30 +413,31 @@ export async function parse3mfToPanels(
         const vEls = meshEl.getElementsByTagName('vertex');
         for (let i = 0; i < vEls.length; i++) {
           const el = vEls[i];
-          const x = parseFloat(el.getAttribute('x') || '0');
-          const y = parseFloat(el.getAttribute('y') || '0');
-          const z = parseFloat(el.getAttribute('z') || '0');
-          vertices.push({ x, y, z });
+          vertices.push({
+            x: parseFloat(el.getAttribute('x') || '0'),
+            y: parseFloat(el.getAttribute('y') || '0'),
+            z: parseFloat(el.getAttribute('z') || '0'),
+          });
         }
 
         const triangles: Array<[number, number, number]> = [];
         const tEls = meshEl.getElementsByTagName('triangle');
         for (let i = 0; i < tEls.length; i++) {
           const el = tEls[i];
-          const v1 = parseInt(el.getAttribute('v1') || '0', 10);
-          const v2 = parseInt(el.getAttribute('v2') || '0', 10);
-          const v3 = parseInt(el.getAttribute('v3') || '0', 10);
-          triangles.push([v1, v2, v3]);
+          triangles.push([
+            parseInt(el.getAttribute('v1') || '0', 10),
+            parseInt(el.getAttribute('v2') || '0', 10),
+            parseInt(el.getAttribute('v3') || '0', 10),
+          ]);
         }
 
-        const meshObj: Mesh3mf = { id, name: objName, vertices, triangles };
+        const meshObj: Mesh3DData = { id, name: objName, vertices, triangles };
         meshesByKey.set(`${modelPath.toLowerCase()}#${id}`, meshObj);
         if (!meshesByKey.has(`#${id}`)) {
           meshesByKey.set(`#${id}`, meshObj);
         }
       }
 
-      // Check Bambu/PrusaSlicer component references (<components><component p:path="..." objectid="..."/>)
       const components = Array.from(obj.getElementsByTagName('component'));
       if (components.length > 0 && !meshEl) {
         for (const comp of components) {
@@ -409,7 +464,6 @@ export async function parse3mfToPanels(
       }
     }
 
-    // Parse <build><item objectid="..." transform="..."/>
     const items = Array.from(doc.getElementsByTagName('item'));
     for (const item of items) {
       const objId = item.getAttribute('objectid');
@@ -431,26 +485,22 @@ export async function parse3mfToPanels(
   }
 
   const panels: CadPanel[] = [];
-  const usedMeshes = new Set<string>();
 
-  // Convert referenced build items first
   let idx = 0;
   for (const item of buildItems) {
     const keyExact = `${item.modelPath}#${item.objectId}`;
     const mesh = meshesByKey.get(keyExact) ?? meshesByKey.get(`#${item.objectId}`);
     if (!mesh) continue;
-    usedMeshes.add(mesh.id);
-    const panel = meshToCadPanel(mesh, item.transform, unitScale, idx++);
+    const panel = meshDataToCadPanel(mesh, item.transform, unitScale, idx++, '3mf');
     if (panel) panels.push(panel);
   }
 
-  // Fallback: if build items pointed only to component wrappers, convert all direct meshes found
   if (panels.length === 0) {
-    const seen = new Set<Mesh3mf>();
+    const seen = new Set<Mesh3DData>();
     for (const mesh of meshesByKey.values()) {
       if (seen.has(mesh)) continue;
       seen.add(mesh);
-      const panel = meshToCadPanel(mesh, undefined, unitScale, idx++);
+      const panel = meshDataToCadPanel(mesh, undefined, unitScale, idx++, '3mf');
       if (panel) panels.push(panel);
     }
   }

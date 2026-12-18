@@ -92,13 +92,32 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
         });
       }
     }
-    return Array.from(map.values()).sort((a, b) => {
-      const aLive = a.feed?.cameraActive ? 1 : 0;
-      const bLive = b.feed?.cameraActive ? 1 : 0;
-      if (aLive !== bLive) return bLive - aLive;
+    const merged = Array.from(map.values());
+    // Always prioritize stations physically connected to the laser machine!
+    const connectedOnly = merged.filter((c) => Boolean(c.station?.connected || c.feed?.machineConnected));
+    const pool = connectedOnly.length > 0 ? connectedOnly : merged;
+    return pool.sort((a, b) => {
+      const aRunning =
+        a.feed?.jobRunning ||
+        a.feed?.jobPaused ||
+        a.station?.machineStatus === 'Run' ||
+        a.station?.machineStatus === 'Hold'
+          ? 1
+          : 0;
+      const bRunning =
+        b.feed?.jobRunning ||
+        b.feed?.jobPaused ||
+        b.station?.machineStatus === 'Run' ||
+        b.station?.machineStatus === 'Hold'
+          ? 1
+          : 0;
+      if (aRunning !== bRunning) return bRunning - aRunning;
       const aConn = a.station?.connected || a.feed?.machineConnected ? 1 : 0;
       const bConn = b.station?.connected || b.feed?.machineConnected ? 1 : 0;
-      return bConn - aConn;
+      if (aConn !== bConn) return bConn - aConn;
+      const aLive = a.feed?.cameraActive ? 1 : 0;
+      const bLive = b.feed?.cameraActive ? 1 : 0;
+      return bLive - aLive;
     });
   }, [liveFeeds, stations]);
 
@@ -366,7 +385,11 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
           <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/75 border border-red-500/40 backdrop-blur-sm text-[10px] font-mono">
             <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
             <span className="font-bold text-red-200">
-              {useCustomMode ? 'CÂMERA IP' : isCloudLive ? 'WEBCAM REMOTA AO VIVO' : 'WEBCAM AO VIVO'}
+              {useCustomMode
+                ? 'CÂMERA IP'
+                : isCloudLive
+                  ? 'CÂMERA DA LASER · AO VIVO'
+                  : 'CÂMERA DA LASER'}
             </span>
             {isSseLive && (
               <span className="inline-flex items-center gap-0.5 text-slate-300 pl-1 border-l border-slate-700">

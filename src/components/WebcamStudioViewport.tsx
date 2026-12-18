@@ -246,14 +246,14 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
   const demoCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [useDemoBed, setUseDemoBed] = useState(false);
-  const [preferLocalInRemoteMode, setPreferLocalInRemoteMode] = useState(false);
   const [detectMessage, setDetectMessage] = useState<string | null>(null);
   const [nudgeStepMm, setNudgeStepMm] = useState<1 | 5>(5);
   const [draggingHandle, setDraggingHandle] = useState<ActivePinHandle | null>(null);
   const [draggingProject, setDraggingProject] = useState(false);
   const [remoteImgTick, setRemoteImgTick] = useState(0);
 
-  const isRemoteMode = Boolean(activeRemoteStation) && !preferLocalInRemoteMode;
+  // ALWAYS show the camera physically connected to the laser machine when bound to a remote laser station
+  const isRemoteMode = Boolean(activeRemoteStation);
   const canControlLaser = machineState.connected || Boolean(activeRemoteStation);
 
   const calibrationTarget: 'sheet' | 'bed' = calibration.calibrationTarget ?? 'sheet';
@@ -267,11 +267,6 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
 
   const bedWidthMm = activeRemoteStation?.bedWidthMm ?? machine?.bedWidthMm ?? sheetConfig.widthMm;
   const bedHeightMm = activeRemoteStation?.bedHeightMm ?? machine?.bedHeightMm ?? sheetConfig.heightMm;
-
-  // Reset local override whenever switching remote stations
-  useEffect(() => {
-    setPreferLocalInRemoteMode(false);
-  }, [activeRemoteStation?.id]);
 
   // Ensure offscreen transformed canvas exists
   useEffect(() => {
@@ -571,7 +566,6 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
     reader.onload = () => {
       if (typeof reader.result === 'string') {
         setUseDemoBed(false);
-        setPreferLocalInRemoteMode(true);
         onUploadBedPhoto(reader.result);
         setDetectMessage('Foto da mesa carregada! Clique em "Auto-Detectar Chapa" ou arraste os pinos.');
       }
@@ -1358,8 +1352,8 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
             )}
             <span className="text-xs font-semibold truncate">
               {isRemoteMode
-                ? `Webcam Remota · ${activeRemoteStation?.stationName}`
-                : 'Tela Dedicada da Webcam · Simulação na Chapa'}
+                ? `Câmera da Máquina Laser · ${activeRemoteStation?.stationName}`
+                : 'Câmera da Máquina Laser · Simulação na Chapa'}
             </span>
             {isRemoteMode ? (
               <span
@@ -1369,7 +1363,7 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
                     : 'bg-amber-500/15 text-amber-200 border-amber-500/40'
                 }`}
               >
-                {remoteLiveFeed?.cameraActive ? 'AO VIVO (REMOTA)' : 'REMOTA EM ESPERA'}
+                {remoteLiveFeed?.cameraActive ? 'AO VIVO · LASER' : 'CÂMERA DA LASER EM ESPERA'}
               </span>
             ) : (
               <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
@@ -1379,20 +1373,6 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {activeRemoteStation && (
-              <button
-                type="button"
-                onClick={() => setPreferLocalInRemoteMode((v) => !v)}
-                className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
-                  preferLocalInRemoteMode
-                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
-                    : 'bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-white'
-                }`}
-                title="Alternar entre webcam do PC remoto e webcam local"
-              >
-                {preferLocalInRemoteMode ? 'Voltar p/ Remota' : 'Câmera Local'}
-              </button>
-            )}
 
             <button
               type="button"
@@ -1506,12 +1486,12 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
                   <>
                     <div>
                       <h3 className="text-sm font-bold text-slate-100">
-                        Webcam Remota · {activeRemoteStation?.stationName}
+                        Câmera da Máquina Laser · {activeRemoteStation?.stationName}
                       </h3>
                       <p className="text-xs text-slate-400 mt-1 leading-relaxed">
                         {remoteLiveFeed?.cameraCommand === 'start'
-                          ? 'Solicitação enviada! Aguardando o computador conectado à laser ativar a câmera e enviar o primeiro quadro...'
-                          : 'Você está conectado remotamente. Clique abaixo para ligar a webcam do computador ligado à laser e visualizar a mesa em tempo real aqui.'}
+                          ? 'Solicitação enviada! Aguardando o computador conectado à máquina laser ativar a câmera e enviar o primeiro quadro...'
+                          : 'Este painel exibe exclusivamente a câmera fisicamente conectada à máquina laser. Clique abaixo para ligar a webcam do computador ligado à laser.'}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center justify-center gap-2 pt-1">

@@ -29,6 +29,7 @@ import {
   LaserPresetMode,
   MachineProfile,
   MaterialPreset,
+  RemoteCutStation,
 } from '../types/cad';
 
 interface FirstCutSetupModalProps {
@@ -39,6 +40,8 @@ interface FirstCutSetupModalProps {
   currentPresetMode: LaserPresetMode;
   jobContext: LaserJobContext;
   initialDetectedHardware: DetectedHardwareInfo | null;
+  remoteTargetStation?: RemoteCutStation | null;
+  onRequestRemoteConnectUsb?: () => void;
   onClose: () => void;
   onConfirm: (result: {
     machine: MachineProfile;
@@ -58,6 +61,8 @@ export const FirstCutSetupModal: React.FC<FirstCutSetupModalProps> = ({
   currentPresetMode,
   jobContext,
   initialDetectedHardware,
+  remoteTargetStation = null,
+  onRequestRemoteConnectUsb,
   onClose,
   onConfirm,
 }) => {
@@ -119,6 +124,22 @@ export const FirstCutSetupModal: React.FC<FirstCutSetupModalProps> = ({
   if (!open) return null;
 
   const handleAutoDetect = async () => {
+    if (remoteTargetStation) {
+      onRequestRemoteConnectUsb?.();
+      setDetected({
+        status: remoteTargetStation.connected ? 'detected' : 'partial',
+        detectedAt: new Date().toISOString(),
+        portLabel: remoteTargetStation.portLabel || `Remoto · ${remoteTargetStation.stationName}`,
+        detectedModelName: remoteTargetStation.machineName,
+        equipmentType: currentMachine.equipmentType ?? 'diode',
+        bedWidthMm: remoteTargetStation.bedWidthMm,
+        bedHeightMm: remoteTargetStation.bedHeightMm,
+        needsWattageConfirmation: false,
+        summary: `Modo remoto ativo (${remoteTargetStation.stationName}): comando de conexão USB padrão enviado diretamente para a máquina remota.`,
+        rawLines: [],
+      });
+      return;
+    }
     setDetecting(true);
     try {
       const info = await grblController.detectConnectedMachine({

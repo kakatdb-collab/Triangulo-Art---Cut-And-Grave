@@ -193,7 +193,7 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
     const f = e.target.files?.[0];
     e.target.value = '';
     if (!f) return;
-    if (f.name.toLowerCase().endsWith('.lac') && onImportLacFile) {
+    if (!f.name.toLowerCase().endsWith('.json') && onImportLacFile) {
       const buf = await f.arrayBuffer();
       await onImportLacFile(buf, f.name);
       onClose();
@@ -565,7 +565,7 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
                 <input
                   ref={jsonFileRef}
                   type="file"
-                  accept=".json,.lac"
+                  accept=".svg,.dxf,.lbrn,.lbrn2,.xcs,.pdf,.ai,.eps,.3mf,.stl,.obj,.lac,.gcode,.nc,.gc,.tap,.zip,.json"
                   onChange={(e) => void handleJsonUpload(e)}
                   className="hidden"
                 />
@@ -575,7 +575,7 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
                   className="px-3 py-2 rounded-md border border-hairline text-muted hover:text-[var(--text-primary)] flex items-center gap-1.5 ml-auto"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  Abrir .LAC / .JSON
+                  Abrir Projeto Externo
                 </button>
               </div>
 

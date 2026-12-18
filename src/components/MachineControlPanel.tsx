@@ -81,6 +81,21 @@ interface MachineControlPanelProps {
   sheetConfig: SheetConfig;
   onSelectMachine: (machine: MachineProfile) => void;
   machineState: GrblMachineState;
+  remoteTargetStation?: RemoteCutStation | null;
+  onConnectUsb?: (forcePicker?: boolean, autoHome?: boolean) => Promise<{ ok: boolean; error?: string }>;
+  onConnectVirtual?: () => void;
+  onDisconnect?: () => Promise<void>;
+  onHome?: () => Promise<void>;
+  onJog?: (axis: 'X' | 'Y' | 'Z', distanceMm: number, feedMmMin?: number) => Promise<void>;
+  onSetWorkOrigin?: () => Promise<void>;
+  onGoToOrigin?: () => Promise<void>;
+  onSendCommand?: (command: string) => Promise<void>;
+  onRunMacro?: (macroName: string, macroGcode: string) => Promise<void>;
+  onPauseJob?: () => Promise<void>;
+  onResumeJob?: () => Promise<void>;
+  onEmergencyStop?: () => Promise<void>;
+  onAdjustFeedOverride?: (deltaPct: number) => Promise<void>;
+  onAdjustPowerOverride?: (deltaPct: number) => Promise<void>;
   consoleLogs: ConsoleLogEntry[];
   gcodeProgram: GCodeProgram;
   startFrom: StartFromMode;
@@ -138,6 +153,21 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   sheetConfig,
   onSelectMachine,
   machineState,
+  remoteTargetStation = null,
+  onConnectUsb,
+  onConnectVirtual,
+  onDisconnect,
+  onHome,
+  onJog,
+  onSetWorkOrigin,
+  onGoToOrigin,
+  onSendCommand,
+  onRunMacro,
+  onPauseJob,
+  onResumeJob,
+  onEmergencyStop,
+  onAdjustFeedOverride,
+  onAdjustPowerOverride,
   consoleLogs,
   gcodeProgram,
   startFrom,
@@ -173,6 +203,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   onRunFrame,
   onStopFrame,
 }) => {
+  const isRemoteMode = Boolean(remoteTargetStation);
   const [jogStep, setJogStep] = useState(10);
   const [connectingUsb, setConnectingUsb] = useState(false);
   const [autoHomeOnConnect, setAutoHomeOnConnect] = useState(true);
@@ -246,11 +277,112 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
     }
   };
 
+  const execSendCommand = async (cmd: string) => {
+    if (onSendCommand) {
+      await onSendCommand(cmd);
+    } else {
+      await grblController.sendCommand(cmd);
+    }
+  };
+
+  const execHome = async () => {
+    if (onHome) {
+      await onHome();
+    } else {
+      await grblController.home();
+    }
+  };
+
+  const execJog = async (axis: 'X' | 'Y' | 'Z', deltaMm: number, feedMmMin?: number) => {
+    if (onJog) {
+      await onJog(axis, deltaMm, feedMmMin);
+    } else {
+      await grblController.jog(axis, deltaMm, feedMmMin);
+    }
+  };
+
+  const execSetWorkOrigin = async () => {
+    if (onSetWorkOrigin) {
+      await onSetWorkOrigin();
+    } else {
+      await grblController.setWorkOrigin();
+    }
+  };
+
+  const execGoToOrigin = async () => {
+    if (onGoToOrigin) {
+      await onGoToOrigin();
+    } else {
+      await grblController.goToOrigin();
+    }
+  };
+
+  const execDisconnect = async () => {
+    if (onDisconnect) {
+      await onDisconnect();
+    } else {
+      await grblController.disconnect();
+    }
+  };
+
+  const execConnectVirtual = () => {
+    setConnectError(null);
+    if (onConnectVirtual) {
+      onConnectVirtual();
+    } else {
+      grblController.connectVirtual(machine);
+    }
+  };
+
+  const execPauseOrResume = async () => {
+    if (machineState.jobPaused) {
+      if (onResumeJob) {
+        await onResumeJob();
+      } else {
+        await grblController.resumeJob();
+      }
+    } else {
+      if (onPauseJob) {
+        await onPauseJob();
+      } else {
+        await grblController.pauseJob();
+      }
+    }
+  };
+
+  const execEmergencyStop = async () => {
+    if (onEmergencyStop) {
+      await onEmergencyStop();
+    } else {
+      await grblController.emergencyStop();
+    }
+  };
+
+  const execFeedOverride = async (deltaPct: number) => {
+    if (onAdjustFeedOverride) {
+      await onAdjustFeedOverride(deltaPct);
+    } else {
+      await grblController.adjustFeedOverride(deltaPct);
+    }
+  };
+
+  const execPowerOverride = async (deltaPct: number) => {
+    if (onAdjustPowerOverride) {
+      await onAdjustPowerOverride(deltaPct);
+    } else {
+      await grblController.adjustPowerOverride(deltaPct);
+    }
+  };
+
   const handleExecuteMacro = async (macro: GrblMacro) => {
     if (!machineState.connected || machineState.jobRunning) return;
     setRunningMacroId(macro.id);
     try {
-      await grblController.runMacroLines(macro.name, macro.gcode);
+      if (onRunMacro) {
+        await onRunMacro(macro.name, macro.gcode);
+      } else {
+        await grblController.runMacroLines(macro.name, macro.gcode);
+      }
     } finally {
       setRunningMacroId(null);
     }
@@ -260,10 +392,12 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
     setConnectError(null);
     setConnectingUsb(true);
     try {
-      const res = await grblController.connectWebSerialAuto(machine, {
-        forcePicker,
-        autoHome: autoHomeOnConnect,
-      });
+      const res = onConnectUsb
+        ? await onConnectUsb(forcePicker, autoHomeOnConnect)
+        : await grblController.connectWebSerialAuto(machine, {
+            forcePicker,
+            autoHome: autoHomeOnConnect,
+          });
       if (!res.ok && res.error) {
         setConnectError(res.error);
       }
@@ -275,7 +409,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   const handleSendManual = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cmdInput.trim()) return;
-    await grblController.sendCommand(cmdInput);
+    await execSendCommand(cmdInput);
     setCmdInput('');
   };
 
@@ -374,6 +508,21 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
 
       {/* Connection Controls (Auto USB Web Serial + Handshake + Auto-Home + Virtual GRBL) */}
       <div className="space-y-2">
+        {isRemoteMode && remoteTargetStation && (
+          <div className="p-2.5 rounded-lg border border-cyan-400/50 bg-cyan-500/10 space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-cyan-200">
+              <span className="flex items-center gap-1.5 truncate">
+                <Radio className="w-3.5 h-3.5 text-cyan-400 animate-pulse shrink-0" />
+                Comandando Remoto: {remoteTargetStation.stationName}
+              </span>
+            </div>
+            <p className="text-[10px] text-cyan-100/80 leading-snug">
+              Conexão USB, Home, Jog, Foco, Framing, Console e Corte serão executados na máquina remota (porta USB
+              padrão de lá). Saia do modo remoto no topo para voltar a comandar este PC.
+            </p>
+          </div>
+        )}
+
         {!machineState.connected ? (
           <div className="space-y-1.5">
             <div className="grid grid-cols-2 gap-1.5">
@@ -382,22 +531,27 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                 disabled={connectingUsb}
                 onClick={() => void handleConnectUsb(false)}
                 className="py-2 px-2.5 rounded-md btn-accent font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
-                title="Autodetecta porta serial, executa handshake GRBL ($I, $100, $101, $110, $130, $131), faz Auto-Home e alinha a chapa em (0,0)"
+                title={
+                  isRemoteMode
+                    ? `Conectar automaticamente na porta USB padrão do PC remoto "${remoteTargetStation?.stationName}"`
+                    : 'Autodetecta porta serial, executa handshake GRBL ($I, $100, $101, $110, $130, $131), faz Auto-Home e alinha a chapa em (0,0)'
+                }
               >
                 <Plug className="w-3.5 h-3.5" />
-                {connectingUsb ? 'Handshake + Home...' : 'Conectar USB'}
+                {connectingUsb
+                  ? 'Conectando...'
+                  : isRemoteMode
+                    ? 'USB Remoto'
+                    : 'Conectar USB'}
               </button>
               <button
                 type="button"
                 disabled={connectingUsb}
-                onClick={() => {
-                  setConnectError(null);
-                  grblController.connectVirtual(machine);
-                }}
+                onClick={execConnectVirtual}
                 className="py-2 px-2.5 rounded-md border border-hairline hover:border-[var(--accent)] font-medium flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50"
               >
                 <Power className="w-3.5 h-3.5" />
-                GRBL Virtual
+                {isRemoteMode ? 'Virtual Remoto' : 'GRBL Virtual'}
               </button>
             </div>
             <div className="flex items-center justify-between gap-2 px-1">
@@ -410,27 +564,43 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                 />
                 <span>Auto-Home ($H) e alinhar chapa em (0,0)</span>
               </label>
-              <button
-                type="button"
-                disabled={connectingUsb}
-                onClick={() => void handleConnectUsb(true)}
-                className="text-[10px] text-muted hover:text-[var(--accent)] underline underline-offset-2 shrink-0"
-                title="Selecionar manualmente outra porta serial USB"
-              >
-                Trocar porta
-              </button>
+              {!isRemoteMode && (
+                <button
+                  type="button"
+                  disabled={connectingUsb}
+                  onClick={() => void handleConnectUsb(true)}
+                  className="text-[10px] text-muted hover:text-[var(--accent)] underline underline-offset-2 shrink-0"
+                  title="Selecionar manualmente outra porta serial USB"
+                >
+                  Trocar porta
+                </button>
+              )}
             </div>
           </div>
         ) : (
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between p-2 rounded-md border border-emerald-500/40 bg-emerald-500/10">
-              <span className="font-mono text-[11px] text-emerald-200 truncate flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+            <div
+              className={`flex items-center justify-between p-2 rounded-md border ${
+                isRemoteMode
+                  ? 'border-cyan-400/50 bg-cyan-500/10'
+                  : 'border-emerald-500/40 bg-emerald-500/10'
+              }`}
+            >
+              <span
+                className={`font-mono text-[11px] truncate flex items-center gap-1.5 ${
+                  isRemoteMode ? 'text-cyan-200' : 'text-emerald-200'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    isRemoteMode ? 'bg-cyan-400' : 'bg-emerald-400'
+                  }`}
+                />
                 {machineState.portLabel}
               </span>
               <button
                 type="button"
-                onClick={() => void grblController.disconnect()}
+                onClick={() => void execDisconnect()}
                 className="px-2 py-1 rounded text-[11px] text-[var(--danger)] hover:bg-red-500/10 flex items-center gap-1 whitespace-nowrap"
               >
                 <Unplug className="w-3 h-3" /> Desconectar
@@ -451,7 +621,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                   $30={machineState.sMax} · $32={machineState.laserModeEnabled ? 1 : 0}
                 </span>
               </div>
-              {machineState.hardwareProfile && (
+              {machineState.hardwareProfile && !isRemoteMode && (
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[9.5px] text-subtle">
                   {machineState.hardwareProfile.firmwareName && (
                     <span className="text-cyan-300">$I {machineState.hardwareProfile.firmwareName}</span>
@@ -471,7 +641,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                 <button
                   type="button"
                   disabled={machineState.jobRunning}
-                  onClick={() => void grblController.home()}
+                  onClick={() => void execHome()}
                   className={`flex-1 py-1.5 px-2 rounded font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 ${
                     machineState.status === 'Alarm' || !machineState.homed
                       ? 'bg-amber-500/20 border border-amber-400/60 text-amber-200 hover:bg-amber-500/30'
@@ -484,7 +654,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                 {machineState.status === 'Alarm' && (
                   <button
                     type="button"
-                    onClick={() => void grblController.sendCommand('$X')}
+                    onClick={() => void execSendCommand('$X')}
                     className="py-1.5 px-2 rounded border border-red-400/50 bg-red-500/15 text-red-200 font-mono text-[10px] hover:bg-red-500/25"
                     title="Destravar alarme GRBL ($X)"
                   >
@@ -505,7 +675,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
         {machineState.connected && !machineState.laserModeEnabled && (
           <button
             type="button"
-            onClick={() => void grblController.sendCommand('$32=1')}
+            onClick={() => void execSendCommand('$32=1')}
             className="w-full py-1.5 px-2.5 rounded-md border border-[var(--warning)] text-[var(--warning)] font-medium text-[11px]"
           >
             $32=0 detectado (Modo CNC) — Clique para ativar Modo Laser ($32=1)
@@ -561,7 +731,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           <button
             type="button"
             disabled={!machineState.connected}
-            onClick={() => void grblController.home()}
+            onClick={() => void execHome()}
             className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
             title="Homing ($H)"
           >
@@ -570,7 +740,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           <button
             type="button"
             disabled={!machineState.connected}
-            onClick={() => void grblController.jog('Y', jogStep)}
+            onClick={() => void execJog('Y', jogStep)}
             className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
             title={`Y +${jogStep} mm`}
           >
@@ -579,7 +749,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           <button
             type="button"
             disabled={!machineState.connected}
-            onClick={() => void grblController.setWorkOrigin()}
+            onClick={() => void execSetWorkOrigin()}
             className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center font-mono text-[10px] disabled:opacity-40"
             title="Definir Origem (G92 X0 Y0 Z0)"
           >
@@ -588,7 +758,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           <button
             type="button"
             disabled={!machineState.connected || machine.zTravelMm === 0}
-            onClick={() => void grblController.jog('Z', Math.min(10, jogStep), 600)}
+            onClick={() => void execJog('Z', Math.min(10, jogStep), 600)}
             className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] font-mono text-[10px] disabled:opacity-40"
             title="Subir eixo Z"
           >
@@ -598,7 +768,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           <button
             type="button"
             disabled={!machineState.connected}
-            onClick={() => void grblController.jog('X', -jogStep)}
+            onClick={() => void execJog('X', -jogStep)}
             className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
             title={`X -${jogStep} mm`}
           >
@@ -607,7 +777,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           <button
             type="button"
             disabled={!machineState.connected}
-            onClick={() => void grblController.goToOrigin()}
+            onClick={() => void execGoToOrigin()}
             className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
             title="Ir para Origem (X0 Y0)"
           >
@@ -616,7 +786,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           <button
             type="button"
             disabled={!machineState.connected}
-            onClick={() => void grblController.jog('X', jogStep)}
+            onClick={() => void execJog('X', jogStep)}
             className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
             title={`X +${jogStep} mm`}
           >
@@ -625,7 +795,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           <button
             type="button"
             disabled={!machineState.connected || machine.zTravelMm === 0}
-            onClick={() => void grblController.jog('Z', -Math.min(10, jogStep), 600)}
+            onClick={() => void execJog('Z', -Math.min(10, jogStep), 600)}
             className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] font-mono text-[10px] disabled:opacity-40"
             title="Descer eixo Z"
           >
@@ -636,7 +806,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           <button
             type="button"
             disabled={!machineState.connected}
-            onClick={() => void grblController.jog('Y', -jogStep)}
+            onClick={() => void execJog('Y', -jogStep)}
             className="p-2 rounded border border-hairline surface-elevated hover:border-[var(--accent)] flex items-center justify-center disabled:opacity-40"
             title={`Y -${jogStep} mm`}
           >
@@ -1020,15 +1190,15 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
               <Play className="w-4 h-4" />
               {lintBlocked
                 ? 'Bloqueado pelo Linter (Fora dos Limites)'
-                : `Iniciar Corte (${gcodeProgram.lines.length} linhas)`}
+                : isRemoteMode
+                  ? `Iniciar Corte Remoto (${gcodeProgram.lines.length} linhas)`
+                  : `Iniciar Corte (${gcodeProgram.lines.length} linhas)`}
             </button>
           ) : (
             <>
               <button
                 type="button"
-                onClick={() =>
-                  void (machineState.jobPaused ? grblController.resumeJob() : grblController.pauseJob())
-                }
+                onClick={() => void execPauseOrResume()}
                 className="py-2 px-3 rounded-md border border-[var(--warning)] text-[var(--warning)] font-medium flex items-center justify-center gap-1.5"
               >
                 {machineState.jobPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
@@ -1036,7 +1206,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => void grblController.emergencyStop()}
+                onClick={() => void execEmergencyStop()}
                 className="py-2 px-3 rounded-md bg-[#dc2626] text-white font-semibold flex items-center justify-center gap-1.5"
               >
                 <AlertOctagon className="w-3.5 h-3.5" />
@@ -1072,14 +1242,14 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                 <div className="flex gap-1">
                   <button
                     type="button"
-                    onClick={() => void grblController.adjustFeedOverride(-10)}
+                    onClick={() => void execFeedOverride(-10)}
                     className="px-1.5 rounded surface-elevated"
                   >
                     -
                   </button>
                   <button
                     type="button"
-                    onClick={() => void grblController.adjustFeedOverride(10)}
+                    onClick={() => void execFeedOverride(10)}
                     className="px-1.5 rounded surface-elevated"
                   >
                     +
@@ -1091,14 +1261,14 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                 <div className="flex gap-1">
                   <button
                     type="button"
-                    onClick={() => void grblController.adjustPowerOverride(-10)}
+                    onClick={() => void execPowerOverride(-10)}
                     className="px-1.5 rounded surface-elevated"
                   >
                     -
                   </button>
                   <button
                     type="button"
-                    onClick={() => void grblController.adjustPowerOverride(10)}
+                    onClick={() => void execPowerOverride(10)}
                     className="px-1.5 rounded surface-elevated"
                   >
                     +
@@ -1500,7 +1670,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             <button
               type="button"
               disabled={!machineState.connected}
-              onClick={() => void grblController.sendCommand('$X')}
+              onClick={() => void execSendCommand('$X')}
               className="hover:text-[var(--accent)] disabled:opacity-40"
             >
               $X
@@ -1508,7 +1678,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             <button
               type="button"
               disabled={!machineState.connected}
-              onClick={() => void grblController.sendCommand('$32=1')}
+              onClick={() => void execSendCommand('$32=1')}
               className="hover:text-[var(--accent)] disabled:opacity-40"
             >
               $32=1
@@ -1568,6 +1738,8 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
         open={eepromModalOpen}
         connected={machineState.connected}
         machine={machine}
+        remoteStationName={remoteTargetStation?.stationName ?? null}
+        onSendCommand={onSendCommand}
         onClose={() => setEepromModalOpen(false)}
       />
     </div>

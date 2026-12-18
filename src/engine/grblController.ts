@@ -574,7 +574,7 @@ export class GrblController {
    */
   public async connectWebSerialAuto(
     machine: MachineProfile,
-    options?: { forcePicker?: boolean; autoHome?: boolean }
+    options?: { forcePicker?: boolean; autoHome?: boolean; silentOnly?: boolean }
   ): Promise<{ ok: boolean; syncInfo?: GrblHardwareSyncInfo; error?: string }> {
     const nav = navigator as NavigatorWithSerial;
     if (!nav.serial) {
@@ -605,6 +605,13 @@ export class GrblController {
           }
           this.pushLog('sys', 'Nenhuma porta previamente autorizada respondeu — selecione a porta USB da gravadora.');
         }
+      }
+
+      if (options?.silentOnly) {
+        const msg =
+          'Nenhuma porta USB padrão previamente autorizada respondeu neste PC. Clique em "Conectar USB" 1 vez no computador da máquina para autorizar a porta padrão (ou use GRBL Virtual).';
+        this.pushLog('err', msg);
+        return { ok: false, error: msg };
       }
 
       // Step 2: First-time browser permission (filtered to known GRBL USB chips, fallback to all serial ports)

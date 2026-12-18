@@ -9,8 +9,10 @@ import {
   CheckCircle2,
   Clock,
   Cpu,
+  Flame,
   Gauge,
   Laptop,
+  Layers,
   LogIn,
   LogOut,
   Pause,
@@ -18,11 +20,13 @@ import {
   Share,
   Smartphone,
   Square,
+  Timer,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import {
+  LiveCutSheetSummary,
   RemoteCameraCommand,
   RemoteCutJob,
   RemoteCutStation,
@@ -31,6 +35,7 @@ import {
   RemoteMonitorSession,
 } from '../types/cad';
 import {
+  parseLiveCutMetaFromGcode,
   sendRemoteCameraCommand,
   sendRemoteJobControlCommand,
   signInWithEmail,
@@ -48,6 +53,8 @@ import {
   isSoundMuted,
   playJobAlarmSound,
   playJobCompletedSound,
+  requestPushNotificationPermission,
+  sendCutPushNotification,
   setSoundMuted,
   unlockAudioEngine,
 } from '../engine/soundAlerts';
@@ -111,9 +118,61 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   } | null>(null);
   const [cmdBusyId, setCmdBusyId] = useState<string | null>(null);
 
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
   const prevJobStatusesRef = useRef<Map<string, RemoteJobStatus>>(new Map());
+  const prevFeedRunningRef = useRef<Map<string, boolean>>(new Map());
+  const notifiedEventsRef = useRef<Set<string>>(new Set());
   const initialJobsLoadedRef = useRef(false);
+  const initialFeedsLoadedRef = useRef(false);
   const { isInstalled, isIOS, canInstallNatively, promptInstall } = usePWAInstall();
+
+  const triggerMobileCompletionAlert = (opts: {
+    eventKey: string;
+    jobName: string;
+    stationName: string;
+    sheetNumber?: number;
+    outcome: 'completed' | 'failed' | 'cancelled';
+    errorMessage?: string;
+  }) => {
+    if (notifiedEventsRef.current.has(opts.eventKey)) return;
+    notifiedEventsRef.current.add(opts.eventKey);
+
+    const sheetSuffix = typeof opts.sheetNumber === 'number' ? ` (Chapa ${opts.sheetNumber})` : '';
+    if (opts.outcome === 'completed') {
+      playJobCompletedSound();
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        navigator.vibrate?.([220, 100, 220, 100, 320]);
+      }
+      setCompletionBanner({
+        jobName: `${opts.jobName}${sheetSuffix}`,
+        stationName: opts.stationName,
+        outcome: 'completed',
+      });
+      void sendCutPushNotification({
+        title: 'Corte Finalizado · Cut And Grave',
+        body: `"${opts.jobName}"${sheetSuffix} terminou na estação ${opts.stationName} (100%).`,
+        tag: opts.eventKey,
+      });
+    } else {
+      playJobAlarmSound();
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        navigator.vibrate?.([350, 150, 350]);
+      }
+      setCompletionBanner({
+        jobName: `${opts.jobName}${sheetSuffix}`,
+        stationName: opts.stationName,
+        outcome: opts.outcome,
+      });
+      void sendCutPushNotification({
+        title: opts.outcome === 'failed' ? 'Alerta de Corte · Cut And Grave' : 'Corte Cancelado',
+        body: `"${opts.jobName}"${sheetSuffix} em ${opts.stationName}: ${
+          opts.errorMessage || (opts.outcome === 'failed' ? 'Interrompido por alarme' : 'Cancelado')
+        }`,
+        tag: opts.eventKey,
+      });
+    }
+  };
 
   useEffect(() => {
     return subscribeAuth((u) => {
@@ -129,13 +188,54 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       setMonitorSessions([]);
       setLiveFeeds([]);
       prevJobStatusesRef.current.clear();
+      prevFeedRunningRef.current.clear();
+      notifiedEventsRef.current.clear();
       initialJobsLoadedRef.current = false;
+      initialFeedsLoadedRef.current = false;
       return;
     }
 
     const unsubStations = subscribeMyRemoteStations(user.uid, setStations);
     const unsubMonitors = subscribeMyActiveMonitorSessions(user.uid, setMonitorSessions);
-    const unsubLiveFeeds = subscribeMyRemoteLiveFeeds(user.uid, setLiveFeeds);
+    const unsubLiveFeeds = subscribeMyRemoteLiveFeeds(user.uid, (nextFeeds) => {
+      setLiveFeeds(nextFeeds);
+      if (!initialFeedsLoadedRef.current) {
+        for (const f of nextFeeds) {
+          prevFeedRunningRef.current.set(f.stationId, Boolean(f.jobRunning));
+          const meta = parseLiveCutMetaFromGcode(f.simGcodeCompact);
+          if (meta?.completedEventId) {
+            notifiedEventsRef.current.add(meta.completedEventId);
+          }
+        }
+        initialFeedsLoadedRef.current = true;
+        return;
+      }
+
+      // Detect completion of ANY cut (even locally started USB cuts on the laser PC!)
+      for (const f of nextFeeds) {
+        const wasRunning = prevFeedRunningRef.current.get(f.stationId) ?? false;
+        prevFeedRunningRef.current.set(f.stationId, Boolean(f.jobRunning));
+        const meta = parseLiveCutMetaFromGcode(f.simGcodeCompact);
+
+        if (meta?.completedEventId && !notifiedEventsRef.current.has(meta.completedEventId)) {
+          triggerMobileCompletionAlert({
+            eventKey: meta.completedEventId,
+            jobName: meta.completedProjectName || f.projectName || 'Projeto Laser',
+            stationName: f.stationName,
+            sheetNumber: (meta.completedSheetIndex ?? meta.sheetIndex ?? 0) + 1,
+            outcome: meta.completedOutcome ?? 'completed',
+          });
+        } else if (wasRunning && !f.jobRunning && !f.jobPaused && f.progressPct >= 98) {
+          triggerMobileCompletionAlert({
+            eventKey: `feed_done_${f.stationId}_${f.updatedAt}`,
+            jobName: f.projectName || 'Projeto Laser',
+            stationName: f.stationName,
+            sheetNumber: meta ? meta.sheetIndex + 1 : undefined,
+            outcome: 'completed',
+          });
+        }
+      }
+    });
     const unsubJobs = subscribeMyRemoteJobs(user.uid, (nextJobs) => {
       setJobs(nextJobs);
 
@@ -152,53 +252,14 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
         prevJobStatusesRef.current.set(j.id, j.status);
 
         const wasActive = prev === 'queued' || prev === 'running' || prev === 'paused';
-        if (wasActive && j.status === 'completed') {
-          playJobCompletedSound();
-          if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-            navigator.vibrate?.([220, 100, 220, 100, 320]);
-          }
-          setCompletionBanner({
-            jobName: j.projectName,
-            stationName: j.targetStationName,
-            outcome: 'completed',
-          });
-          if ('Notification' in window && Notification.permission === 'granted') {
-            try {
-              new Notification('Corte Finalizado · Cut And Grave', {
-                body: `"${j.projectName}" terminou na estação ${j.targetStationName} (100%).`,
-                icon: '/pwa-192x192.png',
-                tag: `cut-done-${j.id}`,
-              });
-            } catch {
-              // ignore iOS notification fallback error
-            }
-          }
-        } else if (wasActive && (j.status === 'failed' || j.status === 'cancelled')) {
-          playJobAlarmSound();
-          if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-            navigator.vibrate?.([350, 150, 350]);
-          }
-          setCompletionBanner({
+        if (wasActive && (j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled')) {
+          triggerMobileCompletionAlert({
+            eventKey: `rjob_${j.id}_${j.status}`,
             jobName: j.projectName,
             stationName: j.targetStationName,
             outcome: j.status,
+            errorMessage: j.errorMessage,
           });
-          if ('Notification' in window && Notification.permission === 'granted') {
-            try {
-              new Notification(
-                j.status === 'failed' ? 'Alerta de Corte · Cut And Grave' : 'Corte Cancelado',
-                {
-                  body: `"${j.projectName}" em ${j.targetStationName}: ${
-                    j.errorMessage || (j.status === 'failed' ? 'Interrompido por alarme' : 'Cancelado')
-                  }`,
-                  icon: '/pwa-192x192.png',
-                  tag: `cut-alert-${j.id}`,
-                }
-              );
-            } catch {
-              // ignore
-            }
-          }
         }
       }
     });
@@ -233,12 +294,19 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     );
   }, [liveFeeds]);
 
+  const primaryLiveCutMeta = useMemo(
+    () => parseLiveCutMetaFromGcode(primaryLiveFeed?.simGcodeCompact),
+    [primaryLiveFeed?.simGcodeCompact]
+  );
+
   // Synthesize a live simulation job from Host PC's live feed (covers local USB cuts + open projects!)
   const liveFeedSimJob = useMemo<RemoteCutJob | null>(() => {
     if (!primaryLiveFeed || !primaryLiveFeed.simGcodeCompact) return null;
     const lineCount = Math.max(
       1,
-      primaryLiveFeed.jobLineTotal || primaryLiveFeed.simGcodeCompact.split(/\r?\n/).length
+      primaryLiveFeed.jobLineTotal ||
+        primaryLiveCutMeta?.execLineTotal ||
+        primaryLiveFeed.simGcodeCompact.split(/\r?\n/).length
     );
     const status: RemoteJobStatus = primaryLiveFeed.jobPaused
       ? 'paused'
@@ -258,21 +326,34 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       totalLines: lineCount,
       currentLine: primaryLiveFeed.jobRunning || primaryLiveFeed.jobPaused ? primaryLiveFeed.jobLineCurrent : lineCount,
       progressPct: primaryLiveFeed.jobRunning || primaryLiveFeed.jobPaused ? primaryLiveFeed.progressPct : 100,
-      estimatedSeconds: 0,
+      estimatedSeconds: primaryLiveCutMeta?.estimatedSeconds ?? 0,
       status,
       controlCommand: 'none',
       createdAt: primaryLiveFeed.createdAt,
       updatedAt: primaryLiveFeed.updatedAt,
     };
-  }, [primaryLiveFeed]);
+  }, [primaryLiveFeed, primaryLiveCutMeta]);
 
   const effectiveLiveCutJob = useMemo(() => {
-    if (heroJob) return heroJob;
+    if (heroJob) {
+      // Prefer real-time Host liveFeed progress/line counts when newer than throttled remoteJob!
+      const feedMatch = liveFeeds.find((f) => f.stationId === heroJob.targetStationId);
+      if (feedMatch && (feedMatch.jobRunning || feedMatch.jobPaused)) {
+        return {
+          ...heroJob,
+          currentLine: Math.max(heroJob.currentLine, feedMatch.jobLineCurrent),
+          totalLines: feedMatch.jobLineTotal || heroJob.totalLines,
+          progressPct: Math.max(heroJob.progressPct, feedMatch.progressPct),
+          gcodeText: feedMatch.simGcodeCompact || heroJob.gcodeText,
+        };
+      }
+      return heroJob;
+    }
     if (liveFeedSimJob && (liveFeedSimJob.status === 'running' || liveFeedSimJob.status === 'paused')) {
       return liveFeedSimJob;
     }
     return null;
-  }, [heroJob, liveFeedSimJob]);
+  }, [heroJob, liveFeedSimJob, liveFeeds]);
 
   const simJob = useMemo(() => {
     if (effectiveLiveCutJob) return effectiveLiveCutJob;
@@ -282,6 +363,11 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     }
     return liveFeedSimJob ?? recentJobs[0] ?? null;
   }, [effectiveLiveCutJob, previewJobId, recentJobs, liveFeedSimJob]);
+
+  const simLiveMeta = useMemo(() => {
+    const fromSim = parseLiveCutMetaFromGcode(simJob?.gcodeText);
+    return fromSim ?? primaryLiveCutMeta;
+  }, [simJob?.gcodeText, primaryLiveCutMeta]);
 
   const simLiveTelemetry = useMemo(() => {
     if (!simJob) return null;
@@ -296,6 +382,14 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     };
   }, [simJob, liveFeeds, primaryLiveFeed]);
 
+  // 1-second live timer while a cut is running so elapsed/remaining times tick smoothly on iPhone
+  useEffect(() => {
+    if (!effectiveLiveCutJob || effectiveLiveCutJob.status !== 'running') return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [effectiveLiveCutJob?.id, effectiveLiveCutJob?.status]);
+
   const hasAnyLiveWebcam =
     liveFeeds.some((f) => f.cameraActive) || monitorSessions.length > 0;
 
@@ -308,13 +402,14 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     setAlertsArmed(true);
     playJobCompletedSound();
 
-    if ('Notification' in window && Notification.permission !== 'granted') {
-      try {
-        const perm = await Notification.requestPermission();
-        setNotifPerm(perm);
-      } catch {
-        // ignore
-      }
+    const perm = await requestPushNotificationPermission();
+    setNotifPerm(perm);
+    if (perm === 'granted') {
+      void sendCutPushNotification({
+        title: 'Alertas Ativados · Cut And Grave',
+        body: 'Você receberá notificação Push e sinal sonoro assim que o corte finalizar.',
+        tag: 'iphone-push-armed',
+      });
     }
   };
 
@@ -383,17 +478,61 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     void sendRemoteCameraCommand(stationId, command, fallbackMeta);
   };
 
-  // SVG circular gauge geometry
+  // SVG circular gauge & real-time elapsed / estimated / remaining calculations
   const gaugeRadius = 64;
   const gaugeCirc = 2 * Math.PI * gaugeRadius;
   const gaugePct = effectiveLiveCutJob
     ? Math.max(0, Math.min(100, effectiveLiveCutJob.progressPct))
     : 0;
   const gaugeOffset = gaugeCirc - (gaugePct / 100) * gaugeCirc;
-  const remainingSec =
-    effectiveLiveCutJob && effectiveLiveCutJob.estimatedSeconds > 0
-      ? Math.max(0, Math.round(effectiveLiveCutJob.estimatedSeconds * (1 - gaugePct / 100)))
-      : 0;
+
+  const estimatedTotalSec = Math.max(
+    0,
+    simLiveMeta?.estimatedSeconds ?? effectiveLiveCutJob?.estimatedSeconds ?? 0
+  );
+  const elapsedSec = useMemo(() => {
+    if (!effectiveLiveCutJob) return 0;
+    if (simLiveMeta?.startedAtMs) {
+      return Math.max(
+        simLiveMeta.elapsedSeconds ?? 0,
+        Math.floor((nowMs - simLiveMeta.startedAtMs) / 1000)
+      );
+    }
+    const createdMs = Date.parse(effectiveLiveCutJob.createdAt || '');
+    if (Number.isFinite(createdMs) && effectiveLiveCutJob.status === 'running') {
+      return Math.max(0, Math.floor((nowMs - createdMs) / 1000));
+    }
+    return simLiveMeta?.elapsedSeconds ?? 0;
+  }, [effectiveLiveCutJob, simLiveMeta?.startedAtMs, simLiveMeta?.elapsedSeconds, nowMs]);
+
+  const remainingSec = useMemo(() => {
+    if (!effectiveLiveCutJob) return 0;
+    if (gaugePct >= 5 && elapsedSec >= 4) {
+      const paceTotal = Math.round(elapsedSec / (gaugePct / 100));
+      const blended =
+        estimatedTotalSec > 0 ? Math.round(paceTotal * 0.65 + estimatedTotalSec * 0.35) : paceTotal;
+      return Math.max(0, blended - elapsedSec);
+    }
+    if (estimatedTotalSec > 0) {
+      return Math.max(0, Math.round(estimatedTotalSec * (1 - gaugePct / 100)));
+    }
+    return 0;
+  }, [effectiveLiveCutJob, gaugePct, elapsedSec, estimatedTotalSec]);
+
+  const projectSheets: LiveCutSheetSummary[] = useMemo(() => {
+    if (simLiveMeta?.sheets && simLiveMeta.sheets.length > 0) {
+      return simLiveMeta.sheets.map((sh) => ({
+        ...sh,
+        progressPct:
+          effectiveLiveCutJob && sh.index === simLiveMeta.sheetIndex
+            ? Math.round(gaugePct)
+            : sh.status === 'done'
+              ? 100
+              : sh.progressPct ?? 0,
+      }));
+    }
+    return [];
+  }, [simLiveMeta, effectiveLiveCutJob, gaugePct]);
 
   return (
     <div
@@ -714,8 +853,12 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
               {heroView === 'sim' && (
                 simJob ? (
                   <div className="space-y-3">
-                    <IphoneLiveCutSim job={simJob} liveTelemetry={simLiveTelemetry} />
-                    <div className="text-center space-y-0.5">
+                    <IphoneLiveCutSim
+                      job={simJob}
+                      liveTelemetry={simLiveTelemetry}
+                      liveCutMeta={simLiveMeta}
+                    />
+                    <div className="text-center space-y-1">
                       <div className="font-display font-bold text-sm text-white truncate">
                         {simJob.projectName}
                       </div>
@@ -729,13 +872,39 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                           </span>
                         )}
                       </div>
-                      {effectiveLiveCutJob && remainingSec > 0 && effectiveLiveCutJob.status === 'running' && (
-                        <div className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-300 pt-0.5">
-                          <Clock className="w-3.5 h-3.5" />
-                          Restante aprox.: {formatDuration(remainingSec)}
-                        </div>
-                      )}
                     </div>
+
+                    {/* Live Time & Progress Telemetry Grid (Elapsed, Estimated Total, Remaining) */}
+                    {effectiveLiveCutJob && (
+                      <div className="grid grid-cols-3 gap-2 pt-1">
+                        <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2.5 py-2 text-center">
+                          <div className="text-[9px] uppercase tracking-wider text-slate-400 flex items-center justify-center gap-1">
+                            <Clock className="w-3 h-3 text-cyan-400" />
+                            Decorrido
+                          </div>
+                          <div className="font-mono font-bold text-xs text-white tabular-nums mt-0.5">
+                            {formatDuration(elapsedSec)}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2.5 py-2 text-center">
+                          <div className="text-[9px] uppercase tracking-wider text-slate-400 flex items-center justify-center gap-1">
+                            <Timer className="w-3 h-3 text-amber-400" />
+                            Estimado
+                          </div>
+                          <div className="font-mono font-bold text-xs text-slate-200 tabular-nums mt-0.5">
+                            {estimatedTotalSec > 0 ? formatDuration(estimatedTotalSec) : '--'}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-slate-950/80 border border-emerald-500/30 px-2.5 py-2 text-center">
+                          <div className="text-[9px] uppercase tracking-wider text-emerald-300/80">
+                            Restante
+                          </div>
+                          <div className="font-mono font-bold text-xs text-emerald-300 tabular-nums mt-0.5">
+                            {remainingSec > 0 ? `~${formatDuration(remainingSec)}` : '--'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="py-8 px-4 text-center space-y-2 rounded-2xl bg-[#0b111d] border border-slate-800/80">
@@ -810,12 +979,32 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                         <span>·</span>
                         <span>{effectiveLiveCutJob.machineName}</span>
                       </div>
-                      {remainingSec > 0 && effectiveLiveCutJob.status === 'running' && (
-                        <div className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-300 pt-1">
-                          <Clock className="w-3.5 h-3.5" />
-                          Restante aprox.: {formatDuration(remainingSec)}
+                      {simLiveMeta?.activePartLabel && (
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-950/70 border border-cyan-500/40 text-[11px] text-cyan-200 mt-1">
+                          <Flame className="w-3.5 h-3.5 text-orange-400" />
+                          Peça atual: <strong className="text-white">{simLiveMeta.activePartLabel}</strong>
                         </div>
                       )}
+                      <div className="grid grid-cols-3 gap-2 pt-2">
+                        <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2 py-2 text-center">
+                          <div className="text-[9px] uppercase text-slate-400">Decorrido</div>
+                          <div className="font-mono font-bold text-xs text-white tabular-nums mt-0.5">
+                            {formatDuration(elapsedSec)}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2 py-2 text-center">
+                          <div className="text-[9px] uppercase text-slate-400">Estimado</div>
+                          <div className="font-mono font-bold text-xs text-slate-200 tabular-nums mt-0.5">
+                            {estimatedTotalSec > 0 ? formatDuration(estimatedTotalSec) : '--'}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-slate-950/80 border border-emerald-500/30 px-2 py-2 text-center">
+                          <div className="text-[9px] uppercase text-emerald-300/80">Restante</div>
+                          <div className="font-mono font-bold text-xs text-emerald-300 tabular-nums mt-0.5">
+                            {remainingSec > 0 ? `~${formatDuration(remainingSec)}` : '--'}
+                          </div>
+                        </div>
+                      </div>
                     </div>
                   </div>
                 ) : (
@@ -831,6 +1020,81 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                     </p>
                   </div>
                 )
+              )}
+
+              {/* ALL PROJECT SHEETS OVERVIEW (Completed, Cutting Now & Pending) */}
+              {projectSheets.length > 0 && (
+                <div className="rounded-2xl bg-slate-950/75 border border-slate-800/90 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-slate-200 flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-cyan-400" />
+                      Chapas do Projeto
+                    </span>
+                    <span className="font-mono text-emerald-300 font-semibold">
+                      {projectSheets.filter((s) => s.status === 'done').length}/{projectSheets.length} concluídas
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {projectSheets.map((sh) => {
+                      const cls =
+                        sh.status === 'cutting'
+                          ? 'bg-orange-500/15 border-orange-500/55 text-orange-200'
+                          : sh.status === 'done'
+                            ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
+                            : 'bg-slate-900/90 border-slate-800 text-slate-400';
+                      return (
+                        <div
+                          key={sh.index}
+                          className={`rounded-xl border px-2.5 py-2 space-y-1 ${cls}`}
+                        >
+                          <div className="flex items-center justify-between gap-1 text-[11px] font-semibold">
+                            <span className="flex items-center gap-1 truncate">
+                              {sh.status === 'done' && (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                              )}
+                              {sh.status === 'cutting' && (
+                                <Flame className="w-3.5 h-3.5 text-orange-400 animate-pulse shrink-0" />
+                              )}
+                              {sh.label}
+                            </span>
+                            <span className="font-mono text-[10px]">
+                              {sh.status === 'done'
+                                ? '100%'
+                                : sh.status === 'cutting'
+                                  ? `${sh.progressPct ?? Math.round(gaugePct)}%`
+                                  : 'Pendente'}
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-black/40 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all duration-300 ${
+                                sh.status === 'done'
+                                  ? 'bg-emerald-400'
+                                  : sh.status === 'cutting'
+                                    ? 'bg-orange-400'
+                                    : 'bg-slate-700'
+                              }`}
+                              style={{
+                                width: `${
+                                  sh.status === 'done'
+                                    ? 100
+                                    : sh.status === 'cutting'
+                                      ? Math.max(4, sh.progressPct ?? Math.round(gaugePct))
+                                      : 0
+                                }%`,
+                              }}
+                            />
+                          </div>
+                          {sh.panelCount > 0 && (
+                            <div className="text-[9px] opacity-75">
+                              {sh.panelCount} peça{sh.panelCount === 1 ? '' : 's'}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
 
               {/* Remote Touch Controls (always available during an active cut regardless of tab!) */}

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, EyeOff, Maximize2, Pause, Play, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
-import { RemoteCutJob } from '../types/cad';
+import { LiveCutMeta, RemoteCutJob } from '../types/cad';
 
 interface ParsedSegment {
   fromX: number;
@@ -11,6 +11,8 @@ interface ParsedSegment {
   powerS: number;
   lineIndex: number; // 1-based executable line index matching job.currentLine
   lineText: string;
+  partLabel?: string;
+  layerName?: string;
 }
 
 interface ParsedGcodeToolpath {
@@ -47,8 +49,23 @@ function parseGcodeToToolpath(gcodeText: string): ParsedGcodeToolpath {
   };
 
   let execLineIdx = 0;
+  let currentPart: string | undefined;
+  let currentLayer: string | undefined;
   for (let i = 0; i < rawLines.length; i++) {
-    const clean = rawLines[i].split(';')[0].replace(/\(.*?\)/g, '').trim();
+    const trimmed = rawLines[i].trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('; @PART:')) {
+      const payload = trimmed.slice('; @PART:'.length).trim();
+      const sep = payload.indexOf('|');
+      if (sep >= 0) {
+        currentPart = payload.slice(0, sep).trim() || undefined;
+        currentLayer = payload.slice(sep + 1).trim() || undefined;
+      } else {
+        currentPart = payload || undefined;
+      }
+      continue;
+    }
+    const clean = trimmed.split(';')[0].replace(/\(.*?\)/g, '').trim();
     if (!clean) continue;
     execLineIdx++;
 
@@ -97,6 +114,8 @@ function parseGcodeToToolpath(gcodeText: string): ParsedGcodeToolpath {
           powerS: isFiring ? currentS : 0,
           lineIndex: execLineIdx,
           lineText: clean,
+          partLabel: currentPart,
+          layerName: currentLayer,
         });
       }
 
@@ -140,9 +159,14 @@ interface IphoneLiveCutSimProps {
     jobRunning: boolean;
     liveSpindleS: number;
   } | null;
+  liveCutMeta?: LiveCutMeta | null;
 }
 
-export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTelemetry }) => {
+export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({
+  job,
+  liveTelemetry,
+  liveCutMeta,
+}) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -175,15 +199,19 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTel
     }
   }, [job.id, isLiveJob, toolpath.segments.length]);
 
-  // Target segment index from real-time job.currentLine / progressPct
+  // Target segment index synchronized accurately with job.currentLine & job.progressPct (never drifts on decimated feeds!)
   const liveTargetSegIdx = useMemo(() => {
     const segs = toolpath.segments;
     if (segs.length === 0) return 0;
     if (job.status === 'completed') return segs.length;
     if (job.currentLine <= 0 && job.progressPct <= 0) return 0;
 
-    // Binary search for last segment with lineIndex <= job.currentLine
-    if (job.currentLine > 0) {
+    // Exact executable line match when toolpath line count matches GRBL totalLines
+    const totalsMatch =
+      job.totalLines > 0 &&
+      Math.abs(toolpath.totalLines - job.totalLines) <= Math.max(4, job.totalLines * 0.05);
+
+    if (totalsMatch && job.currentLine > 0) {
       let lo = 0;
       let hi = segs.length - 1;
       let best = 0;
@@ -199,8 +227,13 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTel
       return best;
     }
 
-    return Math.round((Math.max(0, Math.min(100, job.progressPct)) / 100) * segs.length);
-  }, [toolpath.segments, job.currentLine, job.progressPct, job.status]);
+    // Proportional mapping guarantees 0..100% progress synchronization even when live feed is decimated
+    const ratio =
+      job.totalLines > 0 && job.currentLine > 0
+        ? Math.max(0, Math.min(1, job.currentLine / job.totalLines))
+        : Math.max(0, Math.min(1, job.progressPct / 100));
+    return Math.round(ratio * segs.length);
+  }, [toolpath.segments, toolpath.totalLines, job.currentLine, job.totalLines, job.progressPct, job.status]);
 
   // Smooth interpolation loop in Live Mode so the laser dot glides fluidly between Firestore syncs
   useEffect(() => {
@@ -255,13 +288,25 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTel
       ? toolpath.segments[Math.min(Math.max(0, activeIdx), toolpath.segments.length - 1)]
       : null;
 
+  const activePartLabel =
+    (!replayMode ? liveCutMeta?.activePartLabel : undefined) || activeSegment?.partLabel || undefined;
+  const activeLayerName =
+    (!replayMode ? liveCutMeta?.activeLayerName : undefined) || activeSegment?.layerName || undefined;
+
   const headPos = useMemo(() => {
     if (!replayMode && liveTelemetry && liveTelemetry.jobRunning) {
-      return {
-        x: liveTelemetry.wposX,
-        y: liveTelemetry.wposY,
-        firing: liveTelemetry.liveSpindleS > 0 || (activeSegment ? activeSegment.type !== 'rapid' : false),
-      };
+      const validWpos =
+        Number.isFinite(liveTelemetry.wposX) &&
+        Number.isFinite(liveTelemetry.wposY) &&
+        (Math.abs(liveTelemetry.wposX) > 0.05 || Math.abs(liveTelemetry.wposY) > 0.05);
+      if (validWpos) {
+        return {
+          x: liveTelemetry.wposX,
+          y: liveTelemetry.wposY,
+          firing:
+            liveTelemetry.liveSpindleS > 0 || (activeSegment ? activeSegment.type !== 'rapid' : false),
+        };
+      }
     }
     if (!activeSegment) {
       if (liveTelemetry) {
@@ -348,17 +393,31 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTel
         spanY * scale + 12
       );
 
-      // 1) Draw all remaining (upcoming) cutting/engraving paths first
+      // 1) Draw all paths, highlighting the exact part currently being cut!
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       const segs = toolpath.segments;
       const cutIdx = Math.floor(activeProgressFloat);
+      const currentPart = activePartLabel;
+
+      let partMinX = Infinity;
+      let partMinY = Infinity;
+      let partMaxX = -Infinity;
+      let partMaxY = -Infinity;
 
       for (let i = 0; i < segs.length; i++) {
         const seg = segs[i];
         if (seg.type === 'rapid' && !showRapids) continue;
 
         const done = i < cutIdx;
+        const isActivePart = Boolean(currentPart) && seg.partLabel === currentPart && seg.type !== 'rapid';
+        if (isActivePart) {
+          partMinX = Math.min(partMinX, seg.fromX, seg.toX);
+          partMinY = Math.min(partMinY, seg.fromY, seg.toY);
+          partMaxX = Math.max(partMaxX, seg.fromX, seg.toX);
+          partMaxY = Math.max(partMaxY, seg.fromY, seg.toY);
+        }
+
         ctx.beginPath();
         ctx.moveTo(toX(seg.fromX), toY(seg.fromY));
         ctx.lineTo(toX(seg.toX), toY(seg.toY));
@@ -369,9 +428,12 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTel
           ctx.lineWidth = 0.9;
         } else {
           ctx.setLineDash([]);
-          if (done) {
-            ctx.strokeStyle = seg.type === 'cut' ? '#f43f5e' : '#38bdf8';
-            ctx.lineWidth = seg.type === 'cut' ? 2.1 : 1.5;
+          if (isActivePart && !done) {
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.8)';
+            ctx.lineWidth = 2.1;
+          } else if (done) {
+            ctx.strokeStyle = isActivePart ? '#fb923c' : seg.type === 'cut' ? '#f43f5e' : '#38bdf8';
+            ctx.lineWidth = isActivePart ? 2.5 : seg.type === 'cut' ? 2.1 : 1.5;
           } else {
             ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
             ctx.lineWidth = 1.05;
@@ -380,6 +442,21 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTel
         ctx.stroke();
       }
       ctx.setLineDash([]);
+
+      if (currentPart && Number.isFinite(partMinX) && partMaxX > partMinX && partMaxY > partMinY) {
+        const bx = toX(partMinX) - 4;
+        const by = toY(partMaxY) - 4;
+        const bw = (partMaxX - partMinX) * scale + 8;
+        const bh = (partMaxY - partMinY) * scale + 8;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.8)';
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 3]);
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeRect(bx, by, bw, bh);
+        ctx.restore();
+      }
 
       // 2) Active segment highlight + Laser Head Crosshair
       if (activeSegment) {
@@ -444,6 +521,7 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTel
     showRapids,
     activeProgressFloat,
     activeSegment,
+    activePartLabel,
     headPos,
     job.status,
     replayPlaying,
@@ -466,26 +544,40 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTel
       >
         <canvas ref={canvasRef} className="w-full h-full block" />
 
-        {/* Top-left Status Badge */}
-        <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/85 border border-slate-800 backdrop-blur-sm text-[10px] font-mono">
-          <span
-            className={`w-2 h-2 rounded-full ${
-              !replayMode && job.status === 'running'
-                ? 'bg-emerald-400 shadow-[0_0_8px_#34d399] animate-pulse'
-                : !replayMode && job.status === 'paused'
-                  ? 'bg-amber-400'
-                  : 'bg-sky-400'
-            }`}
-          />
-          <span className="font-bold text-slate-200">
-            {!replayMode
-              ? job.status === 'running'
-                ? 'SIMULAÇÃO AO VIVO'
-                : job.status === 'paused'
-                  ? 'PAUSADO'
-                  : 'NA FILA'
-              : 'REPLAY DO PERCURSO'}
-          </span>
+        {/* Top-left Status Badge + Sheet Number */}
+        <div className="absolute top-2.5 left-2.5 flex flex-col gap-1 max-w-[65%]">
+          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/85 border border-slate-800 backdrop-blur-sm text-[10px] font-mono">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                !replayMode && job.status === 'running'
+                  ? 'bg-emerald-400 shadow-[0_0_8px_#34d399] animate-pulse'
+                  : !replayMode && job.status === 'paused'
+                    ? 'bg-amber-400'
+                    : 'bg-sky-400'
+              }`}
+            />
+            <span className="font-bold text-slate-200 truncate">
+              {!replayMode
+                ? job.status === 'running'
+                  ? 'AO VIVO'
+                  : job.status === 'paused'
+                    ? 'PAUSADO'
+                    : 'NA FILA'
+                : 'REPLAY'}
+              {liveCutMeta && liveCutMeta.sheetCount > 0
+                ? ` · CHAPA ${liveCutMeta.sheetIndex + 1}/${liveCutMeta.sheetCount}`
+                : ''}
+            </span>
+          </div>
+          {activePartLabel && (
+            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-950/90 border border-cyan-500/50 text-[10px] text-cyan-200 font-medium truncate">
+              <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0 animate-pulse" />
+              <span className="truncate">
+                Cortando: <strong className="text-white">{activePartLabel}</strong>
+                {activeLayerName ? ` · ${activeLayerName}` : ''}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Top-right Zoom & Rapids Controls */}
@@ -528,13 +620,17 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTel
           )}
         </div>
 
-        {/* Bottom Live Coordinates & Active G-Code Line */}
+        {/* Bottom Live Coordinates & Active Part/G-Code Line */}
         <div className="absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/85 border border-slate-800/90 backdrop-blur-sm text-[10px] font-mono">
           <span className="text-emerald-300 font-semibold shrink-0 tabular-nums">
             X:{headPos.x.toFixed(1)} Y:{headPos.y.toFixed(1)} mm
           </span>
-          <span className="text-slate-400 truncate">
-            {activeSegment ? activeSegment.lineText : 'Aguardando movimento...'}
+          <span className="text-slate-300 truncate">
+            {activePartLabel
+              ? `${activePartLabel}${activeLayerName ? ` (${activeLayerName})` : ''}`
+              : activeSegment
+                ? activeSegment.lineText
+                : 'Aguardando movimento...'}
           </span>
         </div>
 

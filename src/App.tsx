@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
+  Bell,
+  BellOff,
   Camera,
   Cpu,
   Download,
@@ -22,6 +24,7 @@ import {
   Square,
   Target,
   Undo2,
+  Upload,
   User as UserIcon,
   Volume2,
   VolumeX,
@@ -40,14 +43,19 @@ import {
   CutLayerConfig,
   DetectedHardwareInfo,
   DrawToolMode,
+  GCodeProgram,
+  GCodeSegment,
   GrblMachineState,
   JobOriginAnchor,
   LaserAlignmentConfig,
   LaserFrameMode,
   LaserPresetMode,
   LayerRole,
+  LiveCutMeta,
+  LiveCutSheetSummary,
   MachineProfile,
   MaterialPreset,
+  PanelTransform3D,
   ParametricBoxSpec,
   PatternOverlayConfig,
   Point2D,
@@ -102,8 +110,14 @@ import {
   LaserJobContext,
 } from './engine/laserAdvisor';
 import { parseDxfToPanels, parseSvgToPanels } from './engine/cadParsers';
-import { LacImportResult, parseLacToProject } from './engine/lacParser';
-import { parse3mfToPanels } from './engine/threeMfParser';
+import { LacImportResult } from './engine/lacParser';
+import { autoReassemblePanels3D, ReassemblyMode } from './engine/projectReassembler';
+import {
+  importExternalProjectBuffer,
+  importExternalProjectFile,
+  SUPPORTED_IMPORT_ACCEPT,
+  UniversalImportResult,
+} from './engine/universalImporter';
 import { weldOpenVectorsInLasso } from './engine/vectorRepair';
 import {
   alignPanels,
@@ -125,11 +139,14 @@ import {
 import { instantiateShapePanel, ShapePresetDef } from './engine/shapesLibrary';
 import { grblController } from './engine/grblController';
 import {
+  getPushNotificationPermission,
   isSoundMuted,
   playJobAlarmSound,
   playJobCompletedSound,
   playMachineConnectSound,
   playMachineDisconnectSound,
+  requestPushNotificationPermission,
+  sendCutPushNotification,
   setSoundMuted,
   unlockAudioEngine,
 } from './engine/soundAlerts';
@@ -165,6 +182,7 @@ import {
   listMyActiveMonitorSessions,
   listSaasPlans,
   logUserActivity,
+  parseLiveCutMetaFromGcode,
   publishMonitorSessionDoc,
   saveAppAccessConfig,
   saveCloudProject,
@@ -218,6 +236,10 @@ import { ObjectsBooleansPanel } from './components/ObjectsBooleansPanel';
 import { CodeGeneratorModal } from './components/CodeGeneratorModal';
 import { MaterialCalibrationModal } from './components/MaterialCalibrationModal';
 import { ProjectInfoModal } from './components/ProjectInfoModal';
+import {
+  ExternalImportCommitPayload,
+  ExternalImportModal,
+} from './components/ExternalImportModal';
 import { IphonePairModal } from './components/IphonePairModal';
 import { IphoneCompanionView } from './components/IphoneCompanionView';
 import { RemoteStationConnectModal } from './components/RemoteStationConnectModal';
@@ -351,6 +373,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [calibrationModalOpen, setCalibrationModalOpen] = useState(false);
   const [projectInfoOpen, setProjectInfoOpen] = useState(false);
+  const [externalImportModalOpen, setExternalImportModalOpen] = useState(false);
+  const [reassemblySummary, setReassemblySummary] = useState<string | null>(null);
   const [projectInfoPreview, setProjectInfoPreview] = useState<string | null>(null);
   const [projectInfoMeta, setProjectInfoMeta] = useState<ProjectInfoMetadata>({
     author: '',
@@ -487,8 +511,11 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     instanceLabel,
   });
 
-  // Sound alerts, iPhone pairing modal, & Remote Cutting Station (Host / Client)
+  // Sound alerts, Push Notifications, iPhone pairing modal, & Remote Cutting Station (Host / Client)
   const [soundMuted, setSoundMutedState] = useState<boolean>(() => isSoundMuted());
+  const [pushPerm, setPushPerm] = useState<NotificationPermission | 'unsupported'>(() =>
+    getPushNotificationPermission()
+  );
   const [iphoneModalOpen, setIphoneModalOpen] = useState(false);
   const [hostStationEnabled, setHostStationEnabled] = useState<boolean>(() => {
     try {
@@ -502,6 +529,125 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [activeRemoteStationId, setActiveRemoteStationId] = useState<string | null>(null);
   const [remoteLiveFeed, setRemoteLiveFeed] = useState<RemoteLiveFeedDoc | null>(null);
+
+  // Immutable Active Cut Session (locks simulation onto the EXACT sheet being cut!) & Completed Sheets tracker
+  const [activeCutSession, setActiveCutSession] = useState<{
+    sheetIndex: number;
+    sheetCount: number;
+    program: GCodeProgram;
+    startedAtMs: number;
+    estimatedSeconds: number;
+    projectName: string;
+    materialName: string;
+    machineName: string;
+  } | null>(null);
+  const activeCutSessionRef = useRef(activeCutSession);
+  activeCutSessionRef.current = activeCutSession;
+
+  const [completedSheetIndices, setCompletedSheetIndices] = useState<number[]>([]);
+  const lastCompletedEventRef = useRef<{
+    id: string;
+    projectName: string;
+    sheetIndex: number;
+    outcome: 'completed' | 'failed' | 'cancelled';
+  } | null>(null);
+  const notifiedCompletionIdsRef = useRef<Set<string>>(new Set());
+  const prevRemoteJobStatusesRef = useRef<Record<string, string>>({});
+
+  // Strict remote control mode: while connected to another PC's station, 100% of machine commands
+  // route to that remote Host PC. Exiting the remote station instantly restores local control.
+  const isControllingRemote = Boolean(
+    activeRemoteStationId && activeRemoteStationId !== instanceId
+  );
+  const activeRemoteStation = useMemo(
+    () =>
+      isControllingRemote
+        ? remoteStations.find((s) => s.id === activeRemoteStationId) ?? null
+        : null,
+    [isControllingRemote, remoteStations, activeRemoteStationId]
+  );
+
+  // Camera ALWAYS binds to the station physically connected to the laser machine!
+  // If this PC is NOT connected to a laser, automatically bind camera feeds to the laser-connected PC.
+  const laserCameraStation = useMemo(() => {
+    if (activeRemoteStation) return activeRemoteStation;
+    if (!machineState.connected) {
+      const now = Date.now();
+      const connectedOthers = remoteStations
+        .filter((s) => s.id !== instanceId && s.connected)
+        .sort((a, b) => {
+          const aRun = a.machineStatus === 'Run' || a.machineStatus === 'Hold';
+          const bRun = b.machineStatus === 'Run' || b.machineStatus === 'Hold';
+          if (aRun !== bRun) return aRun ? -1 : 1;
+          const ta = Date.parse(a.updatedAt || '') || 0;
+          const tb = Date.parse(b.updatedAt || '') || 0;
+          return tb - ta;
+        });
+      const fresh = connectedOthers.find((s) => {
+        const t = Date.parse(s.updatedAt || '') || 0;
+        return now - t < 600_000;
+      });
+      return fresh ?? connectedOthers[0] ?? null;
+    }
+    return null;
+  }, [activeRemoteStation, machineState.connected, remoteStations, instanceId]);
+
+  const subscribedLiveFeedStationId = isControllingRemote
+    ? activeRemoteStationId
+    : laserCameraStation?.id ?? null;
+
+  const remoteLiveCutMeta = useMemo(
+    () => parseLiveCutMetaFromGcode(remoteLiveFeed?.simGcodeCompact),
+    [remoteLiveFeed?.simGcodeCompact]
+  );
+
+  const effectiveMachineState: GrblMachineState = useMemo(() => {
+    if (!isControllingRemote) return machineState;
+    const feed = remoteLiveFeed;
+    const st = activeRemoteStation;
+    const connected = Boolean(feed ? feed.machineConnected : st?.connected);
+    const status: GrblMachineState['status'] =
+      feed?.machineStatus ?? st?.machineStatus ?? (connected ? 'Idle' : 'Offline');
+    const portLabel = st?.portLabel
+      ? `Remoto · ${st.portLabel}`
+      : connected
+        ? `Remoto · ${st?.stationName ?? 'Estação Laser'}`
+        : `Remoto (${st?.stationName ?? 'Estação'}) · Desconectada`;
+    const jobRunning = Boolean(feed?.jobRunning || status === 'Run' || status === 'Hold');
+    const jobPaused = Boolean(feed?.jobPaused || status === 'Hold');
+    return {
+      ...machineState,
+      connected,
+      mode: connected ? 'web-serial' : 'disconnected',
+      portLabel,
+      status,
+      wpos: {
+        x: feed?.wposX ?? 0,
+        y: feed?.wposY ?? 0,
+        z: feed?.wposZ ?? 0,
+      },
+      mpos: {
+        x: feed?.wposX ?? 0,
+        y: feed?.wposY ?? 0,
+        z: feed?.wposZ ?? 0,
+      },
+      liveFeedMmMin: 0,
+      liveSpindleS: feed?.liveSpindleS ?? 0,
+      sMax: machine.sMax || 1000,
+      laserModeEnabled: true,
+      homed: connected && status !== 'Alarm',
+      hardwareLimitsMm: { x: machine.bedWidthMm, y: machine.bedHeightMm, z: machine.zTravelMm },
+      jobRunning,
+      jobPaused,
+      jobLineCurrent: feed?.jobLineCurrent ?? 0,
+      jobLineTotal: feed?.jobLineTotal ?? 0,
+      activeLineIndex: -1,
+      activeLineText:
+        jobRunning && (feed?.projectName || st?.activeProjectName)
+          ? `Executando em ${st?.stationName ?? 'PC Remoto'}: ${feed?.projectName || st?.activeProjectName}`
+          : '',
+    };
+  }, [isControllingRemote, machineState, remoteLiveFeed, activeRemoteStation, machine]);
 
   // Live Bidirectional Remote Workspace Sync, Unsaved-Changes Guard & 10-Min Crash Recovery Autosave
   const [remoteSyncLastAt, setRemoteSyncLastAt] = useState<string | null>(null);
@@ -725,16 +871,58 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     const wasRunning = prevJobRunningRef.current;
     const isRunning = machineState.jobRunning;
     if (wasRunning && !isRunning) {
+      const snap = activeCutSessionRef.current;
+      const doneSheetIdx = snap?.sheetIndex ?? activeSheetIndex;
+      const doneProject = snap?.projectName || projectName || 'Projeto Laser';
+      const doneMachine = snap?.machineName || machine.name || 'Máquina Laser';
       if (
         machineState.connected &&
         machineState.status === 'Idle' &&
         machineState.jobLineTotal > 0 &&
         machineState.jobLineCurrent >= machineState.jobLineTotal
       ) {
+        const eventId = `done_${Date.now()}_${doneSheetIdx}`;
+        notifiedCompletionIdsRef.current.add(eventId);
+        lastCompletedEventRef.current = {
+          id: eventId,
+          projectName: doneProject,
+          sheetIndex: doneSheetIdx,
+          outcome: 'completed',
+        };
+        setCompletedSheetIndices((prev) =>
+          prev.includes(doneSheetIdx) ? prev : [...prev, doneSheetIdx]
+        );
         playJobCompletedSound();
-        notify('Corte finalizado com segurança!');
+        void sendCutPushNotification({
+          title: 'Corte Finalizado · Cut And Grave',
+          body: `"${doneProject}" (Chapa ${doneSheetIdx + 1}) concluído com segurança em ${doneMachine}!`,
+          tag: eventId,
+        });
+        notify(`Corte finalizado com segurança! (Chapa ${doneSheetIdx + 1})`);
+        setActiveCutSession(null);
+        window.setTimeout(() => {
+          void pushHostLiveFeedRef.current({ forceGcode: true });
+        }, 120);
       } else if (machineState.status === 'Alarm') {
+        const eventId = `alarm_${Date.now()}_${doneSheetIdx}`;
+        lastCompletedEventRef.current = {
+          id: eventId,
+          projectName: doneProject,
+          sheetIndex: doneSheetIdx,
+          outcome: 'failed',
+        };
         playJobAlarmSound();
+        void sendCutPushNotification({
+          title: 'Alarme na Máquina Laser',
+          body: `Alarme GRBL detectado durante "${doneProject}" (Chapa ${doneSheetIdx + 1}). Verifique a máquina.`,
+          tag: eventId,
+        });
+        setActiveCutSession(null);
+        window.setTimeout(() => {
+          void pushHostLiveFeedRef.current({ forceGcode: true });
+        }, 120);
+      } else {
+        setActiveCutSession(null);
       }
     } else if (prevMachineStatusRef.current !== 'Alarm' && machineState.status === 'Alarm') {
       playJobAlarmSound();
@@ -748,6 +936,86 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     machineState.status,
     machineState.jobLineCurrent,
     machineState.jobLineTotal,
+    activeSheetIndex,
+    projectName,
+    machine.name,
+  ]);
+
+  // Remote Controller PC: Audible Chime + Push Notification whenever a remote cut finishes (local-started OR remote-started!)
+  useEffect(() => {
+    if (!user) return;
+    // 1) Watch remoteJobs completion transitions
+    for (const job of remoteJobs) {
+      const prev = prevRemoteJobStatusesRef.current[job.id];
+      prevRemoteJobStatusesRef.current[job.id] = job.status;
+      // Only fire on PCs that did NOT execute it locally (Host PC already notified above!)
+      if (job.targetStationId === instanceId) continue;
+      if (
+        (prev === 'running' || prev === 'paused' || prev === 'queued') &&
+        (job.status === 'completed' || job.status === 'failed')
+      ) {
+        const key = `rjob_${job.id}_${job.status}`;
+        if (notifiedCompletionIdsRef.current.has(key)) continue;
+        notifiedCompletionIdsRef.current.add(key);
+        if (job.status === 'completed') {
+          playJobCompletedSound();
+          void sendCutPushNotification({
+            title: 'Corte Remoto Finalizado · Cut And Grave',
+            body: `"${job.projectName}" concluído na estação ${job.targetStationName}!`,
+            tag: key,
+          });
+          notify(`Corte finalizado em "${job.targetStationName}": ${job.projectName}!`);
+        } else {
+          playJobAlarmSound();
+          void sendCutPushNotification({
+            title: 'Falha / Alarme no Corte Remoto',
+            body: `"${job.projectName}" interrompido em ${job.targetStationName}. ${job.errorMessage ?? ''}`,
+            tag: key,
+          });
+          notify(`Alarme/falha no corte em "${job.targetStationName}": ${job.projectName}`);
+        }
+      }
+    }
+  }, [user, remoteJobs, instanceId]);
+
+  useEffect(() => {
+    if (!isControllingRemote || !remoteLiveCutMeta?.completedEventId) return;
+    const evId = remoteLiveCutMeta.completedEventId;
+    if (notifiedCompletionIdsRef.current.has(evId)) return;
+    notifiedCompletionIdsRef.current.add(evId);
+
+    const sheetIdx = remoteLiveCutMeta.completedSheetIndex ?? remoteLiveCutMeta.sheetIndex ?? 0;
+    const proj = remoteLiveCutMeta.completedProjectName || remoteLiveFeed?.projectName || 'Projeto Laser';
+    const stationTitle = activeRemoteStation?.stationName || remoteLiveFeed?.stationName || 'Estação Laser';
+
+    if (remoteLiveCutMeta.completedOutcome === 'completed') {
+      setCompletedSheetIndices((prev) => (prev.includes(sheetIdx) ? prev : [...prev, sheetIdx]));
+      playJobCompletedSound();
+      void sendCutPushNotification({
+        title: 'Corte Finalizado · Cut And Grave',
+        body: `"${proj}" (Chapa ${sheetIdx + 1}) finalizado em ${stationTitle}!`,
+        tag: evId,
+      });
+      notify(`Corte finalizado em "${stationTitle}" (Chapa ${sheetIdx + 1})!`);
+    } else if (remoteLiveCutMeta.completedOutcome === 'failed') {
+      playJobAlarmSound();
+      void sendCutPushNotification({
+        title: 'Alarme na Máquina Laser',
+        body: `Alarme detectado durante "${proj}" (Chapa ${sheetIdx + 1}) em ${stationTitle}.`,
+        tag: evId,
+      });
+      notify(`Alarme na máquina remota "${stationTitle}"!`);
+    }
+  }, [
+    isControllingRemote,
+    remoteLiveCutMeta?.completedEventId,
+    remoteLiveCutMeta?.completedOutcome,
+    remoteLiveCutMeta?.completedProjectName,
+    remoteLiveCutMeta?.completedSheetIndex,
+    remoteLiveCutMeta?.sheetIndex,
+    remoteLiveFeed?.projectName,
+    remoteLiveFeed?.stationName,
+    activeRemoteStation?.stationName,
   ]);
 
   // Subscribe to Remote Cutting Stations & Remote Job Queue for the signed-in account
@@ -826,7 +1094,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   // Host Station Auto-Pickup of Queued Remote Jobs & Remote Control Commands (Pause/Resume/Cancel)
   useEffect(() => {
-    if (!user || !hostStationEnabled) return;
+    if (!user || (!hostStationEnabled && !machineState.connected)) return;
 
     // 1. Honor remote control commands (pause / resume / cancel) for active job on this station
     const runningMeta = activeRemoteJobRef.current;
@@ -922,14 +1190,31 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       return;
     }
 
+    const executableCount = lines.reduce(
+      (acc, l) => acc + (l.split(';')[0].trim().length > 0 ? 1 : 0),
+      0
+    );
+
     activeRemoteJobRef.current = {
       id: nextJob.id,
       projectName: nextJob.projectName,
-      totalLines: lines.length,
+      totalLines: Math.max(1, executableCount),
       lastSyncMs: Date.now(),
       lastStatus: 'running',
       cancelledByRemote: false,
     };
+
+    // Lock activeCutSession to the exact G-Code being executed on this Host PC!
+    setActiveCutSession({
+      sheetIndex: activeSheetIndex,
+      sheetCount,
+      program: buildProgramFromGcodeLines(lines, nextJob.estimatedSeconds || gcodeProgram.estimatedSeconds || 60),
+      startedAtMs: Date.now(),
+      estimatedSeconds: nextJob.estimatedSeconds || gcodeProgram.estimatedSeconds || 60,
+      projectName: nextJob.projectName || projectName,
+      materialName: nextJob.materialName || material.name,
+      machineName: nextJob.machineName || machine.name,
+    });
 
     void updateRemoteJobExecution(nextJob.id, {
       status: 'running',
@@ -1251,19 +1536,208 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   // Safety auto-off countdown for Low-Power Visual Focus Spot
   const machineForFocusRef = useRef(machine);
   machineForFocusRef.current = machine;
+  const isControllingRemoteRef = useRef(isControllingRemote);
+  isControllingRemoteRef.current = isControllingRemote;
+  const activeRemoteStationIdRef = useRef(activeRemoteStationId);
+  activeRemoteStationIdRef.current = activeRemoteStationId;
+
+  const sendRemoteMachineAction = (
+    payload: Omit<RemoteLiveAction, 'id' | 'requestedByInstanceId' | 'requestedByLabel' | 'issuedAt'>
+  ) => {
+    const targetId = activeRemoteStationIdRef.current;
+    if (!targetId || targetId === instanceId) return;
+    void sendRemoteWorkspaceAction(targetId, {
+      ...payload,
+      id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      requestedByInstanceId: instanceId,
+      requestedByLabel: instanceLabel,
+      issuedAt: new Date().toISOString(),
+    }).catch(() => {
+      notify('Falha ao enviar comando para a máquina remota.');
+    });
+  };
+
+  const remoteLabel = activeRemoteStation?.stationName ?? 'PC Remoto';
+
+  const handleMachineConnectUsb = async (
+    forcePicker = false,
+    autoHome = true
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'connect_usb', autoHome });
+      notify(`Solicitando conexão USB (porta padrão) na máquina remota "${remoteLabel}"...`);
+      return { ok: true };
+    }
+    const res = await grblController.connectWebSerialAuto(machine, { forcePicker, autoHome });
+    return { ok: res.ok, error: res.error };
+  };
+
+  const handleMachineConnectVirtual = () => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'connect_virtual' });
+      notify(`Ativando GRBL Virtual na máquina remota "${remoteLabel}"...`);
+      return;
+    }
+    grblController.connectVirtual(machine);
+  };
+
+  const handleMachineDisconnect = async () => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'disconnect' });
+      notify(`Desconectando USB da máquina remota "${remoteLabel}"...`);
+      return;
+    }
+    await grblController.disconnect();
+  };
+
+  const handleMachineHome = async () => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'home' });
+      notify(`Home ($H) enviado para "${remoteLabel}".`);
+      return;
+    }
+    await grblController.home();
+  };
+
+  const handleMachineJog = async (axis: 'X' | 'Y' | 'Z', distanceMm: number, feedMmMin?: number) => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'jog', axis, distanceMm, feedMmMin });
+      notify(`Jog ${axis}${distanceMm >= 0 ? '+' : ''}${distanceMm}mm enviado para "${remoteLabel}".`);
+      return;
+    }
+    await grblController.jog(axis, distanceMm, feedMmMin);
+  };
+
+  const handleMachineSetWorkOrigin = async () => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'set_work_origin' });
+      notify(`Origem (G92 X0 Y0 Z0) enviada para "${remoteLabel}".`);
+      return;
+    }
+    await grblController.setWorkOrigin();
+  };
+
+  const handleMachineGoToOrigin = async () => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'go_to_origin' });
+      notify(`Ir para Origem (X0 Y0) enviado para "${remoteLabel}".`);
+      return;
+    }
+    await grblController.goToOrigin();
+  };
+
+  const handleMachineSendCommand = async (command: string) => {
+    const clean = command.trim();
+    if (!clean) return;
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'send_command', command: clean });
+      notify(`Comando "${clean}" enviado para "${remoteLabel}".`);
+      return;
+    }
+    await grblController.sendCommand(clean);
+  };
+
+  const handleMachineRunMacro = async (macroName: string, macroGcode: string) => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({
+        type: 'run_macro',
+        macroName: macroName.slice(0, 48),
+        macroGcode: macroGcode.slice(0, 1200),
+      });
+      notify(`Macro "${macroName}" enviada para "${remoteLabel}".`);
+      return;
+    }
+    await grblController.runMacroLines(macroName, macroGcode);
+  };
+
+  const findActiveRemoteJobForTarget = () => {
+    if (!activeRemoteStationId) return null;
+    return (
+      remoteJobs.find(
+        (j) =>
+          j.targetStationId === activeRemoteStationId &&
+          (j.status === 'running' || j.status === 'paused' || j.status === 'queued')
+      ) ?? null
+    );
+  };
+
+  const handleMachinePause = async () => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'pause_job' });
+      const activeJob = findActiveRemoteJobForTarget();
+      if (activeJob) {
+        void sendRemoteJobControlCommand(activeJob.id, 'pause').catch(() => {});
+      }
+      notify(`Pausa (!) enviada para "${remoteLabel}".`);
+      return;
+    }
+    await grblController.pauseJob();
+  };
+
+  const handleMachineResume = async () => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'resume_job' });
+      const activeJob = findActiveRemoteJobForTarget();
+      if (activeJob) {
+        void sendRemoteJobControlCommand(activeJob.id, 'resume').catch(() => {});
+      }
+      notify(`Retomada (~) enviada para "${remoteLabel}".`);
+      return;
+    }
+    await grblController.resumeJob();
+  };
+
+  const handleMachineEmergencyStop = async () => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'emergency_stop' });
+      const activeJob = findActiveRemoteJobForTarget();
+      if (activeJob) {
+        void sendRemoteJobControlCommand(activeJob.id, 'cancel').catch(() => {});
+      }
+      notify(`PARADA DE EMERGÊNCIA enviada para "${remoteLabel}"!`);
+      return;
+    }
+    await grblController.emergencyStop();
+  };
+
+  const handleMachineFeedOverride = async (deltaPct: number) => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'feed_override', deltaPct });
+      notify(`Ajuste de velocidade (${deltaPct > 0 ? '+' : ''}${deltaPct}%) enviado para "${remoteLabel}".`);
+      return;
+    }
+    await grblController.adjustFeedOverride(deltaPct);
+  };
+
+  const handleMachinePowerOverride = async (deltaPct: number) => {
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'power_override', deltaPct });
+      notify(`Ajuste de potência (${deltaPct > 0 ? '+' : ''}${deltaPct}%) enviado para "${remoteLabel}".`);
+      return;
+    }
+    await grblController.adjustPowerOverride(deltaPct);
+  };
 
   useEffect(() => {
     if (!focusActive) return;
-    if (machineState.jobRunning) {
+    if (effectiveMachineState.jobRunning) {
       setFocusActive(false);
-      void grblController.toggleFocusAim(false, machineForFocusRef.current);
+      if (isControllingRemoteRef.current) {
+        sendRemoteMachineAction({ type: 'focus_off' });
+      } else {
+        void grblController.toggleFocusAim(false, machineForFocusRef.current);
+      }
       return;
     }
     const timer = window.setInterval(() => {
       setFocusRemainingSec((prev) => {
         if (prev <= 1) {
           setFocusActive(false);
-          void grblController.toggleFocusAim(false, machineForFocusRef.current);
+          if (isControllingRemoteRef.current) {
+            sendRemoteMachineAction({ type: 'focus_off' });
+          } else {
+            void grblController.toggleFocusAim(false, machineForFocusRef.current);
+          }
           notify('Ponto de foco desligado automaticamente por segurança (M5).');
           return alignmentConfig.autoOffSeconds;
         }
@@ -1271,14 +1745,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [focusActive, machineState.jobRunning, alignmentConfig.autoOffSeconds]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusActive, effectiveMachineState.jobRunning, alignmentConfig.autoOffSeconds]);
 
-  // Shut off focus beam automatically if USB disconnects while focus is active
+  // Shut off focus beam automatically if active machine disconnects while focus is active
   useEffect(() => {
-    if (!machineState.connected && focusActive) {
+    if (!effectiveMachineState.connected && focusActive) {
       setFocusActive(false);
     }
-  }, [machineState.connected, focusActive]);
+  }, [effectiveMachineState.connected, focusActive]);
 
   // Cleanup webcam tracks & laser focus/framing on unmount
   useEffect(() => {
@@ -1286,8 +1761,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       if (webcamStreamRef.current) {
         webcamStreamRef.current.getTracks().forEach((t) => t.stop());
       }
-      grblController.stopFraming();
-      void grblController.toggleFocusAim(false, machineForFocusRef.current);
+      if (!isControllingRemoteRef.current) {
+        grblController.stopFraming();
+        void grblController.toggleFocusAim(false, machineForFocusRef.current);
+      }
     };
   }, []);
 
@@ -1299,8 +1776,12 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         focusPowerPct: Math.max(0.5, Math.min(5, Number((patch.focusPowerPct ?? prev.focusPowerPct).toFixed(1)))),
         frameSpeedMmMin: Math.max(600, Math.min(4000, Math.round(patch.frameSpeedMmMin ?? prev.frameSpeedMmMin))),
       };
-      if (focusActive && patch.focusPowerPct !== undefined && machineState.connected) {
-        void grblController.toggleFocusAim(true, machine, next.focusPowerPct);
+      if (focusActive && patch.focusPowerPct !== undefined && effectiveMachineState.connected) {
+        if (isControllingRemote) {
+          sendRemoteMachineAction({ type: 'focus_on', powerPct: next.focusPowerPct });
+        } else {
+          void grblController.toggleFocusAim(true, machine, next.focusPowerPct);
+        }
       }
       if (!focusActive && patch.autoOffSeconds !== undefined) {
         setFocusRemainingSec(next.autoOffSeconds);
@@ -1310,27 +1791,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleToggleFocus = async () => {
-    const isRemoteRelay =
-      Boolean(activeRemoteStationId) &&
-      activeRemoteStationId !== instanceId &&
-      !machineState.connected;
-
-    if (machineState.jobRunning && !isRemoteRelay) {
+    if (effectiveMachineState.jobRunning) {
       notify('Não é possível acionar o Ponto de Foco durante um corte ativo.');
       return;
     }
     if (focusActive) {
       setFocusActive(false);
       setFocusRemainingSec(alignmentConfig.autoOffSeconds);
-      if (isRemoteRelay && activeRemoteStationId) {
-        void sendRemoteWorkspaceAction(activeRemoteStationId, {
-          id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          type: 'focus_off',
-          requestedByInstanceId: instanceId,
-          requestedByLabel: instanceLabel,
-          issuedAt: new Date().toISOString(),
-        }).catch(() => {});
-        notify('Comando enviado: Ponto de foco desligado na máquina remota (M5).');
+      if (isControllingRemote && activeRemoteStationId) {
+        sendRemoteMachineAction({ type: 'focus_off' });
+        notify(`Comando enviado: Ponto de foco desligado em "${remoteLabel}" (M5).`);
       } else {
         await grblController.toggleFocusAim(false, machine);
         notify('Ponto de foco desligado (M5).');
@@ -1338,23 +1808,23 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       return;
     }
     if (framingActive) {
-      grblController.stopFraming();
+      if (isControllingRemote) {
+        sendRemoteMachineAction({ type: 'frame_stop' });
+      } else {
+        grblController.stopFraming();
+      }
       setFramingActive(false);
       setFramingCornerIndex(null);
     }
     setFocusRemainingSec(alignmentConfig.autoOffSeconds);
     setFocusActive(true);
-    if (isRemoteRelay && activeRemoteStationId) {
-      void sendRemoteWorkspaceAction(activeRemoteStationId, {
-        id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({
         type: 'focus_on',
         powerPct: alignmentConfig.focusPowerPct,
-        requestedByInstanceId: instanceId,
-        requestedByLabel: instanceLabel,
-        issuedAt: new Date().toISOString(),
-      }).catch(() => {});
+      });
       notify(
-        `Ponto de foco acionado na máquina remota (${alignmentConfig.focusPowerPct.toFixed(1)}%) — auto-off em ${alignmentConfig.autoOffSeconds}s.`
+        `Ponto de foco acionado em "${remoteLabel}" (${alignmentConfig.focusPowerPct.toFixed(1)}%) — auto-off em ${alignmentConfig.autoOffSeconds}s.`
       );
       return;
     }
@@ -1371,21 +1841,11 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleStopFrame = () => {
-    const isRemoteRelay =
-      Boolean(activeRemoteStationId) &&
-      activeRemoteStationId !== instanceId &&
-      !machineState.connected;
-    if (isRemoteRelay && activeRemoteStationId) {
-      void sendRemoteWorkspaceAction(activeRemoteStationId, {
-        id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        type: 'frame_stop',
-        requestedByInstanceId: instanceId,
-        requestedByLabel: instanceLabel,
-        issuedAt: new Date().toISOString(),
-      }).catch(() => {});
+    if (isControllingRemote && activeRemoteStationId) {
+      sendRemoteMachineAction({ type: 'frame_stop' });
       setFramingActive(false);
       setFramingCornerIndex(null);
-      notify('Parada imediata de Framing enviada à máquina remota (M5).');
+      notify(`Parada imediata de Framing enviada para "${remoteLabel}" (M5).`);
       return;
     }
     grblController.stopFraming();
@@ -1395,16 +1855,11 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleRunFrame = async (modeOverride?: LaserFrameMode) => {
-    const isRemoteRelay =
-      Boolean(activeRemoteStationId) &&
-      activeRemoteStationId !== instanceId &&
-      !machineState.connected;
-
-    if (machineState.jobRunning && !isRemoteRelay) {
+    if (effectiveMachineState.jobRunning) {
       notify('Aguarde o término do corte antes de iniciar o Framing.');
       return;
     }
-    if (!machineState.connected && !isRemoteRelay) {
+    if (!effectiveMachineState.connected && !isControllingRemote) {
       notify('Conecte a máquina USB ou um PC Remoto para executar o Framing Laser na mesa.');
       return;
     }
@@ -1419,22 +1874,18 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       corners: '4 Cantos',
     };
 
-    if (isRemoteRelay && activeRemoteStationId) {
+    if (isControllingRemote && activeRemoteStationId) {
       if (focusActive) setFocusActive(false);
       setFramingActive(true);
-      void sendRemoteWorkspaceAction(activeRemoteStationId, {
-        id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      sendRemoteMachineAction({
         type: 'frame_run',
         mode,
         powerPct: alignmentConfig.focusPowerPct,
         speedMmMin: alignmentConfig.frameSpeedMmMin,
         withLaser: alignmentConfig.frameWithLaser,
-        requestedByInstanceId: instanceId,
-        requestedByLabel: instanceLabel,
-        issuedAt: new Date().toISOString(),
-      }).catch(() => {});
+      });
       notify(
-        `Framing ${modeLabels[mode]} enviado ao PC remoto (${alignmentConfig.focusPowerPct.toFixed(1)}% · ${alignmentConfig.frameSpeedMmMin} mm/min).`
+        `Framing ${modeLabels[mode]} enviado para "${remoteLabel}" (${alignmentConfig.focusPowerPct.toFixed(1)}% · ${alignmentConfig.frameSpeedMmMin} mm/min).`
       );
       window.setTimeout(() => setFramingActive(false), 4500);
       return;
@@ -1850,6 +2301,249 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     [activeSheetPanelsForGCode, layers, machine, startFrom, jobOrigin, sheetConfig.heightMm]
   );
 
+  // Build exact GCodeProgram from raw G-Code lines (used when Host runs a remote job or Remote PC renders live feed)
+  const buildProgramFromGcodeLines = (
+    rawLines: string[],
+    fallbackEstimatedSeconds = 60
+  ): GCodeProgram => {
+    const segments: GCodeSegment[] = [];
+    let curX = 0;
+    let curY = 0;
+    let curZ = 0;
+    let curPower = 0;
+    let curFeed = 1200;
+    let laserActive = false;
+    let modal: 'G0' | 'G1' = 'G0';
+    let currentPart: string | undefined;
+    let currentLayer: string | undefined;
+    let execCount = 0;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let cutLen = 0;
+    let rapidLen = 0;
+
+    for (let i = 0; i < rawLines.length; i++) {
+      const trimmed = rawLines[i].trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('; @PART:')) {
+        const payload = trimmed.slice('; @PART:'.length).trim();
+        const sep = payload.indexOf('|');
+        if (sep >= 0) {
+          currentPart = payload.slice(0, sep).trim() || undefined;
+          currentLayer = payload.slice(sep + 1).trim() || undefined;
+        } else {
+          currentPart = payload || undefined;
+        }
+        continue;
+      }
+      const clean = trimmed.split(';')[0].trim();
+      if (!clean) continue;
+      execCount++;
+      const upper = clean.toUpperCase();
+
+      if (/\bM5\b|\bM107\b/.test(upper)) {
+        laserActive = false;
+        curPower = 0;
+      } else if (/\bM3\b|\bM4\b|\bM106\b/.test(upper)) {
+        laserActive = true;
+      }
+
+      const sMatch = upper.match(/\bS(-?\d+(?:\.\d+)?)/);
+      if (sMatch) {
+        const sVal = Number(sMatch[1]);
+        curPower = sVal > 0 ? Math.min(100, Math.round((sVal / Math.max(1, machine.sMax || 1000)) * 100)) : 0;
+        if (sVal > 0) laserActive = true;
+      }
+      const fMatch = upper.match(/\bF(-?\d+(?:\.\d+)?)/);
+      if (fMatch) {
+        const fVal = Number(fMatch[1]);
+        if (fVal > 0) curFeed = fVal;
+      }
+      if (/\bG0?0\b/.test(upper)) modal = 'G0';
+      else if (/\bG0?1\b/.test(upper)) modal = 'G1';
+
+      const xMatch = upper.match(/\bX(-?\d+(?:\.\d+)?)/);
+      const yMatch = upper.match(/\bY(-?\d+(?:\.\d+)?)/);
+      const zMatch = upper.match(/\bZ(-?\d+(?:\.\d+)?)/);
+      const nx = xMatch ? Number(xMatch[1]) : curX;
+      const ny = yMatch ? Number(yMatch[1]) : curY;
+      const nz = zMatch ? Number(zMatch[1]) : curZ;
+
+      const dist = Math.hypot(nx - curX, ny - curY);
+      if (dist > 0.005) {
+        const isCut = modal === 'G1' && laserActive && curPower > 0;
+        segments.push({
+          lineIndex: i,
+          execLineIndex: execCount,
+          type: isCut ? (curPower >= 55 ? 'cut' : 'engrave') : 'rapid',
+          from: { x: curX, y: curY },
+          to: { x: nx, y: ny },
+          z: nz,
+          powerPct: isCut ? curPower : 0,
+          feedMmMin: curFeed,
+          panelLabel: currentPart,
+          layerName: currentLayer,
+        });
+        if (isCut) {
+          cutLen += dist;
+          minX = Math.min(minX, curX, nx);
+          minY = Math.min(minY, curY, ny);
+          maxX = Math.max(maxX, curX, nx);
+          maxY = Math.max(maxY, curY, ny);
+        } else {
+          rapidLen += dist;
+        }
+      }
+      curX = nx;
+      curY = ny;
+      curZ = nz;
+    }
+
+    return {
+      lines: rawLines,
+      segments,
+      boundsMm: Number.isFinite(minX)
+        ? { minX, minY, maxX, maxY }
+        : { minX: 0, minY: 0, maxX: sheetConfig.widthMm, maxY: sheetConfig.heightMm },
+      cutLengthMm: Number(cutLen.toFixed(1)),
+      rapidLengthMm: Number(rapidLen.toFixed(1)),
+      estimatedSeconds: Math.max(1, Math.round(fallbackEstimatedSeconds)),
+      lintIssues: [],
+      executableLineCount: execCount,
+    };
+  };
+
+  // Remote Controller PC: decode exact live cutting G-Code program from remoteLiveFeed (ALWAYS locks onto the exact sheet being cut!)
+  const remoteLiveProgram = useMemo(() => {
+    if (!isControllingRemote || !remoteLiveFeed?.simGcodeCompact) return null;
+    const rawLines = remoteLiveFeed.simGcodeCompact.split(/\r?\n/);
+    return buildProgramFromGcodeLines(
+      rawLines,
+      remoteLiveCutMeta?.estimatedSeconds ?? gcodeProgram.estimatedSeconds
+    );
+  }, [
+    isControllingRemote,
+    remoteLiveFeed?.simGcodeCompact,
+    remoteLiveCutMeta?.estimatedSeconds,
+    gcodeProgram.estimatedSeconds,
+    machine.sMax,
+    sheetConfig.widthMm,
+    sheetConfig.heightMm,
+  ]);
+
+  // Piece count per sheet for the live all-sheets progress bar
+  const sheetPanelCounts = useMemo(() => {
+    const counts = Array.from({ length: Math.max(1, sheetCount) }, () => 0);
+    for (const p of panels) {
+      if (p.hidden) continue;
+      const idx = Math.max(0, Math.min(counts.length - 1, p.sheetIndex ?? 0));
+      counts[idx]++;
+    }
+    return counts;
+  }, [panels, sheetCount]);
+
+  // Reset completed sheet markers when switching to a brand new project name
+  const prevProjectNameForSheetsRef = useRef(projectName);
+  useEffect(() => {
+    if (prevProjectNameForSheetsRef.current !== projectName) {
+      prevProjectNameForSheetsRef.current = projectName;
+      setCompletedSheetIndices([]);
+    }
+  }, [projectName]);
+
+  // Compute local LiveCutMeta (for desktop GCodeSimulatorViewport + publishing to Remote PC & iPhone)
+  const localLiveCutMeta: LiveCutMeta = useMemo(() => {
+    const isCuttingNow = Boolean(machineState.jobRunning || machineState.jobPaused);
+    const snap = activeCutSession;
+    const curSheetIdx = isCuttingNow && snap ? snap.sheetIndex : activeSheetIndex;
+    const totalSheets = Math.max(1, isCuttingNow && snap ? snap.sheetCount : sheetCount);
+    const prog = isCuttingNow && snap ? snap.program : gcodeProgram;
+
+    const jobTotal = Math.max(
+      1,
+      machineState.jobLineTotal || prog.executableLineCount || prog.lines.length
+    );
+    const pct = isCuttingNow
+      ? Math.min(100, Math.round((machineState.jobLineCurrent / jobTotal) * 100))
+      : 0;
+
+    // Identify exact active part currently being cut from activeLineIndex or jobLineCurrent
+    let activePartLabel: string | undefined;
+    let activeLayerName: string | undefined;
+    if (isCuttingNow && prog.segments.length > 0) {
+      let segMatch: GCodeSegment | undefined;
+      if (machineState.activeLineIndex >= 0) {
+        for (let i = prog.segments.length - 1; i >= 0; i--) {
+          if (prog.segments[i].lineIndex <= machineState.activeLineIndex) {
+            segMatch = prog.segments[i];
+            break;
+          }
+        }
+      }
+      if (!segMatch && machineState.jobLineCurrent > 0) {
+        for (let i = prog.segments.length - 1; i >= 0; i--) {
+          if ((prog.segments[i].execLineIndex ?? 0) <= machineState.jobLineCurrent) {
+            segMatch = prog.segments[i];
+            break;
+          }
+        }
+      }
+      if (!segMatch) segMatch = prog.segments[0];
+      activePartLabel = segMatch?.panelLabel;
+      activeLayerName = segMatch?.layerName;
+    }
+
+    const sheets: LiveCutSheetSummary[] = Array.from({ length: totalSheets }, (_, i) => {
+      const isCurCut = isCuttingNow && i === curSheetIdx;
+      const isDone = completedSheetIndices.includes(i);
+      return {
+        index: i,
+        label: `Chapa ${i + 1}`,
+        panelCount: sheetPanelCounts[i] ?? 0,
+        status: isCurCut ? 'cutting' : isDone ? 'done' : 'pending',
+        progressPct: isCurCut ? pct : isDone ? 100 : 0,
+      };
+    });
+
+    const startedAtMs = isCuttingNow && snap ? snap.startedAtMs : undefined;
+    const elapsedSeconds = startedAtMs ? Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)) : 0;
+    const estimatedSeconds = Math.max(
+      1,
+      (isCuttingNow && snap ? snap.estimatedSeconds : prog.estimatedSeconds) || 1
+    );
+    const lastEv = lastCompletedEventRef.current;
+
+    return {
+      sheetIndex: curSheetIdx,
+      sheetCount: totalSheets,
+      sheets,
+      startedAtMs,
+      elapsedSeconds,
+      estimatedSeconds,
+      activePartLabel,
+      activeLayerName,
+      execLineTotal: prog.executableLineCount || jobTotal,
+      completedEventId: lastEv?.id,
+      completedProjectName: lastEv?.projectName,
+      completedSheetIndex: lastEv?.sheetIndex,
+      completedOutcome: lastEv?.outcome,
+    };
+  }, [
+    machineState.jobRunning,
+    machineState.jobPaused,
+    machineState.jobLineCurrent,
+    machineState.jobLineTotal,
+    machineState.activeLineIndex,
+    activeCutSession,
+    activeSheetIndex,
+    sheetCount,
+    gcodeProgram,
+    completedSheetIndices,
+    sheetPanelCounts,
+  ]);
+
   const captureWorkspaceSnapshot = (): WorkspaceSnapshot => ({
     panels,
     textElements,
@@ -2019,36 +2713,26 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleQuickImportFile = async (file: File) => {
-    const lower = file.name.toLowerCase();
-    const baseName = file.name.replace(/\.[^.]+$/, '');
     try {
-      if (lower.endsWith('.lac')) {
-        const buf = await file.arrayBuffer();
-        const res = await parseLacToProject(buf, file.name);
-        handleImportLacProject(res);
-      } else if (lower.endsWith('.3mf')) {
-        const buf = await file.arrayBuffer();
-        const res = await parse3mfToPanels(buf, file.name);
-        handleImportPanels(res.panels, baseName);
-      } else if (lower.endsWith('.svg')) {
-        const txt = await file.text();
-        const parsed = parseSvgToPanels(txt, baseName);
-        if (parsed.length === 0) notify('Nenhum vetor SVG encontrado.');
-        else handleImportPanels(parsed, baseName, txt);
-      } else if (lower.endsWith('.dxf')) {
-        const txt = await file.text();
-        const parsed = parseDxfToPanels(txt, baseName);
-        if (parsed.length === 0) notify('Nenhum vetor DXF encontrado.');
-        else handleImportPanels(parsed, baseName);
-      } else if (lower.endsWith('.json')) {
-        const txt = await file.text();
-        handleImportEditableJson(txt);
-      } else if (file.type.startsWith('image/')) {
+      if (file.type.startsWith('image/')) {
         setActiveTab('vectorizer');
         notify('Imagem detectada — use o Vetorizador ou Padrões, Foto & Texto para ajustar o contraste.');
-      } else {
-        notify('Formato suportado: SVG, DXF, 3MF, .LAC, .lasercraft.json ou imagens.');
+        return;
       }
+      if (file.name.toLowerCase().endsWith('.json')) {
+        const txt = await file.text();
+        try {
+          const parsed = JSON.parse(txt) as Record<string, unknown>;
+          if (parsed && (parsed.parametricSpec || parsed.svgSource || parsed.format === 'cut-and-grave-project')) {
+            handleImportEditableJson(txt);
+            return;
+          }
+        } catch {
+          // Fall through to universal importer
+        }
+      }
+      const res = await importExternalProjectFile(file);
+      handleImportUniversalResult(res, res.panels.length > 1 ? 'split' : '2d');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro ao importar arquivo.');
     }
@@ -2703,14 +3387,86 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     }
   };
 
+  const handleRequestPushNotifications = async () => {
+    unlockAudioEngine();
+    const res = await requestPushNotificationPermission();
+    setPushPerm(res);
+    if (res === 'granted') {
+      notify('Notificações Push ativadas! Você será avisado assim que o corte finalizar.');
+      void sendCutPushNotification({
+        title: 'Alertas Ativados · Cut And Grave',
+        body: 'Você receberá uma notificação Push e sinal sonoro quando cada corte terminar.',
+        tag: 'cag-push-test',
+      });
+    } else if (res === 'denied') {
+      notify('Notificações bloqueadas pelo navegador — libere nas configurações do site.');
+    } else {
+      notify('Notificações Push não suportadas neste navegador.');
+    }
+  };
+
   const handleRequestStartCut = (linesToRun: string[]) => {
+    if (isControllingRemote && activeRemoteStation) {
+      if (!user) {
+        setAccountOpen(true);
+        notify('Faça login para enviar o corte à máquina remota.');
+        return;
+      }
+      void dispatchRemoteCutJob({
+        targetStationId: activeRemoteStation.id,
+        targetStationName: activeRemoteStation.stationName,
+        senderInstanceLabel: instanceLabel,
+        projectName,
+        materialName: material.name,
+        machineName: activeRemoteStation.machineName || machine.name,
+        gcodeLines: linesToRun,
+        estimatedSeconds: gcodeProgram.estimatedSeconds || costMetrics.estimatedSeconds,
+      })
+        .then((created) => {
+          notify(
+            `Corte "${created.projectName}" iniciado na máquina remota "${activeRemoteStation.stationName}" (${created.totalLines} linhas)!`
+          );
+        })
+        .catch((err) => {
+          notify(
+            err instanceof Error
+              ? err.message
+              : `Erro ao enviar corte para "${activeRemoteStation.stationName}".`
+          );
+        });
+      void logUserActivity({
+        category: 'machine',
+        action: 'machine.remote_dispatch',
+        summary: `Corte remoto iniciado em "${activeRemoteStation.stationName}" · ${linesToRun.length} linhas`,
+        instanceId,
+      });
+      return;
+    }
     if (!machineSetupConfirmed) {
       handleOpenMachineSetupModal(true);
       return;
     }
+    const lockedProgram =
+      linesToRun === gcodeProgram.lines
+        ? gcodeProgram
+        : buildProgramFromGcodeLines(
+            linesToRun,
+            gcodeProgram.estimatedSeconds || costMetrics.estimatedSeconds || 60
+          );
     const runDirect = () => {
+      setActiveCutSession({
+        sheetIndex: activeSheetIndex,
+        sheetCount,
+        program: lockedProgram,
+        startedAtMs: Date.now(),
+        estimatedSeconds: lockedProgram.estimatedSeconds || costMetrics.estimatedSeconds || 60,
+        projectName,
+        materialName: material.name,
+        machineName: machine.name,
+      });
       void grblController.startJob(linesToRun, { machine, startFrom }).then((res) => {
         if (!res.ok && res.error) {
+          setActiveCutSession(null);
           notify(res.error);
         }
       });
@@ -2725,7 +3481,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         materialName: material.name,
         machineName: machine.name,
         gcodeLines: linesToRun,
-        estimatedSeconds: gcodeProgram.estimatedSeconds || costMetrics.estimatedSeconds,
+        estimatedSeconds: lockedProgram.estimatedSeconds || costMetrics.estimatedSeconds,
       }).catch(() => {
         runDirect();
       });
@@ -2791,10 +3547,37 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         jobOrigin,
         sheetHeightMm: sheetConfig.heightMm,
       });
-      void grblController.startJob(freshProgram.lines, { machine: nextMachine, startFrom }).then((res) => {
-        if (!res.ok && res.error) notify(res.error);
-      });
-      notify(`Máquina confirmada (${nextMachine.laserPowerWatts}W) — iniciando gravação seguida de corte!`);
+      if (isControllingRemote && activeRemoteStation) {
+        void dispatchRemoteCutJob({
+          targetStationId: activeRemoteStation.id,
+          targetStationName: activeRemoteStation.stationName,
+          senderInstanceLabel: instanceLabel,
+          projectName,
+          materialName: material.name,
+          machineName: nextMachine.name,
+          gcodeLines: freshProgram.lines,
+          estimatedSeconds: freshProgram.estimatedSeconds || costMetrics.estimatedSeconds,
+        });
+        notify(`Máquina confirmada (${nextMachine.laserPowerWatts}W) — enviando corte para "${activeRemoteStation.stationName}"!`);
+      } else {
+        setActiveCutSession({
+          sheetIndex: activeSheetIndex,
+          sheetCount,
+          program: freshProgram,
+          startedAtMs: Date.now(),
+          estimatedSeconds: freshProgram.estimatedSeconds || costMetrics.estimatedSeconds || 60,
+          projectName,
+          materialName: material.name,
+          machineName: nextMachine.name,
+        });
+        void grblController.startJob(freshProgram.lines, { machine: nextMachine, startFrom }).then((res) => {
+          if (!res.ok && res.error) {
+            setActiveCutSession(null);
+            notify(res.error);
+          }
+        });
+        notify(`Máquina confirmada (${nextMachine.laserPowerWatts}W) — iniciando gravação seguida de corte!`);
+      }
     } else {
       notify(`Máquina salva: ${nextMachine.name} (${nextMachine.laserPowerWatts}W) · ${rec.shortLabel}.`);
     }
@@ -2829,17 +3612,159 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   const handleImportPanels = (imported: CadPanel[], name: string, rawSvg?: string) => {
     pushHistory();
-    const packed = packPanelsIntoSheets(imported, sheetConfig);
+    const { panels: assembled, report } = autoReassemblePanels3D(
+      imported,
+      material.thicknessMm,
+      'auto'
+    );
+    const packed = packPanelsIntoSheets(assembled, sheetConfig);
     setPanels(packed);
     setLastFixDetails([]);
     setSourceType('imported-cad');
     setProjectName(name);
     setRawSvgSource(rawSvg ?? exportToSvg(packed, layers));
+    setReassemblySummary(report.summary);
     setAiAudit(null);
     setFocusedIssueId(null);
     setActiveSheetIndex(0);
     const total = getTotalSheetCount(packed, textElements);
-    notify(`Projeto "${name}" importado em ${total} chapa(s) — varredura de regras concluída.`);
+    notify(`Projeto "${name}" importado (${packed.length} peça(s) em ${total} chapa(s)) — ${report.summary}`);
+  };
+
+  const handleImportUniversalResult = (
+    res: UniversalImportResult,
+    targetViewport: '2d' | '3d' | 'split' = 'split'
+  ) => {
+    pushHistory();
+    const targetSheet = res.sheetConfig ?? sheetConfig;
+    if (res.sheetConfig) setSheetConfig(res.sheetConfig);
+    const effectiveThickness = res.material?.thicknessMm ?? res.detectedThicknessMm ?? material.thicknessMm;
+    if (res.material) {
+      setMaterial(res.material);
+    } else if (res.detectedThicknessMm && Math.abs(res.detectedThicknessMm - material.thicknessMm) >= 0.3) {
+      const matchedPreset = materials.find(
+        (m) => m.category === material.category && Math.abs(m.thicknessMm - res.detectedThicknessMm!) < 0.25
+      );
+      if (matchedPreset) setMaterial(matchedPreset);
+    }
+    if (res.machine) setMachine(res.machine);
+    if (res.layers && res.layers.length > 0) setLayers(res.layers);
+    if (res.patternConfig) setPatternConfig(res.patternConfig);
+    if (res.textElements) setTextElements(res.textElements);
+    if (res.artworkElements) setArtworkElements(res.artworkElements);
+    if (res.boxSpec) {
+      setBoxSpec(res.boxSpec);
+      setSourceType('parametric-box');
+    } else {
+      setSourceType('imported-cad');
+    }
+
+    let assembledPanels = res.panels;
+    let summaryText = res.summary;
+    if (!res.preserveExisting3D) {
+      const auto = autoReassemblePanels3D(res.panels, effectiveThickness, 'auto');
+      assembledPanels = auto.panels;
+      summaryText = auto.report.summary;
+    }
+
+    const nextPanels = res.preserveExisting3D
+      ? assembledPanels
+      : packPanelsIntoSheets(assembledPanels, targetSheet);
+
+    setPanels(nextPanels);
+    setSelectedPanelId(nextPanels[0]?.id ?? null);
+    setSelectedPanelIds(nextPanels[0] ? [nextPanels[0].id] : []);
+    setLastFixDetails([]);
+    setProjectName(res.name);
+    setRawSvgSource(res.rawSvg ?? exportToSvg(nextPanels, res.layers ?? layers));
+    setReassemblySummary(summaryText);
+    setAiAudit(null);
+    setFocusedIssueId(null);
+    setActiveSheetIndex(0);
+    setViewportMode(targetViewport);
+    notify(`${res.formatLabel}: ${res.name} (${nextPanels.length} peça(s)) · ${summaryText}`);
+    void logUserActivity({
+      category: 'project',
+      action: `project.import_${res.formatId}`,
+      summary: `Projeto externo "${res.name}" (${res.formatLabel}) importado com ${nextPanels.length} peça(s)`,
+      instanceId,
+    });
+  };
+
+  const handleCommitExternalImport = (payload: ExternalImportCommitPayload) => {
+    pushHistory();
+    const { result, panels: importedPanels, projectName: nextName, reassemblyReport, applyDetectedThicknessMm, autoNest2D, targetViewport } = payload;
+    const targetSheet = result.sheetConfig ?? sheetConfig;
+    if (result.sheetConfig) setSheetConfig(result.sheetConfig);
+    if (result.material) {
+      setMaterial(result.material);
+    } else if (applyDetectedThicknessMm) {
+      const matchingPreset = materials.find(
+        (m) => m.category === material.category && Math.abs(m.thicknessMm - applyDetectedThicknessMm) < 0.25
+      );
+      if (matchingPreset) {
+        setMaterial(matchingPreset);
+      } else {
+        setMaterial((prev) => ({
+          ...prev,
+          thicknessMm: applyDetectedThicknessMm,
+          name: `${prev.name.replace(/\s*\d+(\.\d+)?\s*mm/i, '')} ${applyDetectedThicknessMm.toFixed(1)}mm`,
+        }));
+      }
+    }
+    if (result.machine) setMachine(result.machine);
+    if (result.layers && result.layers.length > 0) setLayers(result.layers);
+    if (result.patternConfig) setPatternConfig(result.patternConfig);
+    if (result.textElements) setTextElements(result.textElements);
+    if (result.artworkElements) setArtworkElements(result.artworkElements);
+    if (result.boxSpec) {
+      setBoxSpec(result.boxSpec);
+      setSourceType('parametric-box');
+    } else {
+      setSourceType('imported-cad');
+    }
+
+    const finalPanels = autoNest2D
+      ? packPanelsIntoSheets(importedPanels, targetSheet)
+      : importedPanels;
+
+    setPanels(finalPanels);
+    setSelectedPanelId(finalPanels[0]?.id ?? null);
+    setSelectedPanelIds(finalPanels[0] ? [finalPanels[0].id] : []);
+    setLastFixDetails([]);
+    setProjectName(nextName);
+    setRawSvgSource(result.rawSvg ?? exportToSvg(finalPanels, result.layers ?? layers));
+    setReassemblySummary(reassemblyReport.summary);
+    setAiAudit(null);
+    setFocusedIssueId(null);
+    setActiveSheetIndex(0);
+    setViewportMode(targetViewport);
+    notify(`${result.formatLabel} importado: ${finalPanels.length} peça(s) · ${reassemblyReport.summary}`);
+    void logUserActivity({
+      category: 'project',
+      action: `project.import_${result.formatId}`,
+      summary: `Projeto "${nextName}" (${result.formatLabel}) importado e remontado (${reassemblyReport.modeUsed})`,
+      instanceId,
+    });
+  };
+
+  const handleUpdatePanel3D = (panelId: string, transform3D: PanelTransform3D) => {
+    pushHistory();
+    setPanels((prev) =>
+      prev.map((p) => (p.id === panelId ? { ...p, transform3D } : p))
+    );
+  };
+
+  const handleAutoReassemble3D = (mode: ReassemblyMode) => {
+    pushHistory();
+    const { panels: assembled, report } = autoReassemblePanels3D(
+      panels,
+      material.thicknessMm,
+      mode
+    );
+    setPanels(assembled);
+    setReassemblySummary(report.summary);
+    notify(report.summary);
   };
 
   const handleImportLacProject = (res: LacImportResult) => {
@@ -3738,31 +4663,24 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   // 5. Live Bidirectional Remote Workspace Sync (Firestore remoteWorkspaces/{syncStationId})
   const remoteActionExecutorsRef = useRef({
-    toggleFocusOn: async (powerPct?: number) => {
-      const p = powerPct ?? alignmentConfig.focusPowerPct;
-      setFocusRemainingSec(alignmentConfig.autoOffSeconds);
-      setFocusActive(true);
-      await grblController.toggleFocusAim(true, machine, p);
-    },
-    toggleFocusOff: async () => {
-      setFocusActive(false);
-      await grblController.toggleFocusAim(false, machine);
-    },
-    runFrame: async (action: RemoteLiveAction) => {
-      if (action.powerPct !== undefined || action.speedMmMin !== undefined || action.mode) {
-        handleChangeAlignmentConfig({
-          ...(action.powerPct !== undefined ? { focusPowerPct: action.powerPct } : {}),
-          ...(action.speedMmMin !== undefined ? { frameSpeedMmMin: action.speedMmMin } : {}),
-          ...(action.mode ? { frameMode: action.mode } : {}),
-          ...(action.withLaser !== undefined ? { frameWithLaser: action.withLaser } : {}),
-        });
-      }
-      await handleRunFrame(action.mode);
-    },
-    stopFrame: () => handleStopFrame(),
-    home: async () => {
-      await grblController.sendCommand('$H');
-    },
+    toggleFocusOn: async (_powerPct?: number) => {},
+    toggleFocusOff: async () => {},
+    runFrame: async (_action: RemoteLiveAction) => {},
+    stopFrame: () => {},
+    home: async () => {},
+    connectUsb: async (_autoHome?: boolean) => {},
+    connectVirtual: () => {},
+    disconnect: async () => {},
+    jog: async (_axis: 'X' | 'Y' | 'Z', _distanceMm: number, _feedMmMin?: number) => {},
+    setWorkOrigin: async () => {},
+    goToOrigin: async () => {},
+    sendCommand: async (_command: string) => {},
+    runMacro: async (_macroName: string, _macroGcode: string) => {},
+    pauseJob: async () => {},
+    resumeJob: async () => {},
+    emergencyStop: async () => {},
+    feedOverride: async (_deltaPct: number) => {},
+    powerOverride: async (_deltaPct: number) => {},
   });
   remoteActionExecutorsRef.current = {
     toggleFocusOn: async (powerPct?: number) => {
@@ -3788,7 +4706,62 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     },
     stopFrame: () => handleStopFrame(),
     home: async () => {
-      await grblController.sendCommand('$H');
+      await grblController.home();
+    },
+    connectUsb: async (autoHome = true) => {
+      if (machineState.connected) {
+        notify('Máquina USB já está conectada nesta estação.');
+        void pushHostLiveFeedRef.current();
+        return;
+      }
+      const res = await grblController.connectWebSerialAuto(machine, {
+        autoHome,
+        silentOnly: true,
+      });
+      if (!res.ok && res.error) {
+        notify(res.error);
+      } else {
+        notify('Porta USB padrão conectada automaticamente via comando remoto!');
+      }
+      window.setTimeout(() => void pushHostLiveFeedRef.current(), 350);
+    },
+    connectVirtual: () => {
+      grblController.connectVirtual(machine);
+      window.setTimeout(() => void pushHostLiveFeedRef.current(), 250);
+    },
+    disconnect: async () => {
+      await grblController.disconnect();
+      window.setTimeout(() => void pushHostLiveFeedRef.current(), 250);
+    },
+    jog: async (axis, distanceMm, feedMmMin) => {
+      await grblController.jog(axis, distanceMm, feedMmMin);
+    },
+    setWorkOrigin: async () => {
+      await grblController.setWorkOrigin();
+    },
+    goToOrigin: async () => {
+      await grblController.goToOrigin();
+    },
+    sendCommand: async (command) => {
+      await grblController.sendCommand(command);
+    },
+    runMacro: async (macroName, macroGcode) => {
+      await grblController.runMacroLines(macroName, macroGcode);
+    },
+    pauseJob: async () => {
+      await grblController.pauseJob();
+    },
+    resumeJob: async () => {
+      await grblController.resumeJob();
+    },
+    emergencyStop: async () => {
+      await grblController.emergencyStop();
+    },
+    feedOverride: async (deltaPct) => {
+      await grblController.adjustFeedOverride(deltaPct);
+    },
+    powerOverride: async (deltaPct) => {
+      await grblController.adjustPowerOverride(deltaPct);
     },
   };
 
@@ -3805,7 +4778,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     const unsub = subscribeRemoteStationWorkspace(syncStationId, (docState) => {
       if (!docState) return;
 
-      // Host PC: execute live remote hardware actions (Focus, Framing, Stop, Home)
+      // Host PC: execute ALL live remote hardware actions sent by a remote Controller PC
       if (syncStationId === instanceId && docState.pendingActionJson) {
         try {
           const action = JSON.parse(docState.pendingActionJson) as RemoteLiveAction;
@@ -3817,21 +4790,90 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             lastHandledRemoteActionIdRef.current = action.id;
             void acknowledgeRemoteWorkspaceAction(instanceId, action.id).catch(() => {});
             const exec = remoteActionExecutorsRef.current;
-            if (action.type === 'focus_on') {
-              void exec.toggleFocusOn(action.powerPct);
-              notify(`Comando remoto (${action.requestedByLabel}): Ponto de Foco ligado.`);
-            } else if (action.type === 'focus_off') {
-              void exec.toggleFocusOff();
-              notify(`Comando remoto (${action.requestedByLabel}): Ponto de Foco desligado.`);
-            } else if (action.type === 'frame_run') {
-              void exec.runFrame(action);
-              notify(`Comando remoto (${action.requestedByLabel}): Framing iniciado.`);
-            } else if (action.type === 'frame_stop') {
-              exec.stopFrame();
-              notify(`Comando remoto (${action.requestedByLabel}): Framing parado (M5).`);
-            } else if (action.type === 'home') {
-              void exec.home();
-              notify(`Comando remoto (${action.requestedByLabel}): Home ($H) iniciado.`);
+            const from = action.requestedByLabel || 'PC Remoto';
+            switch (action.type) {
+              case 'focus_on':
+                void exec.toggleFocusOn(action.powerPct);
+                notify(`Comando remoto (${from}): Ponto de Foco ligado.`);
+                break;
+              case 'focus_off':
+                void exec.toggleFocusOff();
+                notify(`Comando remoto (${from}): Ponto de Foco desligado.`);
+                break;
+              case 'frame_run':
+                void exec.runFrame(action);
+                notify(`Comando remoto (${from}): Framing iniciado.`);
+                break;
+              case 'frame_stop':
+                exec.stopFrame();
+                notify(`Comando remoto (${from}): Framing parado (M5).`);
+                break;
+              case 'home':
+                void exec.home();
+                notify(`Comando remoto (${from}): Home ($H) iniciado.`);
+                break;
+              case 'connect_usb':
+                notify(`Comando remoto (${from}): Conectando à porta USB padrão...`);
+                void exec.connectUsb(action.autoHome ?? true);
+                break;
+              case 'connect_virtual':
+                exec.connectVirtual();
+                notify(`Comando remoto (${from}): GRBL Virtual ativado.`);
+                break;
+              case 'disconnect':
+                void exec.disconnect();
+                notify(`Comando remoto (${from}): Máquina USB desconectada.`);
+                break;
+              case 'jog':
+                if (action.axis && typeof action.distanceMm === 'number') {
+                  void exec.jog(action.axis, action.distanceMm, action.feedMmMin);
+                  notify(`Comando remoto (${from}): Jog ${action.axis}${action.distanceMm >= 0 ? '+' : ''}${action.distanceMm}mm.`);
+                }
+                break;
+              case 'set_work_origin':
+                void exec.setWorkOrigin();
+                notify(`Comando remoto (${from}): Origem G92 definida.`);
+                break;
+              case 'go_to_origin':
+                void exec.goToOrigin();
+                notify(`Comando remoto (${from}): Retornando à origem (X0 Y0).`);
+                break;
+              case 'send_command':
+                if (action.command) {
+                  void exec.sendCommand(action.command);
+                  notify(`Comando remoto (${from}): ${action.command}`);
+                }
+                break;
+              case 'run_macro':
+                if (action.macroGcode) {
+                  void exec.runMacro(action.macroName || 'Macro Remota', action.macroGcode);
+                  notify(`Comando remoto (${from}): Macro "${action.macroName || 'Remota'}" executada.`);
+                }
+                break;
+              case 'pause_job':
+                void exec.pauseJob();
+                notify(`Comando remoto (${from}): Corte pausado (!).`);
+                break;
+              case 'resume_job':
+                void exec.resumeJob();
+                notify(`Comando remoto (${from}): Corte retomado (~).`);
+                break;
+              case 'emergency_stop':
+                void exec.emergencyStop();
+                notify(`Comando remoto (${from}): PARADA DE EMERGÊNCIA acionada!`);
+                break;
+              case 'feed_override':
+                if (typeof action.deltaPct === 'number') {
+                  void exec.feedOverride(action.deltaPct);
+                  notify(`Comando remoto (${from}): Velocidade ${action.deltaPct > 0 ? '+' : ''}${action.deltaPct}%.`);
+                }
+                break;
+              case 'power_override':
+                if (typeof action.deltaPct === 'number') {
+                  void exec.powerOverride(action.deltaPct);
+                  notify(`Comando remoto (${from}): Potência ${action.deltaPct > 0 ? '+' : ''}${action.deltaPct}%.`);
+                }
+                break;
             }
           }
         } catch {
@@ -3928,6 +4970,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     projectName,
     sheetConfig,
     gcodeLines: gcodeProgram.lines,
+    activeCutSession,
+    liveCutMeta: localLiveCutMeta,
     cameraDeviceId: cameraOverlay.deviceId,
   });
   liveFeedStateRef.current = {
@@ -3939,6 +4983,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     projectName,
     sheetConfig,
     gcodeLines: gcodeProgram.lines,
+    activeCutSession,
+    liveCutMeta: localLiveCutMeta,
     cameraDeviceId: cameraOverlay.deviceId,
   };
 
@@ -3968,10 +5014,41 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   const pushHostLiveFeedNow = async (opts?: { forceGcode?: boolean; clearCameraCommand?: boolean }) => {
     const s = liveFeedStateRef.current;
-    const gcodeSig = `${s.projectName}|${s.gcodeLines.length}|${s.gcodeLines[0] ?? ''}|${s.gcodeLines[s.gcodeLines.length - 1] ?? ''}`;
+    const isCutting = Boolean(s.machineState.jobRunning || s.machineState.jobPaused);
+    // CRITICAL: While cutting, ALWAYS stream the immutable activeCutSession's exact sheet G-Code (never the wrong sheet!)
+    const sourceLines =
+      isCutting && s.activeCutSession
+        ? s.activeCutSession.program.lines
+        : s.gcodeLines;
+    const liveProject =
+      isCutting && s.activeCutSession ? s.activeCutSession.projectName : s.projectName;
+    const liveMaterial =
+      isCutting && s.activeCutSession ? s.activeCutSession.materialName : s.material.name;
+    const liveMachine =
+      isCutting && s.activeCutSession ? s.activeCutSession.machineName : s.machine.name;
+
+    const freshMeta: LiveCutMeta = {
+      ...s.liveCutMeta,
+      elapsedSeconds: s.liveCutMeta.startedAtMs
+        ? Math.max(0, Math.floor((Date.now() - s.liveCutMeta.startedAtMs) / 1000))
+        : s.liveCutMeta.elapsedSeconds,
+    };
+
+    const gcodeSig = [
+      liveProject,
+      sourceLines.length,
+      freshMeta.sheetIndex,
+      freshMeta.sheetCount,
+      freshMeta.activePartLabel ?? '',
+      freshMeta.completedEventId ?? '',
+      freshMeta.sheets.map((sh) => `${sh.index}:${sh.status}`).join(','),
+      sourceLines[0] ?? '',
+      sourceLines[sourceLines.length - 1] ?? '',
+    ].join('|');
+
     let simGcodeCompact: string | undefined;
     if (opts?.forceGcode || gcodeSig !== lastPublishedLiveGcodeSigRef.current) {
-      simGcodeCompact = compactGcodeForLiveFeed(s.gcodeLines);
+      simGcodeCompact = compactGcodeForLiveFeed(sourceLines, freshMeta);
       lastPublishedLiveGcodeSigRef.current = gcodeSig;
     }
     const frameDataUrl = s.webcamActive ? captureCompactWebcamFrame() : undefined;
@@ -3999,9 +5076,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         jobLineCurrent: s.machineState.jobLineCurrent,
         jobLineTotal: s.machineState.jobLineTotal,
         progressPct,
-        projectName: s.projectName || 'Projeto Laser',
-        materialName: s.material.name || 'MDF 3mm',
-        machineName: s.machine.name || 'Laser GRBL',
+        projectName: liveProject || 'Projeto Laser',
+        materialName: liveMaterial || 'MDF 3mm',
+        machineName: liveMachine || 'Laser GRBL',
         sheetWidthMm: s.sheetConfig.widthMm,
         sheetHeightMm: s.sheetConfig.heightMm,
         simGcodeCompact,
@@ -4014,22 +5091,23 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const pushHostLiveFeedRef = useRef(pushHostLiveFeedNow);
   pushHostLiveFeedRef.current = pushHostLiveFeedNow;
 
-  // Remote Controller PC: subscribe to the target Host PC's live webcam + GRBL telemetry feed
+  // Remote Controller PC (or any PC not connected to a laser): subscribe to the laser-connected Host PC's live feed
   useEffect(() => {
-    if (!user || !activeRemoteStationId || activeRemoteStationId === instanceId) {
+    if (!user || !subscribedLiveFeedStationId || subscribedLiveFeedStationId === instanceId) {
       setRemoteLiveFeed(null);
       return;
     }
-    const unsub = subscribeRemoteLiveFeed(activeRemoteStationId, (feed) => {
+    const unsub = subscribeRemoteLiveFeed(subscribedLiveFeedStationId, (feed) => {
       setRemoteLiveFeed(feed);
     });
     return () => unsub();
-  }, [user, activeRemoteStationId, instanceId]);
+  }, [user, subscribedLiveFeedStationId, instanceId]);
 
+  // ONLY a PC hosting a laser station or physically connected to a laser publishes live feeds (prevents unconnected PCs from hijacking cameras!)
   const isActingAsLiveHost = Boolean(
     user &&
       (!activeRemoteStationId || activeRemoteStationId === instanceId) &&
-      (hostStationEnabled || machineState.connected || webcamActive)
+      (hostStationEnabled || machineState.connected)
   );
 
   // Host PC: listen for remote camera start/stop/snapshot commands from Remote PC or iPhone
@@ -4070,28 +5148,36 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (!isActingAsLiveHost) return;
     const t = window.setTimeout(() => {
       void pushHostLiveFeedRef.current();
-    }, 450);
+    }, 380);
     return () => window.clearTimeout(t);
   }, [
     isActingAsLiveHost,
+    instanceLabel,
     webcamActive,
     machineState.connected,
     machineState.status,
     machineState.jobRunning,
     machineState.jobPaused,
+    machineState.wpos.x,
+    machineState.wpos.y,
+    machineState.wpos.z,
+    machineState.liveSpindleS,
     projectName,
     gcodeProgram.lines.length,
     sheetConfig.widthMm,
     sheetConfig.heightMm,
+    localLiveCutMeta.sheetIndex,
+    localLiveCutMeta.activePartLabel,
+    completedSheetIndices.length,
   ]);
 
-  // Host PC: periodic 1.8s live streaming loop ONLY while webcam is on or laser job is actively running
+  // Host PC: periodic 1.2s live streaming loop while webcam is on or laser job is actively running
   useEffect(() => {
     if (!isActingAsLiveHost) return;
     if (!webcamActive && !machineState.jobRunning && !machineState.jobPaused) return;
     const timer = window.setInterval(() => {
       void pushHostLiveFeedRef.current();
-    }, 1800);
+    }, 1200);
     return () => window.clearInterval(timer);
   }, [isActingAsLiveHost, webcamActive, machineState.jobRunning, machineState.jobPaused]);
 
@@ -4508,64 +5594,78 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
         {/* Zone 3: Strategic Machine Status Green LED, Sound Alert Toggle, App iPhone / PWA Install & Primary CTA */}
         <div className="flex items-center gap-2 shrink-0">
-          {/* Strategic Machine Connection Green LED / Quick Conectar USB Trigger */}
+          {/* Strategic Machine Connection Green LED / Quick Conectar USB Trigger (Local or Remote) */}
           <button
             type="button"
             onClick={() => {
               setActiveTab('machine');
-              if (!machineState.connected) {
-                void grblController.connectWebSerialAuto(machine, { autoHome: true }).then((res) => {
+              if (!effectiveMachineState.connected) {
+                void handleMachineConnectUsb(false, true).then((res) => {
                   if (!res.ok && res.error) notify(res.error);
                 });
               }
             }}
             className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
-              machineState.connected
-                ? machineState.status === 'Alarm'
+              effectiveMachineState.connected
+                ? effectiveMachineState.status === 'Alarm'
                   ? 'border-red-500/50 bg-red-500/15 text-red-200'
-                  : machineState.status === 'Hold'
+                  : effectiveMachineState.status === 'Hold'
                     ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
-                    : 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] hover:border-[var(--accent)]'
+                    : isControllingRemote
+                      ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
+                      : 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                : isControllingRemote
+                  ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20'
+                  : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] hover:border-[var(--accent)]'
             }`}
             title={
-              machineState.connected
-                ? `Máquina conectada (${machineState.portLabel}) — clique para abrir o controle`
-                : 'Clique para autodetetar porta USB, executar handshake GRBL ($I/$100/$101/$110/$130), fazer Auto-Home e alinhar a chapa em (0,0)'
+              effectiveMachineState.connected
+                ? `Máquina conectada (${effectiveMachineState.portLabel}) — clique para abrir o controle`
+                : isControllingRemote
+                  ? `Clique para conectar automaticamente a porta USB padrão na máquina remota "${remoteLabel}"`
+                  : 'Clique para autodetetar porta USB, executar handshake GRBL ($I/$100/$101/$110/$130), fazer Auto-Home e alinhar a chapa em (0,0)'
             }
           >
             <span className="relative flex h-2.5 w-2.5 shrink-0">
-              {machineState.connected && machineState.status !== 'Alarm' && (
+              {effectiveMachineState.connected && effectiveMachineState.status !== 'Alarm' && (
                 <span
                   className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${
-                    machineState.status === 'Hold'
+                    effectiveMachineState.status === 'Hold'
                       ? 'bg-amber-400 animate-ping'
-                      : 'bg-emerald-400 animate-ping'
+                      : isControllingRemote
+                        ? 'bg-cyan-400 animate-ping'
+                        : 'bg-emerald-400 animate-ping'
                   }`}
                 />
               )}
               <span
                 className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
-                  machineState.connected
-                    ? machineState.status === 'Alarm'
+                  effectiveMachineState.connected
+                    ? effectiveMachineState.status === 'Alarm'
                       ? 'bg-red-500 shadow-[0_0_10px_#ef4444]'
-                      : machineState.status === 'Hold'
+                      : effectiveMachineState.status === 'Hold'
                         ? 'bg-amber-400 shadow-[0_0_10px_#fbbf24]'
-                        : 'bg-emerald-400 shadow-[0_0_10px_#34d399]'
+                        : isControllingRemote
+                          ? 'bg-cyan-400 shadow-[0_0_10px_#22d3ee]'
+                          : 'bg-emerald-400 shadow-[0_0_10px_#34d399]'
                     : 'bg-slate-600'
                 }`}
               />
             </span>
             <span className="font-mono text-[11px] font-semibold">
-              {machineState.connected
-                ? machineState.jobRunning && machineState.jobLineTotal > 0
-                  ? `Cortando ${Math.round((machineState.jobLineCurrent / machineState.jobLineTotal) * 100)}%`
-                  : machineState.status === 'Alarm'
+              {effectiveMachineState.connected
+                ? effectiveMachineState.jobRunning && effectiveMachineState.jobLineTotal > 0
+                  ? `Cortando ${Math.round((effectiveMachineState.jobLineCurrent / effectiveMachineState.jobLineTotal) * 100)}%`
+                  : effectiveMachineState.status === 'Alarm'
                     ? 'Alarme'
-                    : machineState.status === 'Hold'
+                    : effectiveMachineState.status === 'Hold'
                       ? 'Pausada'
-                      : 'Online'
-                : 'Conectar USB'}
+                      : isControllingRemote
+                        ? 'Online Remoto'
+                        : 'Online'
+                : isControllingRemote
+                  ? 'Conectar USB Remoto'
+                  : 'Conectar USB'}
             </span>
           </button>
 
@@ -4609,7 +5709,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             type="button"
             onClick={handleToggleSoundMuted}
             className="p-1.5 rounded-lg border border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] transition-colors shrink-0"
-            title={soundMuted ? 'Ativar sinais sonoros de conexão/desconexão' : 'Silenciar sinais sonoros'}
+            title={soundMuted ? 'Ativar sinais sonoros de conexão e fim de corte' : 'Silenciar sinais sonoros'}
           >
             {soundMuted ? (
               <VolumeX className="w-3.5 h-3.5 text-slate-500" />
@@ -4617,6 +5717,29 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
             )}
           </button>
+
+          {pushPerm !== 'unsupported' && (
+            <button
+              type="button"
+              onClick={() => void handleRequestPushNotifications()}
+              className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
+                pushPerm === 'granted'
+                  ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-300'
+                  : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+              }`}
+              title={
+                pushPerm === 'granted'
+                  ? 'Notificações Push ativas (avisa ao finalizar corte)'
+                  : 'Ativar notificações Push ao finalizar corte'
+              }
+            >
+              {pushPerm === 'granted' ? (
+                <Bell className="w-3.5 h-3.5" />
+              ) : (
+                <BellOff className="w-3.5 h-3.5" />
+              )}
+            </button>
+          )}
 
           <PWAInstallButton onOpenIphoneGuide={() => setIphoneModalOpen(true)} />
 
@@ -4654,6 +5777,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                 ? (userProfile?.displayName || user.displayName || 'Conta').split(' ')[0]
                 : 'Entrar'}
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setExternalImportModalOpen(true)}
+            className="px-3 py-1.5 rounded-lg border border-sky-500/45 bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            title="Importar e remontar projetos externos (SVG, DXF, LightBurn, xTool, PDF, AI, EPS, 3MF, STL, OBJ, LAC, G-Code, ZIP)"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Importar</span>
           </button>
 
           <button
@@ -4698,7 +5831,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         <div className="flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-hairline surface-panel shrink-0">
           <button
             type="button"
-            disabled={machineState.jobRunning}
+            disabled={effectiveMachineState.jobRunning}
             onClick={() => void handleToggleFocus()}
             className={`px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-40 ${
               focusActive
@@ -4750,7 +5883,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           ) : (
             <button
               type="button"
-              disabled={(!machineState.connected && !activeRemoteStationId) || machineState.jobRunning}
+              disabled={(!effectiveMachineState.connected && !isControllingRemote) || effectiveMachineState.jobRunning}
               onClick={() => void handleRunFrame()}
               className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-200 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap disabled:opacity-40 transition-colors"
               title="Executar Framing Laser em baixa potência para conferir o posicionamento na chapa antes de gravar"
@@ -5115,6 +6248,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onAutoFix={handleAutoFix}
               onImportPanels={handleImportPanels}
               onImportLacProject={handleImportLacProject}
+              onImportUniversalProject={(res) => handleImportUniversalResult(res, 'split')}
+              onOpenExternalImportModal={() => setExternalImportModalOpen(true)}
               onOpenLassoAtIssue={handleOpenLassoAtIssue}
               onRunAiAudit={handleRunAiAudit}
               onApplyAiParams={(k, s, p) => handleApplyCalibrationNumbers(k, s, p)}
@@ -5148,7 +6283,22 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               material={material}
               sheetConfig={sheetConfig}
               onSelectMachine={handleSelectMachine}
-              machineState={machineState}
+              machineState={effectiveMachineState}
+              remoteTargetStation={activeRemoteStation}
+              onConnectUsb={handleMachineConnectUsb}
+              onConnectVirtual={handleMachineConnectVirtual}
+              onDisconnect={handleMachineDisconnect}
+              onHome={handleMachineHome}
+              onJog={handleMachineJog}
+              onSetWorkOrigin={handleMachineSetWorkOrigin}
+              onGoToOrigin={handleMachineGoToOrigin}
+              onSendCommand={handleMachineSendCommand}
+              onRunMacro={handleMachineRunMacro}
+              onPauseJob={handleMachinePause}
+              onResumeJob={handleMachineResume}
+              onEmergencyStop={handleMachineEmergencyStop}
+              onAdjustFeedOverride={handleMachineFeedOverride}
+              onAdjustPowerOverride={handleMachinePowerOverride}
               consoleLogs={consoleLogs}
               gcodeProgram={gcodeProgram}
               startFrom={startFrom}
@@ -5205,7 +6355,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                 }))
               }
               webcamActive={
-                activeRemoteStationId && activeRemoteStationId !== instanceId
+                laserCameraStation
                   ? Boolean(remoteLiveFeed?.cameraActive)
                   : webcamActive
               }
@@ -5213,32 +6363,31 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               availableCameras={availableCameras}
               onRefreshCameras={() => void handleRefreshCameras()}
               onStartWebcam={(devId) => {
-                if (activeRemoteStationId && activeRemoteStationId !== instanceId) {
-                  const st = remoteStations.find((s) => s.id === activeRemoteStationId);
+                if (laserCameraStation) {
                   setViewportMode('webcam');
-                  void sendRemoteCameraCommand(activeRemoteStationId, 'start', {
-                    stationName: st?.stationName,
-                    machineName: st?.machineName,
+                  void sendRemoteCameraCommand(laserCameraStation.id, 'start', {
+                    stationName: laserCameraStation.stationName,
+                    machineName: laserCameraStation.machineName,
                     projectName,
                     materialName: material.name,
                   });
-                  notify(`Solicitando webcam remota de "${st?.stationName ?? 'Estação'}"...`);
+                  notify(`Solicitando câmera da máquina laser em "${laserCameraStation.stationName}"...`);
                   return;
                 }
                 void handleStartWebcam(devId);
               }}
               onStopWebcam={() => {
-                if (activeRemoteStationId && activeRemoteStationId !== instanceId) {
-                  void sendRemoteCameraCommand(activeRemoteStationId, 'stop');
-                  notify('Desligando webcam remota da estação...');
+                if (laserCameraStation) {
+                  void sendRemoteCameraCommand(laserCameraStation.id, 'stop');
+                  notify(`Desligando câmera da máquina laser em "${laserCameraStation.stationName}"...`);
                   return;
                 }
                 handleStopWebcam();
               }}
               onCaptureBedSnapshot={() => {
-                if (activeRemoteStationId && activeRemoteStationId !== instanceId) {
-                  void sendRemoteCameraCommand(activeRemoteStationId, 'snapshot');
-                  notify('Capturando quadro da webcam remota...');
+                if (laserCameraStation) {
+                  void sendRemoteCameraCommand(laserCameraStation.id, 'snapshot');
+                  notify(`Capturando quadro da máquina laser em "${laserCameraStation.stationName}"...`);
                   return;
                 }
                 handleCaptureBedSnapshot();
@@ -5303,7 +6452,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           <input
             ref={quickImportInputRef}
             type="file"
-            accept=".svg,.dxf,.3mf,.lac,.json,image/*"
+            accept={`${SUPPORTED_IMPORT_ACCEPT},image/*`}
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -5343,7 +6492,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                   setActiveDrawTool(tool);
                   canvas2DRef.current?.setToolMode(tool);
                 }}
-                onTriggerImport={() => quickImportInputRef.current?.click()}
+                onTriggerImport={() => setExternalImportModalOpen(true)}
                 onInsertShape={handleInsertShapePreset}
                 onAddText={() => {
                   setActiveTab('studio');
@@ -5381,7 +6530,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     focusedIssueId={focusedIssueId}
                     lightweightMode={lightweightMode}
                     theme={theme}
-                    machineState={machineState}
+                    machineState={effectiveMachineState}
                     selectedPanelId={selectedPanelId}
                     selectedPanelIds={activeSelectedIds}
                     selectedTextId={selectedTextId}
@@ -5431,6 +6580,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                         ? { widthMm: boxSpec.widthMm, depthMm: boxSpec.depthMm, heightMm: boxSpec.heightMm }
                         : undefined
                     }
+                    selectedPanelId={selectedPanelId}
+                    onSelectPanel={(id) => {
+                      setSelectedPanelId(id);
+                      setSelectedPanelIds(id ? [id] : []);
+                    }}
+                    onUpdatePanel3D={handleUpdatePanel3D}
+                    onAutoReassemble3D={handleAutoReassemble3D}
+                    onAutoNest2D={handleRepackSheets}
+                    reassemblySummary={reassemblySummary}
                   />
                 </div>
               )}
@@ -5442,6 +6600,24 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     program={gcodeProgram}
                     machine={machine}
                     theme={theme}
+                    machineState={effectiveMachineState}
+                    activeCutProgram={
+                      isControllingRemote
+                        ? remoteLiveProgram
+                        : activeCutSession?.program ?? null
+                    }
+                    activeCutSheetIndex={
+                      isControllingRemote
+                        ? remoteLiveCutMeta?.sheetIndex ?? null
+                        : activeCutSession?.sheetIndex ?? null
+                    }
+                    liveCutMeta={isControllingRemote ? remoteLiveCutMeta : localLiveCutMeta}
+                    sheetCount={sheetCount}
+                    activeSheetIndex={activeSheetIndex}
+                    sheetPanelCounts={sheetPanelCounts}
+                    completedSheetIndices={completedSheetIndices}
+                    onSelectSheet={(idx) => setActiveSheetIndex(idx)}
+                    remoteStationName={isControllingRemote ? activeRemoteStation?.stationName ?? null : null}
                   />
                 </div>
               )}
@@ -5468,27 +6644,22 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                       }));
                       notify('Foto da mesa carregada — clique em Auto-Detectar Chapa ou ajuste os pinos.');
                     }}
-                    activeRemoteStation={
-                      activeRemoteStationId
-                        ? remoteStations.find((s) => s.id === activeRemoteStationId) ?? null
-                        : null
-                    }
+                    activeRemoteStation={laserCameraStation}
                     remoteLiveFeed={remoteLiveFeed}
                     onRequestRemoteCamera={(cmd: RemoteCameraCommand) => {
-                      if (!activeRemoteStationId) return;
-                      const st = remoteStations.find((s) => s.id === activeRemoteStationId);
-                      void sendRemoteCameraCommand(activeRemoteStationId, cmd, {
-                        stationName: st?.stationName,
-                        machineName: st?.machineName,
+                      if (!laserCameraStation) return;
+                      void sendRemoteCameraCommand(laserCameraStation.id, cmd, {
+                        stationName: laserCameraStation.stationName,
+                        machineName: laserCameraStation.machineName,
                         projectName,
                         materialName: material.name,
                       });
                       notify(
                         cmd === 'start'
-                          ? `Solicitando webcam remota de "${st?.stationName ?? 'Estação'}"...`
+                          ? `Solicitando câmera da máquina laser em "${laserCameraStation.stationName}"...`
                           : cmd === 'stop'
-                            ? `Desligando webcam remota de "${st?.stationName ?? 'Estação'}"...`
-                            : `Capturando quadro remoto de "${st?.stationName ?? 'Estação'}"...`
+                            ? `Desligando câmera da máquina laser em "${laserCameraStation.stationName}"...`
+                            : `Capturando quadro da máquina laser em "${laserCameraStation.stationName}"...`
                       );
                     }}
                     panels={panels}
@@ -5505,7 +6676,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     onBeginDragTransform={pushHistory}
                     onNudgeProjectMm={handleNudgeActiveSheetProjectMm}
                     onFitProjectToSheet={handleFitProjectToSheet}
-                    machineState={machineState}
+                    machineState={effectiveMachineState}
                     alignmentConfig={alignmentConfig}
                     focusActive={focusActive}
                     focusRemainingSec={focusRemainingSec}
@@ -5645,6 +6816,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         currentPresetMode={laserPresetMode}
         jobContext={laserJobContext}
         initialDetectedHardware={detectedHardware}
+        remoteTargetStation={activeRemoteStation}
+        onRequestRemoteConnectUsb={() => void handleMachineConnectUsb(false, true)}
         onClose={() => {
           setFirstCutModalOpen(false);
           setPendingStartCutAfterSetup(false);
@@ -5745,10 +6918,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         onImportEditableJson={handleImportEditableJson}
         onImportLacFile={async (buf, fileName) => {
           try {
-            const res = await parseLacToProject(buf, fileName);
-            handleImportLacProject(res);
+            const res = await importExternalProjectBuffer(buf, fileName);
+            handleImportUniversalResult(res, res.panels.length > 1 ? 'split' : '2d');
           } catch (err) {
-            notify(err instanceof Error ? err.message : 'Erro ao abrir arquivo .LAC.');
+            notify(err instanceof Error ? err.message : 'Erro ao abrir projeto externo.');
           }
         }}
         onSaveCustomMaterial={(newMat) => {
@@ -5756,6 +6929,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           setMaterials([...updatedCustom, ...DEFAULT_MATERIALS]);
           handleSelectMaterial(newMat);
         }}
+      />
+
+      <ExternalImportModal
+        open={externalImportModalOpen}
+        currentThicknessMm={material.thicknessMm}
+        onClose={() => setExternalImportModalOpen(false)}
+        onCommitImport={handleCommitExternalImport}
       />
 
       <AccountAuthModal
@@ -5793,6 +6973,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         onOpenAccountLogin={() => setAccountOpen(true)}
         currentInstanceId={instanceId}
         currentInstanceLabel={instanceLabel}
+        onChangeInstanceLabel={(next) => setInstanceLabelState(setInstanceLabel(next))}
         localMachineConnected={machineState.connected}
         hostStationEnabled={hostStationEnabled}
         onToggleHostStation={handleToggleHostStation}

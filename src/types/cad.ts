@@ -413,6 +413,7 @@ export interface ValidationIssue {
 
 export interface GCodeSegment {
   lineIndex: number;
+  execLineIndex?: number;
   type: 'rapid' | 'cut' | 'engrave' | 'score';
   from: Point2D;
   to: Point2D;
@@ -420,6 +421,8 @@ export interface GCodeSegment {
   powerPct: number;
   feedMmMin: number;
   layerId?: string;
+  panelLabel?: string;
+  layerName?: string;
 }
 
 export interface GCodeLintIssue {
@@ -440,6 +443,7 @@ export interface GCodeProgram {
   tabsInserted?: number;
   overscanLines?: number;
   rapidSavedMm?: number;
+  executableLineCount?: number;
 }
 
 export interface GrblMacro {
@@ -742,7 +746,20 @@ export type RemoteLiveActionType =
   | 'focus_off'
   | 'frame_run'
   | 'frame_stop'
-  | 'home';
+  | 'home'
+  | 'connect_usb'
+  | 'connect_virtual'
+  | 'disconnect'
+  | 'jog'
+  | 'set_work_origin'
+  | 'go_to_origin'
+  | 'send_command'
+  | 'run_macro'
+  | 'pause_job'
+  | 'resume_job'
+  | 'emergency_stop'
+  | 'feed_override'
+  | 'power_override';
 
 export interface RemoteLiveAction {
   id: string;
@@ -751,6 +768,14 @@ export interface RemoteLiveAction {
   powerPct?: number;
   speedMmMin?: number;
   withLaser?: boolean;
+  autoHome?: boolean;
+  axis?: 'X' | 'Y' | 'Z';
+  distanceMm?: number;
+  feedMmMin?: number;
+  command?: string;
+  macroName?: string;
+  macroGcode?: string;
+  deltaPct?: number;
   requestedByInstanceId: string;
   requestedByLabel: string;
   issuedAt: string;
@@ -783,6 +808,30 @@ export interface AutosaveRecoveryEntry {
 }
 
 export type RemoteCameraCommand = 'none' | 'start' | 'stop' | 'snapshot';
+
+export interface LiveCutSheetSummary {
+  index: number;
+  label: string;
+  panelCount: number;
+  status: 'done' | 'cutting' | 'pending';
+  progressPct?: number;
+}
+
+export interface LiveCutMeta {
+  sheetIndex: number;
+  sheetCount: number;
+  sheets: LiveCutSheetSummary[];
+  startedAtMs?: number;
+  elapsedSeconds: number;
+  estimatedSeconds: number;
+  activePartLabel?: string;
+  activeLayerName?: string;
+  execLineTotal?: number;
+  completedEventId?: string;
+  completedProjectName?: string;
+  completedSheetIndex?: number;
+  completedOutcome?: 'completed' | 'failed' | 'cancelled';
+}
 
 export interface RemoteLiveFeedDoc {
   stationId: string;

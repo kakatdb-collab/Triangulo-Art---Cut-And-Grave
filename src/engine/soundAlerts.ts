@@ -109,3 +109,64 @@ export function playJobAlarmSound(): void {
     { freq: 660, startOffset: 0.2, duration: 0.22, type: 'sawtooth', gain: 0.12 },
   ]);
 }
+
+export function getPushNotificationPermission(): NotificationPermission | 'unsupported' {
+  if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+  return Notification.permission;
+}
+
+export async function requestPushNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
+  if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+  if (Notification.permission === 'granted') return 'granted';
+  try {
+    return await Notification.requestPermission();
+  } catch {
+    return Notification.permission;
+  }
+}
+
+/**
+ * Dispatches an OS / PWA Push Notification (via active Service Worker registration when available,
+ * falling back to window.Notification). Works on desktop Chrome/Edge/Safari and iOS Home Screen PWAs.
+ */
+export async function sendCutPushNotification(options: {
+  title: string;
+  body: string;
+  tag: string;
+}): Promise<boolean> {
+  if (typeof window === 'undefined' || !('Notification' in window)) return false;
+  if (Notification.permission !== 'granted') return false;
+
+  const payload: NotificationOptions & { vibrate?: number[]; renotify?: boolean } = {
+    body: options.body,
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    tag: options.tag,
+    requireInteraction: false,
+    vibrate: [220, 100, 220, 100, 320],
+  };
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg && typeof reg.showNotification === 'function') {
+        await reg.showNotification(options.title, payload);
+        return true;
+      }
+    }
+  } catch {
+    // fall through to window.Notification
+  }
+
+  try {
+    new Notification(options.title, {
+      body: options.body,
+      icon: '/pwa-192x192.png',
+      tag: options.tag,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+

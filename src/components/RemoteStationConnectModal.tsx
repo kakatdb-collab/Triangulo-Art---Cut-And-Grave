@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   Cpu,
   Laptop,
   Loader2,
   Pause,
+  Pencil,
   Play,
   Radio,
   Send,
@@ -30,6 +32,7 @@ interface RemoteStationConnectModalProps {
   onOpenAccountLogin: () => void;
   currentInstanceId: string;
   currentInstanceLabel: string;
+  onChangeInstanceLabel?: (next: string) => void;
   localMachineConnected: boolean;
   hostStationEnabled: boolean;
   onToggleHostStation: (enabled: boolean) => void;
@@ -58,6 +61,7 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
   onOpenAccountLogin,
   currentInstanceId,
   currentInstanceLabel,
+  onChangeInstanceLabel,
   localMachineConnected,
   hostStationEnabled,
   onToggleHostStation,
@@ -72,6 +76,8 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
   gcodeLineCount,
 }) => {
   const [sendingStationId, setSendingStationId] = useState<string | null>(null);
+  const [editingPcName, setEditingPcName] = useState(false);
+  const [pcNameDraft, setPcNameDraft] = useState(currentInstanceLabel);
   const [statusFeedback, setStatusFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
   );
@@ -463,30 +469,84 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                 </div>
               )}
 
-              {/* Host Station Quick Switch (for the PC connected to the Laser) */}
-              <div className="p-3.5 rounded-xl border border-hairline surface-elevated flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold flex items-center gap-1.5">
-                    <Wifi className="w-3.5 h-3.5 text-emerald-400" />
-                    Este PC ({currentInstanceLabel}) · Modo Estação Anfitriã
+              {/* Host Station Quick Switch + Editable Computer Name (for the PC connected to the Laser) */}
+              <div className="p-3.5 rounded-xl border border-hairline surface-elevated space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold flex items-center gap-1.5 flex-wrap">
+                      <Wifi className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>Este Computador:</span>
+                      {!editingPcName ? (
+                        <span className="inline-flex items-center gap-1.5 text-cyan-200 font-mono">
+                          <span>{currentInstanceLabel}</span>
+                          {onChangeInstanceLabel && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPcNameDraft(currentInstanceLabel);
+                                setEditingPcName(true);
+                              }}
+                              className="p-1 rounded hover:bg-white/10 text-muted hover:text-white transition-colors"
+                              title="Alterar o nome deste computador na rede remota"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                          )}
+                        </span>
+                      ) : (
+                        <form
+                          className="inline-flex items-center gap-1.5"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (pcNameDraft.trim() && onChangeInstanceLabel) {
+                              onChangeInstanceLabel(pcNameDraft.trim());
+                            }
+                            setEditingPcName(false);
+                          }}
+                        >
+                          <input
+                            type="text"
+                            maxLength={50}
+                            autoFocus
+                            value={pcNameDraft}
+                            onChange={(e) => setPcNameDraft(e.target.value)}
+                            placeholder="Nome do computador..."
+                            className="px-2 py-0.5 rounded border border-cyan-500/60 bg-slate-950 text-xs font-mono text-white w-44 focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            className="px-2 py-0.5 rounded bg-emerald-500 text-slate-950 text-[11px] font-bold flex items-center gap-1"
+                          >
+                            <Check className="w-3 h-3" /> Salvar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingPcName(false)}
+                            className="p-1 rounded border border-hairline text-muted hover:text-white"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </form>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-muted mt-0.5">
+                      {localMachineConnected
+                        ? 'Ative para permitir que outros computadores e o celular assumam esta laser, vejam a câmera e acompanhem o corte.'
+                        : 'Conecte uma máquina laser via USB neste PC e ative para receber cortes de outros computadores.'}
+                    </p>
                   </div>
-                  <p className="text-[11px] text-muted mt-0.5">
-                    {localMachineConnected
-                      ? 'Ative para permitir que outros computadores na mesma conta assumam esta laser e enviem cortes.'
-                      : 'Conecte uma máquina laser via USB neste PC e ative para receber cortes de outros computadores.'}
-                  </p>
+                  <button
+                    type="button"
+                    onClick={() => onToggleHostStation(!hostStationEnabled)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0 border transition-colors ${
+                      hostStationEnabled
+                        ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
+                        : 'border-hairline surface-panel text-muted hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {hostStationEnabled ? 'Anfitrião Ativo' : 'Ativar Anfitrião'}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onToggleHostStation(!hostStationEnabled)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0 border transition-colors ${
-                    hostStationEnabled
-                      ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
-                      : 'border-hairline surface-panel text-muted hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {hostStationEnabled ? 'Anfitrião Ativo' : 'Ativar Anfitrião'}
-                </button>
               </div>
             </>
           )}

@@ -17,9 +17,13 @@ import {
   MaterialPreset,
   ValidationIssue,
 } from '../types/cad';
-import { parseDxfToPanels, parseSvgToPanels } from '../engine/cadParsers';
-import { LacImportResult, parseLacToProject } from '../engine/lacParser';
-import { parse3mfToPanels } from '../engine/threeMfParser';
+import { parseSvgToPanels } from '../engine/cadParsers';
+import { LacImportResult } from '../engine/lacParser';
+import {
+  importExternalProjectFile,
+  SUPPORTED_IMPORT_ACCEPT,
+  UniversalImportResult,
+} from '../engine/universalImporter';
 
 interface ValidatorPanelProps {
   panels: CadPanel[];
@@ -34,6 +38,8 @@ interface ValidatorPanelProps {
   onAutoFix: () => void;
   onImportPanels: (panels: CadPanel[], name: string, rawSvg?: string) => void;
   onImportLacProject?: (result: LacImportResult) => void;
+  onImportUniversalProject?: (result: UniversalImportResult) => void;
+  onOpenExternalImportModal?: () => void;
   onOpenLassoAtIssue?: (issue: ValidationIssue) => void;
   onRunAiAudit: () => Promise<void>;
   onApplyAiParams: (kerf?: number, speed?: number, power?: number) => void;
@@ -66,6 +72,8 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
   onAutoFix,
   onImportPanels,
   onImportLacProject,
+  onImportUniversalProject,
+  onOpenExternalImportModal,
   onOpenLassoAtIssue,
   onRunAiAudit,
   onApplyAiParams,
@@ -91,45 +99,28 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
     setImportInfo(null);
     setImportingFile(true);
     try {
-      const lower = file.name.toLowerCase();
-      const baseName = file.name.replace(/\.[^.]+$/, '');
-
-      if (lower.endsWith('.lac')) {
-        const buf = await file.arrayBuffer();
-        const lacResult = await parseLacToProject(buf, baseName);
-        setImportInfo(lacResult.summary);
-        if (onImportLacProject) {
-          onImportLacProject(lacResult);
-        } else {
-          onImportPanels(lacResult.panels, `${lacResult.name} (.LAC)`, lacResult.rawSvg);
-        }
-        return;
-      }
-
-      if (lower.endsWith('.3mf')) {
-        const buf = await file.arrayBuffer();
-        const res = await parse3mfToPanels(buf, baseName);
-        onImportPanels(res.panels, `${baseName} (3MF)`);
-        return;
-      }
-
-      const text = await file.text();
-      if (lower.endsWith('.svg')) {
-        const parsed = parseSvgToPanels(text, baseName);
-        if (parsed.length === 0) {
-          setImportErr('Nenhum vetor compatível encontrado neste SVG.');
-          return;
-        }
-        onImportPanels(parsed, baseName, text);
-      } else if (lower.endsWith('.dxf')) {
-        const parsed = parseDxfToPanels(text, baseName);
-        if (parsed.length === 0) {
-          setImportErr('Nenhuma entidade LINE/LWPOLYLINE/CIRCLE/ARC encontrada neste DXF.');
-          return;
-        }
-        onImportPanels(parsed, baseName);
+      const result = await importExternalProjectFile(file);
+      setImportInfo(result.summary);
+      if (onImportUniversalProject) {
+        onImportUniversalProject(result);
+      } else if (result.formatId === 'lac' && onImportLacProject) {
+        onImportLacProject({
+          name: result.name,
+          panels: result.panels,
+          layers: result.layers,
+          sheetConfig: result.sheetConfig,
+          material: result.material,
+          machine: result.machine,
+          boxSpec: result.boxSpec,
+          patternConfig: result.patternConfig,
+          textElements: result.textElements,
+          artworkElements: result.artworkElements,
+          rawSvg: result.rawSvg,
+          sourceFormat: 'cutandgrave-lac',
+          summary: result.summary,
+        });
       } else {
-        setImportErr('Formato não suportado. Importe arquivos .SVG, .DXF, .3MF ou .LAC.');
+        onImportPanels(result.panels, result.name, result.rawSvg);
       }
     } catch (err) {
       setImportErr(err instanceof Error ? err.message : 'Erro ao importar arquivo CAD.');
@@ -153,17 +144,17 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
   return (
     <div className="flex flex-col h-full overflow-y-auto p-3.5 space-y-4 text-xs">
       <div className="space-y-1">
-        <h3 className="font-display font-semibold text-sm">Validador Mecânico, Vazados & .LAC</h3>
+        <h3 className="font-display font-semibold text-sm">Validador Mecânico & Importador Universal</h3>
         <p className="text-muted leading-relaxed">
-          Importe e edite <strong>.LAC, SVG, DXF ou 3MF</strong>. O sistema detecta vetores abertos,{' '}
-          <strong>vazados sem sustentação (buracos)</strong>, sobreposições e falhas de kerf.
+          Importe e remonte <strong>SVG, DXF, LightBurn (.lbrn2), xTool (.xcs), PDF/AI/EPS, 3MF/STL/OBJ, .LAC, G-Code e ZIP</strong>.
+          O sistema separa peças, detecta vetores abertos, <strong>vazados sem sustentação</strong> e kerf.
         </p>
       </div>
 
       <input
         ref={fileRef}
         type="file"
-        accept=".svg,.dxf,.3mf,.lac"
+        accept={SUPPORTED_IMPORT_ACCEPT}
         onChange={handleUpload}
         className="hidden"
       />
@@ -171,11 +162,11 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
         <button
           type="button"
           disabled={importingFile}
-          onClick={() => fileRef.current?.click()}
+          onClick={() => (onOpenExternalImportModal ? onOpenExternalImportModal() : fileRef.current?.click())}
           className="flex-1 py-2 px-2.5 rounded-md btn-accent font-medium flex items-center justify-center gap-1.5 disabled:opacity-60"
         >
           {importingFile ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileUp className="w-3.5 h-3.5" />}
-          {importingFile ? 'Lendo arquivo...' : 'Importar .LAC / SVG / DXF / 3MF'}
+          {importingFile ? 'Lendo arquivo...' : 'Importar & Remontar Projeto'}
         </button>
         <button
           type="button"

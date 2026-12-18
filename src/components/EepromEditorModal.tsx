@@ -21,6 +21,8 @@ interface EepromEditorModalProps {
   open: boolean;
   connected: boolean;
   machine: MachineProfile;
+  remoteStationName?: string | null;
+  onSendCommand?: (cmd: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -38,8 +40,11 @@ export const EepromEditorModal: React.FC<EepromEditorModalProps> = ({
   open,
   connected,
   machine,
+  remoteStationName = null,
+  onSendCommand,
   onClose,
 }) => {
+  const isRemote = Boolean(remoteStationName);
   const [liveEeprom, setLiveEeprom] = useState<Record<number, number>>(() =>
     grblController.getEeprom()
   );
@@ -64,7 +69,7 @@ export const EepromEditorModal: React.FC<EepromEditorModalProps> = ({
         return next;
       });
     });
-    if (connected) {
+    if (connected && !isRemote) {
       void handleReadEeprom();
     } else {
       const defaults = buildDefaultVirtualEeprom(machine);
@@ -74,18 +79,29 @@ export const EepromEditorModal: React.FC<EepromEditorModalProps> = ({
         strMap[Number(k)] = String(v);
       }
       setDraftValues(strMap);
+      if (isRemote) {
+        setStatusMsg(
+          `Modo Remoto (${remoteStationName}): ao gravar qualquer parâmetro $XX, o comando será enviado à máquina remota.`
+        );
+      }
     }
     return () => unsub();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, connected, machine.id]);
+  }, [open, connected, machine.id, isRemote]);
 
   const handleReadEeprom = async () => {
     if (!connected) return;
     setReading(true);
-    setStatusMsg('Lendo parâmetros $$ da controladora GRBL...');
     try {
-      await grblController.readEeprom();
-      setStatusMsg('Parâmetros $$ atualizados da controladora.');
+      if (isRemote && onSendCommand) {
+        setStatusMsg(`Enviando leitura $$ para a máquina remota "${remoteStationName}"...`);
+        await onSendCommand('$$');
+        setStatusMsg(`Comando $$ enviado para "${remoteStationName}".`);
+      } else {
+        setStatusMsg('Lendo parâmetros $$ da controladora GRBL...');
+        await grblController.readEeprom();
+        setStatusMsg('Parâmetros $$ atualizados da controladora.');
+      }
     } finally {
       setReading(false);
     }
@@ -104,9 +120,16 @@ export const EepromEditorModal: React.FC<EepromEditorModalProps> = ({
     }
     setBusyCode(code);
     try {
-      await grblController.writeEepromParam(code, num);
-      setSavedCode(code);
-      setStatusMsg(`Parâmetro $${code}=${num} gravado na EEPROM com sucesso.`);
+      if (isRemote && onSendCommand) {
+        await onSendCommand(`$${code}=${num}`);
+        setLiveEeprom((prev) => ({ ...prev, [code]: num }));
+        setSavedCode(code);
+        setStatusMsg(`Parâmetro $${code}=${num} enviado para a máquina remota "${remoteStationName}".`);
+      } else {
+        await grblController.writeEepromParam(code, num);
+        setSavedCode(code);
+        setStatusMsg(`Parâmetro $${code}=${num} gravado na EEPROM com sucesso.`);
+      }
       window.setTimeout(() => setSavedCode((prev) => (prev === code ? null : prev)), 2000);
     } finally {
       setBusyCode(null);
@@ -187,8 +210,17 @@ export const EepromEditorModal: React.FC<EepromEditorModalProps> = ({
       }
 
       if (connected) {
-        const written = await grblController.restoreEepromBackup(parsed);
-        setStatusMsg(`Backup restaurado na controladora (${written} parâmetros gravados).`);
+        if (isRemote && onSendCommand) {
+          const entries = Object.entries(parsed);
+          for (const [k, v] of entries) {
+            await onSendCommand(`$${k}=${v}`);
+          }
+          setLiveEeprom(parsed);
+          setStatusMsg(`Backup enviado para a máquina remota "${remoteStationName}" (${entries.length} parâmetros).`);
+        } else {
+          const written = await grblController.restoreEepromBackup(parsed);
+          setStatusMsg(`Backup restaurado na controladora (${written} parâmetros gravados).`);
+        }
       } else {
         setLiveEeprom(parsed);
         const nextDraft: Record<number, string> = {};

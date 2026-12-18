@@ -2,8 +2,37 @@ import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } f
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { ChevronDown, ChevronUp, Eye, Layers, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
-import { CadPanel, FitMode, MaterialPreset, PanelLidAnimation3D, ThemeId } from '../types/cad';
+import {
+  ArrowDownToLine,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  Layers,
+  LayoutGrid,
+  Move3d,
+  RotateCcw,
+  RotateCw,
+  Wrench,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import {
+  CadPanel,
+  FitMode,
+  MaterialPreset,
+  PanelLidAnimation3D,
+  PanelTransform3D,
+  ThemeId,
+} from '../types/cad';
+import {
+  applyPanel3DNudge,
+  applyPanel3DRotateStep,
+  ensurePanelTransform3D,
+  layPanelFlat3D,
+  ReassemblyMode,
+  snapPanelToFloor3D,
+  standPanelUpright3D,
+} from '../engine/projectReassembler';
 
 export interface Viewport3DHandle {
   zoomIn: () => void;
@@ -20,6 +49,12 @@ interface Viewport3DProps {
   kerfCompensation: boolean;
   theme: ThemeId;
   boxDims?: { widthMm: number; depthMm: number; heightMm: number };
+  selectedPanelId?: string | null;
+  onSelectPanel?: (panelId: string | null) => void;
+  onUpdatePanel3D?: (panelId: string, transform3D: PanelTransform3D) => void;
+  onAutoReassemble3D?: (mode: ReassemblyMode) => void;
+  onAutoNest2D?: () => void;
+  reassemblySummary?: string | null;
 }
 
 type CameraPreset = 'iso' | 'front' | 'top' | 'joint';
@@ -231,7 +266,9 @@ function buildPanelMesh(
   faceMat: THREE.Material,
   edgeMat: THREE.Material,
   engraveMat: THREE.LineBasicMaterial,
-  kerfOverlayColor: number | null
+  kerfOverlayColor: number | null,
+  isSelected: boolean,
+  clickableOut: THREE.Object3D[]
 ): THREE.Group {
   const group = new THREE.Group();
   group.name = panel.id;
@@ -279,15 +316,18 @@ function buildPanelMesh(
     const mesh = new THREE.Mesh(extrudeGeo, [faceMat, edgeMat]);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
+    mesh.userData.panelId = panel.id;
+    clickableOut.push(mesh);
     group.add(mesh);
 
     const edgesGeo = new THREE.EdgesGeometry(extrudeGeo, 28);
+    const edgeColor = isSelected ? 0x38bdf8 : kerfOverlayColor ?? 0x26140a;
     const edgeLine = new THREE.LineSegments(
       edgesGeo,
       new THREE.LineBasicMaterial({
-        color: kerfOverlayColor ?? 0x26140a,
+        color: edgeColor,
         transparent: true,
-        opacity: kerfOverlayColor ? 0.92 : 0.42,
+        opacity: isSelected ? 1.0 : kerfOverlayColor ? 0.92 : 0.42,
       })
     );
     group.add(edgeLine);
@@ -313,6 +353,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     kerfCompensation,
     theme,
     boxDims,
+    selectedPanelId,
+    onSelectPanel,
+    onUpdatePanel3D,
+    onAutoReassemble3D,
+    onAutoNest2D,
+    reassemblySummary,
   },
   ref
 ) {
@@ -322,15 +368,27 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   const [lidOpen, setLidOpen] = useState(false);
   const [showKerfMap, setShowKerfMap] = useState(false);
   const [dockOpen, setDockOpen] = useState(true);
+  const [reassembleDrawerOpen, setReassembleDrawerOpen] = useState(false);
+  const [nudgeStepMm, setNudgeStepMm] = useState<number>(5);
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('iso');
 
   const hasLidPanel = panels.some((p) => p.id === 'panel-lid' || Boolean(p.transform3D?.lidAnimation));
+  const hasReassemblyTools = Boolean(onAutoReassemble3D || onUpdatePanel3D);
+  const activePanel =
+    panels.find((p) => p.id === selectedPanelId) ?? (panels.length > 0 ? panels[0] : null);
+  const activeTransform = activePanel
+    ? ensurePanelTransform3D(activePanel, material.thicknessMm)
+    : null;
 
   const explodeTargetRef = useRef(explodeFactor);
   explodeTargetRef.current = explodeFactor;
 
   const lidOpenTargetRef = useRef(lidOpen ? 1 : 0);
   lidOpenTargetRef.current = lidOpen ? 1 : 0;
+
+  const onSelectPanelRef = useRef(onSelectPanel);
+  onSelectPanelRef.current = onSelectPanel;
+  const clickableMeshesRef = useRef<THREE.Object3D[]>([]);
 
   const camTargetPosRef = useRef<THREE.Vector3 | null>(null);
   const requestRenderRef = useRef<() => void>(() => {});
@@ -568,11 +626,39 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     };
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
 
+    // Click-to-select piece raycaster (ignores orbit drag movements > 5px)
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    let downX = 0;
+    let downY = 0;
+    const onPointerDown = (e: PointerEvent) => {
+      downX = e.clientX;
+      downY = e.clientY;
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (!onSelectPanelRef.current) return;
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointerNdc, camera);
+      const hits = raycaster.intersectObjects(clickableMeshesRef.current, false);
+      if (hits.length > 0) {
+        const hitId = hits[0].object.userData?.panelId as string | undefined;
+        if (hitId) onSelectPanelRef.current(hitId);
+      }
+    };
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+
     requestRender();
 
     return () => {
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       if (assemblyRootRef.current) {
@@ -679,15 +765,19 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       : 0x10b981;
 
     const items: AssemblyItem[] = [];
+    const clickables: THREE.Object3D[] = [];
 
     panels.forEach((panel, idx) => {
+      const isSelected = Boolean(selectedPanelId && panel.id === selectedPanelId);
       const meshGroup = buildPanelMesh(
         panel,
         material.thicknessMm,
         faceMat,
         edgeMat,
         engraveMat,
-        kerfOverlayColor
+        kerfOverlayColor,
+        isSelected,
+        clickables
       );
 
       const t3 = panel.transform3D;
@@ -751,12 +841,13 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     });
 
     assemblyItemsRef.current = items;
+    clickableMeshesRef.current = clickables;
     requestRenderRef.current();
 
     return () => {
       woodTex.dispose();
     };
-  }, [panels, material, fitMode, kerfCompensation, showKerfMap]);
+  }, [panels, material, fitMode, kerfCompensation, showKerfMap, selectedPanelId]);
 
   useEffect(() => {
     requestRenderRef.current();
@@ -855,6 +946,229 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
       {/* Collapsible Unified Bottom Control Dock */}
       <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex flex-col items-center max-w-[96%] z-10">
+        {dockOpen && reassembleDrawerOpen && hasReassemblyTools && (
+          <div
+            className="mb-1.5 w-full max-w-[860px] rounded-xl border shadow-xl px-3.5 py-2.5 text-xs space-y-2"
+            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-hairline)' }}
+          >
+            {/* Row 1: Auto-Reassembly Modes + 2D Nesting */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold flex items-center gap-1 text-[var(--accent)] mr-1">
+                  <Wrench className="w-3.5 h-3.5" />
+                  Remontar 3D:
+                </span>
+                {onAutoReassemble3D &&
+                  (
+                    [
+                      ['auto', 'Auto'],
+                      ['box', 'Caixa'],
+                      ['slotted', 'Encaixe'],
+                      ['stacked', 'Camadas'],
+                      ['flat', 'Plano'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => {
+                        setExplodeFactor(0);
+                        setLidOpen(false);
+                        onAutoReassemble3D(mode);
+                      }}
+                      className="px-2 py-0.5 rounded border text-[11px] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors"
+                      style={{ borderColor: 'var(--border-hairline)' }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                {onAutoNest2D && (
+                  <button
+                    type="button"
+                    onClick={onAutoNest2D}
+                    className="px-2 py-0.5 rounded border text-[11px] flex items-center gap-1 text-muted hover:text-[var(--text-primary)]"
+                    style={{ borderColor: 'var(--border-hairline)' }}
+                    title="Reorganizar peças na chapa 2D (Nesting)"
+                  >
+                    <LayoutGrid className="w-3 h-3" />
+                    Nesting 2D
+                  </button>
+                )}
+              </div>
+              {reassemblySummary && (
+                <span className="text-[10px] text-muted truncate max-w-[260px]" title={reassemblySummary}>
+                  {reassemblySummary}
+                </span>
+              )}
+            </div>
+
+            {/* Row 2: Active Piece 3D Fine-Tuning */}
+            {activePanel && activeTransform && onUpdatePanel3D && (
+              <div
+                className="pt-2 border-t flex flex-wrap items-center gap-2"
+                style={{ borderColor: 'var(--border-hairline)' }}
+              >
+                <div className="flex items-center gap-1.5">
+                  <Move3d className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <select
+                    value={activePanel.id}
+                    onChange={(e) => onSelectPanel?.(e.target.value)}
+                    aria-label="Selecionar peça para remontar em 3D"
+                    className="rounded-md border px-2 py-1 text-[11px] max-w-[175px]"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {panels.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label} ({Math.round(p.widthMm)}×{Math.round(p.heightMm)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Orientation Quick Actions */}
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdatePanel3D(activePanel.id, standPanelUpright3D(activePanel, material.thicknessMm))
+                    }
+                    className="px-2 py-1 rounded border text-[11px] hover:border-[var(--accent)]"
+                    style={{ borderColor: 'var(--border-hairline)' }}
+                    title="Colocar peça em pé (vertical)"
+                  >
+                    Em Pé
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdatePanel3D(activePanel.id, layPanelFlat3D(activePanel, material.thicknessMm))
+                    }
+                    className="px-2 py-1 rounded border text-[11px] hover:border-[var(--accent)]"
+                    style={{ borderColor: 'var(--border-hairline)' }}
+                    title="Deitar peça na mesa (horizontal)"
+                  >
+                    Deitar
+                  </button>
+                  {(['x', 'y', 'z'] as const).map((axis) => (
+                    <button
+                      key={axis}
+                      type="button"
+                      onClick={() =>
+                        onUpdatePanel3D(
+                          activePanel.id,
+                          applyPanel3DRotateStep(activePanel, axis, 90, material.thicknessMm)
+                        )
+                      }
+                      className="px-1.5 py-1 rounded border text-[11px] font-mono flex items-center gap-0.5 hover:border-[var(--accent)]"
+                      style={{ borderColor: 'var(--border-hairline)' }}
+                      title={`Girar 90° no eixo ${axis.toUpperCase()}`}
+                    >
+                      <RotateCw className="w-3 h-3" />
+                      {axis.toUpperCase()}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdatePanel3D(activePanel.id, snapPanelToFloor3D(activePanel, material.thicknessMm))
+                    }
+                    className="px-2 py-1 rounded border text-[11px] flex items-center gap-1 hover:border-[var(--accent)]"
+                    style={{ borderColor: 'var(--border-hairline)' }}
+                    title="Apoiar peça perfeitamente no chão (Y = 0)"
+                  >
+                    <ArrowDownToLine className="w-3 h-3" />
+                    Chão
+                  </button>
+                </div>
+
+                {/* Position X / Y / Z (mm) Nudges */}
+                <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+                  <select
+                    value={nudgeStepMm}
+                    onChange={(e) => setNudgeStepMm(Number(e.target.value))}
+                    aria-label="Passo de movimento 3D"
+                    className="rounded border px-1.5 py-0.5 text-[10px] font-mono"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <option value={1}>±1mm</option>
+                    <option value={5}>±5mm</option>
+                    <option value={10}>±10mm</option>
+                  </select>
+
+                  {(['X', 'Y', 'Z'] as const).map((axisLabel, axisIdx) => (
+                    <div
+                      key={axisLabel}
+                      className="flex items-center rounded border overflow-hidden"
+                      style={{ borderColor: 'var(--border-hairline)' }}
+                    >
+                      <span className="px-1.5 py-0.5 text-[10px] font-mono text-muted">
+                        {axisLabel}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdatePanel3D(
+                            activePanel.id,
+                            applyPanel3DNudge(
+                              activePanel,
+                              axisIdx === 0 ? -nudgeStepMm : 0,
+                              axisIdx === 1 ? -nudgeStepMm : 0,
+                              axisIdx === 2 ? -nudgeStepMm : 0,
+                              material.thicknessMm
+                            )
+                          )
+                        }
+                        className="px-1.5 py-0.5 text-[11px] hover:bg-[var(--accent-soft)]"
+                      >
+                        −
+                      </button>
+                      <input
+                        type="number"
+                        step={1}
+                        value={Math.round(activeTransform.position[axisIdx])}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          if (!Number.isFinite(val)) return;
+                          const nextPos: [number, number, number] = [...activeTransform.position];
+                          nextPos[axisIdx] = val;
+                          onUpdatePanel3D(activePanel.id, { ...activeTransform, position: nextPos });
+                        }}
+                        className="w-11 text-center font-mono text-[11px] bg-transparent py-0.5 outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdatePanel3D(
+                            activePanel.id,
+                            applyPanel3DNudge(
+                              activePanel,
+                              axisIdx === 0 ? nudgeStepMm : 0,
+                              axisIdx === 1 ? nudgeStepMm : 0,
+                              axisIdx === 2 ? nudgeStepMm : 0,
+                              material.thicknessMm
+                            )
+                          )
+                        }
+                        className="px-1.5 py-0.5 text-[11px] hover:bg-[var(--accent-soft)]"
+                      >
+                        +
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         <button
           type="button"
           onClick={() => setDockOpen((o) => !o)}
@@ -948,6 +1262,26 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             </label>
 
             <span className="h-4 w-px bg-[var(--border-hairline)]" />
+
+            {/* Reassemble 3D Drawer Toggle */}
+            {hasReassemblyTools && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setReassembleDrawerOpen((v) => !v)}
+                  className={`px-2.5 py-1 rounded-md border flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                    reassembleDrawerOpen
+                      ? 'btn-accent border-transparent'
+                      : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+                  }`}
+                  title="Remontar peças importadas automaticamente ou ajustar posição/rotação 3D"
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                  Remontar 3D
+                </button>
+                <span className="h-4 w-px bg-[var(--border-hairline)]" />
+              </>
+            )}
 
             {/* Kerf Visual Inspection Toggle */}
             <button

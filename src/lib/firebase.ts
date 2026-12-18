@@ -38,6 +38,7 @@ import {
   AuditLogCategory,
   AuditLogEntry,
   GrblMachineState,
+  LiveCutMeta,
   PostProcessorId,
   RemoteCameraCommand,
   RemoteControlCommand,
@@ -1059,13 +1060,21 @@ export async function dispatchRemoteCutJob(input: {
   if (!uid) {
     throw new Error('Faça login com sua conta para enviar cortes remotos.');
   }
-  const executable = input.gcodeLines
-    .map((l) => l.split(';')[0].trim())
-    .filter((l) => l.length > 0);
-  if (executable.length === 0) {
+  const executableCount = input.gcodeLines.reduce((acc, l) => {
+    const clean = l.split(';')[0].trim();
+    return acc + (clean.length > 0 ? 1 : 0);
+  }, 0);
+  if (executableCount === 0) {
     throw new Error('Nenhum comando G-Code válido encontrado para envio remoto.');
   }
-  const gcodeText = executable.join('\n');
+  const preservedLines = input.gcodeLines
+    .map((l) => {
+      const trimmed = l.trim();
+      if (trimmed.startsWith('; @PART:')) return trimmed.slice(0, 120);
+      return trimmed.split(';')[0].trim();
+    })
+    .filter((l) => l.length > 0);
+  const gcodeText = preservedLines.join('\n');
   if (gcodeText.length > 395000) {
     throw new Error(
       'Este G-Code excede o limite remoto de 395 KB. Simplifique vetores ou divida em chapas antes de enviar remotamente.'
@@ -1084,7 +1093,7 @@ export async function dispatchRemoteCutJob(input: {
       materialName: input.materialName.trim().slice(0, 80) || 'MDF 3mm',
       machineName: input.machineName.trim().slice(0, 100) || 'Laser GRBL',
       gcodeText,
-      totalLines: executable.length,
+      totalLines: executableCount,
       currentLine: 0,
       progressPct: 0,
       estimatedSeconds: Math.max(0, Math.min(864000, Math.round(input.estimatedSeconds || 0))),
@@ -1511,30 +1520,61 @@ export function subscribeRemoteStationWorkspace(
 const MAX_LIVE_FEED_FRAME_CHARS = 140000;
 const MAX_LIVE_FEED_GCODE_CHARS = 152000;
 
-export function compactGcodeForLiveFeed(lines: string[]): string {
-  const exec = lines
-    .map((l) => l.split(';')[0].trim())
-    .filter((l) => l.length > 0);
-  if (exec.length === 0) return '';
+export function parseLiveCutMetaFromGcode(gcodeText?: string | null): LiveCutMeta | null {
+  if (!gcodeText) return null;
+  const firstNewline = gcodeText.indexOf('\n');
+  const firstLine = (firstNewline >= 0 ? gcodeText.slice(0, firstNewline) : gcodeText).trim();
+  if (!firstLine.startsWith('; @META:')) return null;
+  try {
+    const parsed = JSON.parse(firstLine.slice('; @META:'.length)) as LiveCutMeta;
+    if (parsed && typeof parsed === 'object' && typeof parsed.sheetIndex === 'number') {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
-  const joined = exec.join('\n');
-  if (joined.length <= MAX_LIVE_FEED_GCODE_CHARS) return joined;
+export function compactGcodeForLiveFeed(lines: string[], meta?: LiveCutMeta): string {
+  const metaHeader = meta ? `; @META:${JSON.stringify(meta)}` : '';
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('; @PART:')) {
+      kept.push(trimmed.slice(0, 120));
+      continue;
+    }
+    const clean = trimmed.split(';')[0].trim();
+    if (clean.length > 0) kept.push(clean);
+  }
 
-  // Decimate evenly while preserving header/footer & modal commands so live preview still renders accurately
-  const approxRatio = MAX_LIVE_FEED_GCODE_CHARS / joined.length;
+  if (kept.length === 0) {
+    return metaHeader.slice(0, MAX_LIVE_FEED_GCODE_CHARS);
+  }
+
+  const budget = MAX_LIVE_FEED_GCODE_CHARS - (metaHeader ? metaHeader.length + 1 : 0);
+  const joined = kept.join('\n');
+  if (joined.length <= budget) {
+    return metaHeader ? `${metaHeader}\n${joined}` : joined;
+  }
+
+  // Decimate evenly while preserving header/footer, modal commands & @PART tags
+  const approxRatio = Math.max(0.05, budget / joined.length);
   const stride = Math.max(2, Math.ceil(1 / approxRatio));
   const out: string[] = [];
   let charCount = 0;
-  for (let i = 0; i < exec.length; i++) {
-    const line = exec[i];
-    const isModal = /^(G90|G91|G21|M3|M4|M5|G0\b)/i.test(line);
-    if (i < 12 || i >= exec.length - 8 || isModal || i % stride === 0) {
-      if (charCount + line.length + 1 > MAX_LIVE_FEED_GCODE_CHARS) break;
+  for (let i = 0; i < kept.length; i++) {
+    const line = kept[i];
+    const isModal = line.startsWith('; @PART:') || /^(G90|G91|G21|M3|M4|M5|G0\b)/i.test(line);
+    if (i < 12 || i >= kept.length - 8 || isModal || i % stride === 0) {
+      if (charCount + line.length + 1 > budget) break;
       out.push(line);
       charCount += line.length + 1;
     }
   }
-  return out.join('\n');
+  return metaHeader ? `${metaHeader}\n${out.join('\n')}` : out.join('\n');
 }
 
 function mapRemoteLiveFeedDoc(
