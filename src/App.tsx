@@ -3606,10 +3606,32 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   latestSheetCountRef.current = sheetCount;
 
   const applyFullWorkspaceSnapshotData = (data: RemoteWorkspaceSnapshotData) => {
+    const nextMat = data.material ?? material;
+    const nextMach = data.machine ?? machine;
+    const nextSheet = data.sheetConfig ?? sheetConfig;
+    const nextSourceType = data.sourceType ?? sourceType;
+
     if (data.projectName) setProjectName(data.projectName);
     if (data.sourceType) setSourceType(data.sourceType);
     if (data.boxSpec) setBoxSpec(data.boxSpec);
-    if (Array.isArray(data.panels)) setPanels(data.panels);
+    if (Array.isArray(data.panels)) {
+      const hasLegacyFlatDivider =
+        nextSourceType === 'parametric-box' &&
+        Boolean(data.boxSpec) &&
+        data.boxSpec?.dividerJoints !== false &&
+        ((data.boxSpec?.dividersX ?? 0) > 0 || (data.boxSpec?.dividersY ?? 0) > 0) &&
+        data.panels.some(
+          (p) =>
+            p.id.startsWith('panel-div-') &&
+            (p.paths[0]?.points.length ?? 0) <= 6
+        );
+
+      if (hasLegacyFlatDivider && data.boxSpec) {
+        setPanels(generateParametricBoxPanels(data.boxSpec, nextMat, nextMach, nextSheet));
+      } else {
+        setPanels(data.panels);
+      }
+    }
     if (Array.isArray(data.textElements)) setTextElements(data.textElements);
     if (Array.isArray(data.artworkElements)) setArtworkElements(data.artworkElements);
     if (data.patternConfig) setPatternConfig(data.patternConfig);
@@ -4332,7 +4354,27 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         setSourceType('parametric-box');
       }
       if (Array.isArray(parsed.panels)) {
-        setPanels(parsed.panels);
+        const hasLegacyFlatDivider =
+          Boolean(parsed.boxSpec) &&
+          parsed.boxSpec.dividerJoints !== false &&
+          ((parsed.boxSpec.dividersX ?? 0) > 0 || (parsed.boxSpec.dividersY ?? 0) > 0) &&
+          parsed.panels.some(
+            (p: CadPanel) =>
+              p.id.startsWith('panel-div-') &&
+              (p.paths[0]?.points.length ?? 0) <= 6
+          );
+        if (hasLegacyFlatDivider) {
+          setPanels(
+            generateParametricBoxPanels(
+              parsed.boxSpec,
+              parsed.material ?? material,
+              parsed.machine ?? machine,
+              parsed.sheetConfig ?? sheetConfig
+            )
+          );
+        } else {
+          setPanels(parsed.panels);
+        }
       }
       setProjectName(parsed.name || 'Projeto Importado');
       setActiveSheetIndex(0);

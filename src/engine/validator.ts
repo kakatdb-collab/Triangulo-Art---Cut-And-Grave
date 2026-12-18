@@ -196,14 +196,14 @@ export function validatePanels(
             }
           }
 
-          // Rule 2: Duplicate overlapping lines
+          // Rule 2: Duplicate overlapping lines (scoped per sheet!)
           if (segLen >= 0.4 && path.role === 'cut') {
-            const key = segKey(
+            const key = `s${pSheet}:${segKey(
               panel.nestedX + prev.x,
               panel.nestedY + prev.y,
               panel.nestedX + pt.x,
               panel.nestedY + pt.y
-            );
+            )}`;
             if (seenSegments.has(key)) {
               dupCount++;
               if (dupCount <= 4) {

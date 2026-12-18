@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Box, Grid, RotateCcw, Ruler } from 'lucide-react';
+import { Box, ChevronDown, ChevronUp, Grid, RotateCcw, Ruler } from 'lucide-react';
 import {
   CalibrationSpec,
   FitMode,
@@ -35,8 +35,8 @@ interface EditableNumberInputProps {
 }
 
 /**
- * Allows freely clearing and typing custom project dimensions without snapping
- * back to `min` on every keystroke. Commits live while in range and clamps cleanly on blur/Enter.
+ * Combines free manual typing (clear & type any number without snapping back on keystrokes)
+ * with tactile ▲/▼ adjustment buttons and ArrowUp/ArrowDown stepping.
  */
 const EditableNumberInput: React.FC<EditableNumberInputProps> = ({
   value,
@@ -71,9 +71,16 @@ const EditableNumberInput: React.FC<EditableNumberInputProps> = ({
     return Number(clamped.toFixed(3));
   };
 
+  const stepBy = (delta: number) => {
+    if (disabled) return;
+    const base = parseValue(draft) ?? value;
+    const next = clampAndFormat(base + delta);
+    setDraft(String(next));
+    onCommit(next);
+  };
+
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const raw = e.target.value;
-    // Allow digits, optional single decimal point/comma while editing
     if (!/^[0-9]*[.,]?[0-9]*$/.test(raw)) return;
     setDraft(raw);
     const parsed = parseValue(raw);
@@ -97,31 +104,62 @@ const EditableNumberInput: React.FC<EditableNumberInputProps> = ({
   };
 
   return (
-    <input
-      type="text"
-      inputMode={integer ? 'numeric' : 'decimal'}
-      aria-label={ariaLabel}
-      disabled={disabled}
-      value={draft}
-      step={step}
-      onFocus={(e) => {
-        setFocused(true);
-        e.currentTarget.select();
-      }}
-      onChange={handleChange}
-      onBlur={commitFinal}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') {
-          commitFinal();
-          e.currentTarget.blur();
-        } else if (e.key === 'Escape') {
-          setDraft(String(value));
-          setFocused(false);
-          e.currentTarget.blur();
-        }
-      }}
-      className={className}
-    />
+    <div className="relative flex items-stretch">
+      <input
+        type="text"
+        inputMode={integer ? 'numeric' : 'decimal'}
+        aria-label={ariaLabel}
+        disabled={disabled}
+        value={draft}
+        onFocus={(e) => {
+          setFocused(true);
+          e.currentTarget.select();
+        }}
+        onChange={handleChange}
+        onBlur={commitFinal}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            commitFinal();
+            e.currentTarget.blur();
+          } else if (e.key === 'Escape') {
+            setDraft(String(value));
+            setFocused(false);
+            e.currentTarget.blur();
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            stepBy(e.shiftKey ? step * 10 : step);
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            stepBy(-(e.shiftKey ? step * 10 : step));
+          }
+        }}
+        className={`${className} pr-6`}
+      />
+      <div className="absolute right-0.5 top-0.5 bottom-0.5 flex flex-col w-5 border-l border-hairline/70">
+        <button
+          type="button"
+          tabIndex={-1}
+          disabled={disabled || value >= max}
+          aria-label={ariaLabel ? `Aumentar ${ariaLabel}` : 'Aumentar'}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => stepBy(step)}
+          className="flex-1 flex items-center justify-center rounded-tr text-muted hover:text-[var(--text-primary)] hover:bg-[var(--accent-soft)] disabled:opacity-35 transition-colors"
+        >
+          <ChevronUp className="w-3 h-3" />
+        </button>
+        <button
+          type="button"
+          tabIndex={-1}
+          disabled={disabled || value <= min}
+          aria-label={ariaLabel ? `Diminuir ${ariaLabel}` : 'Diminuir'}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => stepBy(-step)}
+          className="flex-1 flex items-center justify-center rounded-br border-t border-hairline/50 text-muted hover:text-[var(--text-primary)] hover:bg-[var(--accent-soft)] disabled:opacity-35 transition-colors"
+        >
+          <ChevronDown className="w-3 h-3" />
+        </button>
+      </div>
+    </div>
   );
 };
 

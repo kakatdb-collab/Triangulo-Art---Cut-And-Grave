@@ -34,8 +34,8 @@ export function computeAutoFingerWidth(
   thicknessMm: number
 ): number {
   const minDim = Math.min(widthMm, depthMm, heightMm);
-  const raw = Math.max(thicknessMm * 2.5, Math.min(26, minDim / 5.5));
-  return Math.max(6, Math.min(26, Math.round(raw)));
+  const raw = Math.max(thicknessMm * 3, Math.min(20, minDim / 9));
+  return Math.max(8, Math.min(22, Math.round(raw)));
 }
 
 export function resolveEffectiveFingerWidth(
@@ -210,35 +210,31 @@ function buildFingerEdge(
 
   if (mode === 'tabs-out') {
     const halfComp = kerfAdj * 0.5;
-    for (let i = 0; i < count; i++) {
-      const isTab = i % 2 === 1;
+    for (let i = 1; i < count; i += 2) {
       const tStart = i * segLen;
       const tEnd = (i + 1) * segLen;
-      const blocked =
-        isTab &&
-        avoidZones.some((z) => tEnd > z.center - z.halfWidth && tStart < z.center + z.halfWidth);
+      const blocked = avoidZones.some(
+        (z) => tEnd > z.center - z.halfWidth && tStart < z.center + z.halfWidth
+      );
+      if (blocked) continue;
 
-      if (isTab && !blocked) {
-        const adjStart = Math.max(0.1, tStart - halfComp);
-        const adjEnd = Math.min(len - 0.1, tEnd + halfComp);
-        appendProtrudingTabPoints(
-          pts,
-          x0,
-          y0,
-          ux,
-          uy,
-          nx,
-          ny,
-          adjStart,
-          adjEnd,
-          thickness,
-          jointStyle
-        );
-      } else {
-        if (i > 0) pts.push(pt(tStart, 0));
-        pts.push(pt(tEnd, 0));
-      }
+      const adjStart = Math.max(0.1, tStart - halfComp);
+      const adjEnd = Math.min(len - 0.1, tEnd + halfComp);
+      appendProtrudingTabPoints(
+        pts,
+        x0,
+        y0,
+        ux,
+        uy,
+        nx,
+        ny,
+        adjStart,
+        adjEnd,
+        thickness,
+        jointStyle
+      );
     }
+    pts.push({ x: x1, y: y1 });
   } else {
     // mode === 'tabs-in'
     const midIdx = Math.floor(count / 2);
