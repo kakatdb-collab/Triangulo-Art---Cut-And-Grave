@@ -134,13 +134,23 @@ function parseGcodeToToolpath(gcodeText: string): ParsedGcodeToolpath {
 
 interface IphoneLiveCutSimProps {
   job: RemoteCutJob;
+  liveTelemetry?: {
+    wposX: number;
+    wposY: number;
+    jobRunning: boolean;
+    liveSpindleS: number;
+  } | null;
 }
 
-export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job }) => {
+export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job, liveTelemetry }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  const isLiveJob = job.status === 'running' || job.status === 'paused' || job.status === 'queued';
+  const isLiveJob =
+    job.status === 'running' ||
+    job.status === 'paused' ||
+    job.status === 'queued' ||
+    Boolean(liveTelemetry?.jobRunning);
 
   const [zoom, setZoom] = useState(1);
   const [showRapids, setShowRapids] = useState(true);
@@ -246,7 +256,19 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job }) => {
       : null;
 
   const headPos = useMemo(() => {
-    if (!activeSegment) return { x: 0, y: 0, firing: false };
+    if (!replayMode && liveTelemetry && liveTelemetry.jobRunning) {
+      return {
+        x: liveTelemetry.wposX,
+        y: liveTelemetry.wposY,
+        firing: liveTelemetry.liveSpindleS > 0 || (activeSegment ? activeSegment.type !== 'rapid' : false),
+      };
+    }
+    if (!activeSegment) {
+      if (liveTelemetry) {
+        return { x: liveTelemetry.wposX, y: liveTelemetry.wposY, firing: liveTelemetry.liveSpindleS > 0 };
+      }
+      return { x: 0, y: 0, firing: false };
+    }
     const total = toolpath.segments.length;
     const frac = activeIdx >= total ? 1 : Math.max(0, Math.min(1, activeProgressFloat - activeIdx));
     return {
@@ -254,7 +276,7 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({ job }) => {
       y: activeSegment.fromY + (activeSegment.toY - activeSegment.fromY) * frac,
       firing: activeSegment.type !== 'rapid' && activeIdx < total,
     };
-  }, [activeSegment, activeIdx, activeProgressFloat, toolpath.segments.length]);
+  }, [replayMode, liveTelemetry, activeSegment, activeIdx, activeProgressFloat, toolpath.segments.length]);
 
   // Draw live cutting simulation canvas
   useEffect(() => {

@@ -22,8 +22,16 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { RemoteCutJob, RemoteCutStation, RemoteJobStatus, RemoteMonitorSession } from '../types/cad';
 import {
+  RemoteCameraCommand,
+  RemoteCutJob,
+  RemoteCutStation,
+  RemoteJobStatus,
+  RemoteLiveFeedDoc,
+  RemoteMonitorSession,
+} from '../types/cad';
+import {
+  sendRemoteCameraCommand,
   sendRemoteJobControlCommand,
   signInWithEmail,
   signInWithGoogle,
@@ -31,6 +39,7 @@ import {
   subscribeAuth,
   subscribeMyActiveMonitorSessions,
   subscribeMyRemoteJobs,
+  subscribeMyRemoteLiveFeeds,
   subscribeMyRemoteStations,
 } from '../lib/firebase';
 import { IphoneLiveCutSim } from './IphoneLiveCutSim';
@@ -86,6 +95,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   const [stations, setStations] = useState<RemoteCutStation[]>([]);
   const [jobs, setJobs] = useState<RemoteCutJob[]>([]);
   const [monitorSessions, setMonitorSessions] = useState<RemoteMonitorSession[]>([]);
+  const [liveFeeds, setLiveFeeds] = useState<RemoteLiveFeedDoc[]>([]);
   const [heroView, setHeroView] = useState<'sim' | 'webcam' | 'gauge'>('sim');
   const [previewJobId, setPreviewJobId] = useState<string | null>(null);
   const [muted, setMuted] = useState(() => isSoundMuted());
@@ -117,6 +127,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       setStations([]);
       setJobs([]);
       setMonitorSessions([]);
+      setLiveFeeds([]);
       prevJobStatusesRef.current.clear();
       initialJobsLoadedRef.current = false;
       return;
@@ -124,6 +135,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
 
     const unsubStations = subscribeMyRemoteStations(user.uid, setStations);
     const unsubMonitors = subscribeMyActiveMonitorSessions(user.uid, setMonitorSessions);
+    const unsubLiveFeeds = subscribeMyRemoteLiveFeeds(user.uid, setLiveFeeds);
     const unsubJobs = subscribeMyRemoteJobs(user.uid, (nextJobs) => {
       setJobs(nextJobs);
 
@@ -194,6 +206,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     return () => {
       unsubStations();
       unsubMonitors();
+      unsubLiveFeeds();
       unsubJobs();
     };
   }, [user]);
@@ -207,14 +220,84 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     () => jobs.filter((j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled').slice(0, 12),
     [jobs]
   );
-  const simJob = useMemo(() => {
+
+  // Pick the most relevant live Host PC feed (actively cutting > connected > any with G-code preview)
+  const primaryLiveFeed = useMemo(() => {
+    if (liveFeeds.length === 0) return null;
+    return (
+      liveFeeds.find((f) => f.jobRunning || f.jobPaused) ??
+      liveFeeds.find((f) => f.machineConnected && f.simGcodeCompact) ??
+      liveFeeds.find((f) => Boolean(f.simGcodeCompact)) ??
+      liveFeeds[0] ??
+      null
+    );
+  }, [liveFeeds]);
+
+  // Synthesize a live simulation job from Host PC's live feed (covers local USB cuts + open projects!)
+  const liveFeedSimJob = useMemo<RemoteCutJob | null>(() => {
+    if (!primaryLiveFeed || !primaryLiveFeed.simGcodeCompact) return null;
+    const lineCount = Math.max(
+      1,
+      primaryLiveFeed.jobLineTotal || primaryLiveFeed.simGcodeCompact.split(/\r?\n/).length
+    );
+    const status: RemoteJobStatus = primaryLiveFeed.jobPaused
+      ? 'paused'
+      : primaryLiveFeed.jobRunning
+        ? 'running'
+        : 'completed';
+    return {
+      id: `livefeed_${primaryLiveFeed.stationId}`,
+      ownerId: primaryLiveFeed.ownerId,
+      targetStationId: primaryLiveFeed.stationId,
+      targetStationName: primaryLiveFeed.stationName,
+      senderInstanceLabel: primaryLiveFeed.stationName,
+      projectName: primaryLiveFeed.projectName,
+      materialName: primaryLiveFeed.materialName,
+      machineName: primaryLiveFeed.machineName,
+      gcodeText: primaryLiveFeed.simGcodeCompact,
+      totalLines: lineCount,
+      currentLine: primaryLiveFeed.jobRunning || primaryLiveFeed.jobPaused ? primaryLiveFeed.jobLineCurrent : lineCount,
+      progressPct: primaryLiveFeed.jobRunning || primaryLiveFeed.jobPaused ? primaryLiveFeed.progressPct : 100,
+      estimatedSeconds: 0,
+      status,
+      controlCommand: 'none',
+      createdAt: primaryLiveFeed.createdAt,
+      updatedAt: primaryLiveFeed.updatedAt,
+    };
+  }, [primaryLiveFeed]);
+
+  const effectiveLiveCutJob = useMemo(() => {
     if (heroJob) return heroJob;
+    if (liveFeedSimJob && (liveFeedSimJob.status === 'running' || liveFeedSimJob.status === 'paused')) {
+      return liveFeedSimJob;
+    }
+    return null;
+  }, [heroJob, liveFeedSimJob]);
+
+  const simJob = useMemo(() => {
+    if (effectiveLiveCutJob) return effectiveLiveCutJob;
     if (previewJobId) {
       const found = recentJobs.find((j) => j.id === previewJobId);
       if (found) return found;
     }
-    return recentJobs[0] ?? null;
-  }, [heroJob, previewJobId, recentJobs]);
+    return liveFeedSimJob ?? recentJobs[0] ?? null;
+  }, [effectiveLiveCutJob, previewJobId, recentJobs, liveFeedSimJob]);
+
+  const simLiveTelemetry = useMemo(() => {
+    if (!simJob) return null;
+    const match =
+      liveFeeds.find((f) => f.stationId === simJob.targetStationId) ?? primaryLiveFeed;
+    if (!match) return null;
+    return {
+      wposX: match.wposX,
+      wposY: match.wposY,
+      jobRunning: match.jobRunning,
+      liveSpindleS: match.liveSpindleS,
+    };
+  }, [simJob, liveFeeds, primaryLiveFeed]);
+
+  const hasAnyLiveWebcam =
+    liveFeeds.some((f) => f.cameraActive) || monitorSessions.length > 0;
 
   const connectedStationsCount = stations.filter((s) => s.connected && isStationFresh(s.updatedAt)).length;
 
@@ -292,14 +375,24 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     }
   };
 
+  const handleRequestRemoteCamera = (
+    stationId: string,
+    command: RemoteCameraCommand,
+    fallbackMeta?: { stationName?: string; machineName?: string }
+  ) => {
+    void sendRemoteCameraCommand(stationId, command, fallbackMeta);
+  };
+
   // SVG circular gauge geometry
   const gaugeRadius = 64;
   const gaugeCirc = 2 * Math.PI * gaugeRadius;
-  const gaugePct = heroJob ? Math.max(0, Math.min(100, heroJob.progressPct)) : 0;
+  const gaugePct = effectiveLiveCutJob
+    ? Math.max(0, Math.min(100, effectiveLiveCutJob.progressPct))
+    : 0;
   const gaugeOffset = gaugeCirc - (gaugePct / 100) * gaugeCirc;
   const remainingSec =
-    heroJob && heroJob.estimatedSeconds > 0
-      ? Math.max(0, Math.round(heroJob.estimatedSeconds * (1 - gaugePct / 100)))
+    effectiveLiveCutJob && effectiveLiveCutJob.estimatedSeconds > 0
+      ? Math.max(0, Math.round(effectiveLiveCutJob.estimatedSeconds * (1 - gaugePct / 100)))
       : 0;
 
   return (
@@ -568,7 +661,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                 >
                   <Camera className="w-3.5 h-3.5" />
                   Webcam
-                  {monitorSessions.length > 0 && (
+                  {hasAnyLiveWebcam && (
                     <span
                       className={`w-2 h-2 rounded-full ${
                         heroView === 'webcam' ? 'bg-red-600' : 'bg-red-500 animate-pulse'
@@ -591,28 +684,28 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
               </div>
 
               {/* Active Status Header */}
-              {heroJob && (
+              {effectiveLiveCutJob && (
                 <div className="flex items-center justify-between gap-2 px-1">
                   <div className="flex items-center gap-2 min-w-0">
                     <span
                       className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                        heroJob.status === 'running'
+                        effectiveLiveCutJob.status === 'running'
                           ? 'bg-emerald-400 shadow-[0_0_10px_#34d399] animate-pulse'
-                          : heroJob.status === 'paused'
+                          : effectiveLiveCutJob.status === 'paused'
                             ? 'bg-amber-400 shadow-[0_0_10px_#fbbf24]'
                             : 'bg-cyan-400 animate-pulse'
                       }`}
                     />
                     <span className="text-xs font-bold uppercase tracking-wider text-emerald-300 truncate">
-                      {heroJob.status === 'running'
+                      {effectiveLiveCutJob.status === 'running'
                         ? 'Cortando Agora'
-                        : heroJob.status === 'paused'
+                        : effectiveLiveCutJob.status === 'paused'
                           ? 'Corte Pausado'
                           : 'Na Fila da Máquina'}
                     </span>
                   </div>
                   <span className="text-[11px] font-mono text-slate-400 shrink-0">
-                    {heroJob.targetStationName}
+                    {effectiveLiveCutJob.targetStationName}
                   </span>
                 </div>
               )}
@@ -621,7 +714,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
               {heroView === 'sim' && (
                 simJob ? (
                   <div className="space-y-3">
-                    <IphoneLiveCutSim job={simJob} />
+                    <IphoneLiveCutSim job={simJob} liveTelemetry={simLiveTelemetry} />
                     <div className="text-center space-y-0.5">
                       <div className="font-display font-bold text-sm text-white truncate">
                         {simJob.projectName}
@@ -630,9 +723,13 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                         <span>{simJob.materialName}</span>
                         <span>·</span>
                         <span>{simJob.machineName}</span>
-                        {!heroJob && <span>· Último corte (replay)</span>}
+                        {!effectiveLiveCutJob && (
+                          <span>
+                            · {simJob.id.startsWith('livefeed_') ? 'Projeto aberto na estação' : 'Último corte (replay)'}
+                          </span>
+                        )}
                       </div>
-                      {heroJob && remainingSec > 0 && heroJob.status === 'running' && (
+                      {effectiveLiveCutJob && remainingSec > 0 && effectiveLiveCutJob.status === 'running' && (
                         <div className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-300 pt-0.5">
                           <Clock className="w-3.5 h-3.5" />
                           Restante aprox.: {formatDuration(remainingSec)}
@@ -649,20 +746,25 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                       Nenhum corte em andamento
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      Ao iniciar um corte na estação laser, a simulação em tempo real do laser cortando cada vetor aparecerá aqui automaticamente.
+                      Ao abrir um projeto ou iniciar um corte na estação laser (USB ou remoto), a simulação em tempo real do laser cortando cada vetor aparecerá aqui automaticamente.
                     </p>
                   </div>
                 )
               )}
 
-              {/* VIEW 2: LIVE WEBCAM */}
+              {/* VIEW 2: LIVE WEBCAM (Cloud Firestore Relay + Express SSE + IP Cam) */}
               {heroView === 'webcam' && (
-                <IphoneWebcamFeed sessions={monitorSessions} />
+                <IphoneWebcamFeed
+                  sessions={monitorSessions}
+                  liveFeeds={liveFeeds}
+                  stations={stations}
+                  onRequestRemoteCamera={handleRequestRemoteCamera}
+                />
               )}
 
               {/* VIEW 3: CIRCULAR PROGRESS GAUGE */}
               {heroView === 'gauge' && (
-                heroJob ? (
+                effectiveLiveCutJob ? (
                   <div className="space-y-3">
                     <div className="flex flex-col items-center py-1">
                       <div className="relative w-40 h-40 flex items-center justify-center">
@@ -680,7 +782,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                             cy="74"
                             r={gaugeRadius}
                             fill="none"
-                            stroke={heroJob.status === 'paused' ? '#f59e0b' : '#34d399'}
+                            stroke={effectiveLiveCutJob.status === 'paused' ? '#f59e0b' : '#34d399'}
                             strokeWidth="10"
                             strokeLinecap="round"
                             strokeDasharray={gaugeCirc}
@@ -693,7 +795,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                             {gaugePct}%
                           </span>
                           <span className="text-[11px] text-slate-400 font-mono mt-0.5">
-                            {heroJob.currentLine}/{heroJob.totalLines} lin
+                            {effectiveLiveCutJob.currentLine}/{effectiveLiveCutJob.totalLines} lin
                           </span>
                         </div>
                       </div>
@@ -701,14 +803,14 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
 
                     <div className="text-center space-y-1">
                       <div className="font-display font-bold text-base text-white truncate">
-                        {heroJob.projectName}
+                        {effectiveLiveCutJob.projectName}
                       </div>
                       <div className="text-xs text-slate-400 flex items-center justify-center gap-2 flex-wrap">
-                        <span>{heroJob.materialName}</span>
+                        <span>{effectiveLiveCutJob.materialName}</span>
                         <span>·</span>
-                        <span>{heroJob.machineName}</span>
+                        <span>{effectiveLiveCutJob.machineName}</span>
                       </div>
-                      {remainingSec > 0 && heroJob.status === 'running' && (
+                      {remainingSec > 0 && effectiveLiveCutJob.status === 'running' && (
                         <div className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-300 pt-1">
                           <Clock className="w-3.5 h-3.5" />
                           Restante aprox.: {formatDuration(remainingSec)}

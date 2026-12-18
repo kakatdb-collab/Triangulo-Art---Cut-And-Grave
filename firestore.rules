@@ -333,6 +333,52 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidRemoteLiveFeed(data, stationId) {
+      return data.keys().hasAll([
+          'ownerId', 'stationId', 'stationName', 'cameraActive', 'cameraCommand',
+          'machineConnected', 'machineStatus', 'laserPowerWatts',
+          'wposX', 'wposY', 'wposZ', 'liveSpindleS',
+          'jobRunning', 'jobPaused', 'jobLineCurrent', 'jobLineTotal', 'progressPct',
+          'projectName', 'materialName', 'machineName', 'sheetWidthMm', 'sheetHeightMm',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'stationId', 'stationName', 'cameraActive', 'frameDataUrl', 'cameraCommand',
+          'machineConnected', 'machineStatus', 'laserPowerWatts',
+          'wposX', 'wposY', 'wposZ', 'liveSpindleS',
+          'jobRunning', 'jobPaused', 'jobLineCurrent', 'jobLineTotal', 'progressPct',
+          'projectName', 'materialName', 'machineName', 'sheetWidthMm', 'sheetHeightMm',
+          'simGcodeCompact', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && isValidId(data.stationId)
+        && data.stationId == stationId
+        && data.stationName is string && data.stationName.size() >= 1 && data.stationName.size() <= 80
+        && data.cameraActive is bool
+        && (!('frameDataUrl' in data) || (data.frameDataUrl is string && data.frameDataUrl.size() <= 145000))
+        && data.cameraCommand in ['none', 'start', 'stop', 'snapshot']
+        && data.machineConnected is bool
+        && data.machineStatus in ['Idle', 'Run', 'Hold', 'Home', 'Alarm', 'Check', 'Offline']
+        && data.laserPowerWatts is number && data.laserPowerWatts >= 0 && data.laserPowerWatts <= 1000
+        && data.wposX is number && data.wposX >= -10000 && data.wposX <= 10000
+        && data.wposY is number && data.wposY >= -10000 && data.wposY <= 10000
+        && data.wposZ is number && data.wposZ >= -1000 && data.wposZ <= 1000
+        && data.liveSpindleS is number && data.liveSpindleS >= 0 && data.liveSpindleS <= 100000
+        && data.jobRunning is bool
+        && data.jobPaused is bool
+        && data.jobLineCurrent is number && data.jobLineCurrent >= 0 && data.jobLineCurrent <= 500000
+        && data.jobLineTotal is number && data.jobLineTotal >= 0 && data.jobLineTotal <= 500000
+        && data.progressPct is number && data.progressPct >= 0 && data.progressPct <= 100
+        && data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 120
+        && data.materialName is string && data.materialName.size() >= 1 && data.materialName.size() <= 80
+        && data.machineName is string && data.machineName.size() >= 1 && data.machineName.size() <= 100
+        && data.sheetWidthMm is number && data.sheetWidthMm >= 10 && data.sheetWidthMm <= 5000
+        && data.sheetHeightMm is number && data.sheetHeightMm >= 10 && data.sheetHeightMm <= 5000
+        && (!('simGcodeCompact' in data) || (data.simGcodeCompact is string && data.simGcodeCompact.size() <= 160000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /projects/{projectId} {
       allow get: if isValidId(projectId) && ((isVerified() && existing().ownerId == request.auth.uid) || isAdmin());
       allow list: if (isVerified() && resource.data.ownerId == request.auth.uid) || isAdmin();
@@ -678,6 +724,40 @@ service cloud.firestore {
               'updatedByInstanceId', 'updatedByLabel', 'revision',
               'projectName', 'workspaceJson',
               'pendingActionJson', 'lastHandledActionId', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(stationId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+    }
+
+    // Cloud-Relayed Live Remote Webcam & Real-Time Cut Simulation Feed (owner-scoped per station)
+    match /remoteLiveFeeds/{stationId} {
+      allow get: if isValidId(stationId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow list: if (isSignedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(stationId)
+        && isValidRemoteLiveFeed(incoming(), stationId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(stationId)
+        && isValidRemoteLiveFeed(incoming(), stationId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().stationId == existing().stationId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stationName', 'cameraActive', 'frameDataUrl', 'cameraCommand',
+              'machineConnected', 'machineStatus', 'laserPowerWatts',
+              'wposX', 'wposY', 'wposZ', 'liveSpindleS',
+              'jobRunning', 'jobPaused', 'jobLineCurrent', 'jobLineTotal', 'progressPct',
+              'projectName', 'materialName', 'machineName', 'sheetWidthMm', 'sheetHeightMm',
+              'simGcodeCompact', 'updatedAt'
             ])
           )
         );

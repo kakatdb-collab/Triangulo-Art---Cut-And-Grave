@@ -53,10 +53,12 @@ import {
   Point2D,
   PostProcessorId,
   ProjectInfoMetadata,
+  RemoteCameraCommand,
   RemoteControlCommand,
   RemoteCutJob,
   RemoteCutStation,
   RemoteLiveAction,
+  RemoteLiveFeedDoc,
   RemoteMonitorSession,
   RemoteWorkspaceSnapshotData,
   SaasPlanConfig,
@@ -150,6 +152,7 @@ import {
 import {
   acknowledgeRemoteWorkspaceAction,
   clearDriveAccessToken,
+  compactGcodeForLiveFeed,
   DEFAULT_APP_ACCESS_CONFIG,
   DEFAULT_SAAS_PLANS,
   deleteCloudProject,
@@ -165,6 +168,7 @@ import {
   publishMonitorSessionDoc,
   saveAppAccessConfig,
   saveCloudProject,
+  sendRemoteCameraCommand,
   sendRemoteJobControlCommand,
   sendRemoteWorkspaceAction,
   signInWithGoogle,
@@ -174,9 +178,11 @@ import {
   subscribeAuth,
   subscribeMyRemoteJobs,
   subscribeMyRemoteStations,
+  subscribeRemoteLiveFeed,
   subscribeRemoteStationWorkspace,
   updateMonitorSessionStatusDoc,
   updateRemoteJobExecution,
+  upsertRemoteLiveFeed,
   upsertRemoteStation,
   upsertRemoteStationWorkspace,
 } from './lib/firebase';
@@ -495,6 +501,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [remoteJobs, setRemoteJobs] = useState<RemoteCutJob[]>([]);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [activeRemoteStationId, setActiveRemoteStationId] = useState<string | null>(null);
+  const [remoteLiveFeed, setRemoteLiveFeed] = useState<RemoteLiveFeedDoc | null>(null);
 
   // Live Bidirectional Remote Workspace Sync, Unsaved-Changes Guard & 10-Min Crash Recovery Autosave
   const [remoteSyncLastAt, setRemoteSyncLastAt] = useState<string | null>(null);
@@ -3884,6 +3891,188 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     return () => window.clearTimeout(timer);
   }, [user, syncStationId, instanceId, instanceLabel, currentWorkspaceFingerprint]);
 
+  // ============================================================================
+  // Cloud-Relayed Live Remote Webcam & Real-Time Cut Simulation Feed
+  // (Works seamlessly on Desktop Remote Control, iPhone Safari, and Vercel!)
+  // ============================================================================
+  const liveFeedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastPublishedLiveGcodeSigRef = useRef<string>('');
+  const liveFeedStateRef = useRef({
+    instanceLabel,
+    webcamActive,
+    machineState,
+    machine,
+    material,
+    projectName,
+    sheetConfig,
+    gcodeLines: gcodeProgram.lines,
+    cameraDeviceId: cameraOverlay.deviceId,
+  });
+  liveFeedStateRef.current = {
+    instanceLabel,
+    webcamActive,
+    machineState,
+    machine,
+    material,
+    projectName,
+    sheetConfig,
+    gcodeLines: gcodeProgram.lines,
+    cameraDeviceId: cameraOverlay.deviceId,
+  };
+
+  const captureCompactWebcamFrame = (): string | undefined => {
+    const vid = webcamVideoRef.current;
+    if (!vid || !liveFeedStateRef.current.webcamActive || vid.readyState < 2 || vid.videoWidth <= 0) {
+      return undefined;
+    }
+    if (!liveFeedCanvasRef.current) {
+      liveFeedCanvasRef.current = document.createElement('canvas');
+    }
+    const maxW = 480;
+    const scale = Math.min(1, maxW / vid.videoWidth);
+    const w = Math.max(160, Math.round(vid.videoWidth * scale));
+    const h = Math.max(90, Math.round(vid.videoHeight * scale));
+    const c = liveFeedCanvasRef.current;
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+    }
+    const ctx = c.getContext('2d');
+    if (!ctx) return undefined;
+    ctx.drawImage(vid, 0, 0, w, h);
+    const jpg = c.toDataURL('image/jpeg', 0.54);
+    return jpg.length <= 138000 ? jpg : c.toDataURL('image/jpeg', 0.36);
+  };
+
+  const pushHostLiveFeedNow = async (opts?: { forceGcode?: boolean; clearCameraCommand?: boolean }) => {
+    const s = liveFeedStateRef.current;
+    const gcodeSig = `${s.projectName}|${s.gcodeLines.length}|${s.gcodeLines[0] ?? ''}|${s.gcodeLines[s.gcodeLines.length - 1] ?? ''}`;
+    let simGcodeCompact: string | undefined;
+    if (opts?.forceGcode || gcodeSig !== lastPublishedLiveGcodeSigRef.current) {
+      simGcodeCompact = compactGcodeForLiveFeed(s.gcodeLines);
+      lastPublishedLiveGcodeSigRef.current = gcodeSig;
+    }
+    const frameDataUrl = s.webcamActive ? captureCompactWebcamFrame() : undefined;
+    const progressPct =
+      s.machineState.jobLineTotal > 0
+        ? Math.min(100, Math.round((s.machineState.jobLineCurrent / s.machineState.jobLineTotal) * 100))
+        : 0;
+
+    try {
+      await upsertRemoteLiveFeed({
+        stationId: instanceId,
+        stationName: s.instanceLabel,
+        cameraActive: s.webcamActive,
+        frameDataUrl: s.webcamActive ? frameDataUrl : undefined,
+        clearCameraCommand: opts?.clearCameraCommand,
+        machineConnected: s.machineState.connected,
+        machineStatus: s.machineState.status,
+        laserPowerWatts: s.machine.laserPowerWatts,
+        wposX: s.machineState.wpos.x,
+        wposY: s.machineState.wpos.y,
+        wposZ: s.machineState.wpos.z,
+        liveSpindleS: s.machineState.liveSpindleS,
+        jobRunning: s.machineState.jobRunning,
+        jobPaused: s.machineState.jobPaused,
+        jobLineCurrent: s.machineState.jobLineCurrent,
+        jobLineTotal: s.machineState.jobLineTotal,
+        progressPct,
+        projectName: s.projectName || 'Projeto Laser',
+        materialName: s.material.name || 'MDF 3mm',
+        machineName: s.machine.name || 'Laser GRBL',
+        sheetWidthMm: s.sheetConfig.widthMm,
+        sheetHeightMm: s.sheetConfig.heightMm,
+        simGcodeCompact,
+      });
+    } catch {
+      // ignore transient offline errors
+    }
+  };
+
+  const pushHostLiveFeedRef = useRef(pushHostLiveFeedNow);
+  pushHostLiveFeedRef.current = pushHostLiveFeedNow;
+
+  // Remote Controller PC: subscribe to the target Host PC's live webcam + GRBL telemetry feed
+  useEffect(() => {
+    if (!user || !activeRemoteStationId || activeRemoteStationId === instanceId) {
+      setRemoteLiveFeed(null);
+      return;
+    }
+    const unsub = subscribeRemoteLiveFeed(activeRemoteStationId, (feed) => {
+      setRemoteLiveFeed(feed);
+    });
+    return () => unsub();
+  }, [user, activeRemoteStationId, instanceId]);
+
+  const isActingAsLiveHost = Boolean(
+    user &&
+      (!activeRemoteStationId || activeRemoteStationId === instanceId) &&
+      (hostStationEnabled || machineState.connected || webcamActive)
+  );
+
+  // Host PC: listen for remote camera start/stop/snapshot commands from Remote PC or iPhone
+  useEffect(() => {
+    if (!isActingAsLiveHost) return;
+    const unsub = subscribeRemoteLiveFeed(instanceId, (feed) => {
+      if (!feed || feed.cameraCommand === 'none') return;
+      const cmd = feed.cameraCommand;
+      if (cmd === 'start') {
+        notify('Solicitação remota: ligando webcam desta estação para transmissão ao vivo...');
+        void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
+          window.setTimeout(() => {
+            void pushHostLiveFeedRef.current({ clearCameraCommand: true });
+          }, 700);
+        });
+      } else if (cmd === 'stop') {
+        handleStopWebcam();
+        notify('Solicitação remota: webcam desta estação desligada.');
+        void pushHostLiveFeedRef.current({ clearCameraCommand: true });
+      } else if (cmd === 'snapshot') {
+        if (liveFeedStateRef.current.webcamActive) {
+          handleCaptureBedSnapshot();
+          void pushHostLiveFeedRef.current({ clearCameraCommand: true });
+        } else {
+          void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
+            window.setTimeout(() => {
+              void pushHostLiveFeedRef.current({ clearCameraCommand: true });
+            }, 800);
+          });
+        }
+      }
+    });
+    return () => unsub();
+  }, [isActingAsLiveHost, instanceId]);
+
+  // Host PC: publish initial/project-change live feed immediately (so iPhone & Remote PC always see current G-Code + camera state)
+  useEffect(() => {
+    if (!isActingAsLiveHost) return;
+    const t = window.setTimeout(() => {
+      void pushHostLiveFeedRef.current();
+    }, 450);
+    return () => window.clearTimeout(t);
+  }, [
+    isActingAsLiveHost,
+    webcamActive,
+    machineState.connected,
+    machineState.status,
+    machineState.jobRunning,
+    machineState.jobPaused,
+    projectName,
+    gcodeProgram.lines.length,
+    sheetConfig.widthMm,
+    sheetConfig.heightMm,
+  ]);
+
+  // Host PC: periodic 1.8s live streaming loop ONLY while webcam is on or laser job is actively running
+  useEffect(() => {
+    if (!isActingAsLiveHost) return;
+    if (!webcamActive && !machineState.jobRunning && !machineState.jobPaused) return;
+    const timer = window.setInterval(() => {
+      void pushHostLiveFeedRef.current();
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [isActingAsLiveHost, webcamActive, machineState.jobRunning, machineState.jobPaused]);
+
   const markWorkspaceClean = () => {
     const fp = latestFingerprintRef.current;
     setLastSavedFingerprint(fp);
@@ -4973,13 +5162,45 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                   fitToSheet: true,
                 }))
               }
-              webcamActive={webcamActive}
+              webcamActive={
+                activeRemoteStationId && activeRemoteStationId !== instanceId
+                  ? Boolean(remoteLiveFeed?.cameraActive)
+                  : webcamActive
+              }
               webcamError={webcamError}
               availableCameras={availableCameras}
               onRefreshCameras={() => void handleRefreshCameras()}
-              onStartWebcam={(devId) => void handleStartWebcam(devId)}
-              onStopWebcam={handleStopWebcam}
-              onCaptureBedSnapshot={handleCaptureBedSnapshot}
+              onStartWebcam={(devId) => {
+                if (activeRemoteStationId && activeRemoteStationId !== instanceId) {
+                  const st = remoteStations.find((s) => s.id === activeRemoteStationId);
+                  setViewportMode('webcam');
+                  void sendRemoteCameraCommand(activeRemoteStationId, 'start', {
+                    stationName: st?.stationName,
+                    machineName: st?.machineName,
+                    projectName,
+                    materialName: material.name,
+                  });
+                  notify(`Solicitando webcam remota de "${st?.stationName ?? 'Estação'}"...`);
+                  return;
+                }
+                void handleStartWebcam(devId);
+              }}
+              onStopWebcam={() => {
+                if (activeRemoteStationId && activeRemoteStationId !== instanceId) {
+                  void sendRemoteCameraCommand(activeRemoteStationId, 'stop');
+                  notify('Desligando webcam remota da estação...');
+                  return;
+                }
+                handleStopWebcam();
+              }}
+              onCaptureBedSnapshot={() => {
+                if (activeRemoteStationId && activeRemoteStationId !== instanceId) {
+                  void sendRemoteCameraCommand(activeRemoteStationId, 'snapshot');
+                  notify('Capturando quadro da webcam remota...');
+                  return;
+                }
+                handleCaptureBedSnapshot();
+              }}
               isBroadcasting={Boolean(broadcastInfo)}
               broadcastError={broadcastError}
               broadcastShareUrl={broadcastShareUrl}
@@ -5196,7 +5417,30 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                         snapshotDataUrl: dataUrl,
                         enabled: true,
                       }));
-                      notify('Foto da mesa carregada — clique em Detectar Chapa para alinhar os 4 cantos.');
+                      notify('Foto da mesa carregada — clique em Auto-Detectar Chapa ou ajuste os pinos.');
+                    }}
+                    activeRemoteStation={
+                      activeRemoteStationId
+                        ? remoteStations.find((s) => s.id === activeRemoteStationId) ?? null
+                        : null
+                    }
+                    remoteLiveFeed={remoteLiveFeed}
+                    onRequestRemoteCamera={(cmd: RemoteCameraCommand) => {
+                      if (!activeRemoteStationId) return;
+                      const st = remoteStations.find((s) => s.id === activeRemoteStationId);
+                      void sendRemoteCameraCommand(activeRemoteStationId, cmd, {
+                        stationName: st?.stationName,
+                        machineName: st?.machineName,
+                        projectName,
+                        materialName: material.name,
+                      });
+                      notify(
+                        cmd === 'start'
+                          ? `Solicitando webcam remota de "${st?.stationName ?? 'Estação'}"...`
+                          : cmd === 'stop'
+                            ? `Desligando webcam remota de "${st?.stationName ?? 'Estação'}"...`
+                            : `Capturando quadro remoto de "${st?.stationName ?? 'Estação'}"...`
+                      );
                     }}
                     panels={panels}
                     textElements={textElements}
@@ -5204,6 +5448,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     layers={layers}
                     sheetConfig={sheetConfig}
                     activeSheetIndex={activeSheetIndex}
+                    machine={machine}
                     calibration={webcamCalibration}
                     onChangeCalibration={(patch) =>
                       setWebcamCalibration((prev) => ({ ...prev, ...patch }))

@@ -10,11 +10,16 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  FlipHorizontal2,
+  FlipVertical2,
   Frame,
   LayoutGrid,
   Lock,
   Maximize2,
   Move,
+  Radio,
+  RotateCcw,
+  RotateCw,
   Scan,
   Square,
   Target,
@@ -22,6 +27,8 @@ import {
   Upload,
   Video,
   VideoOff,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   CadArtworkElement,
@@ -31,7 +38,11 @@ import {
   GrblMachineState,
   LaserAlignmentConfig,
   LaserFrameMode,
+  MachineProfile,
   Point2D,
+  RemoteCameraCommand,
+  RemoteCutStation,
+  RemoteLiveFeedDoc,
   SheetConfig,
   WebcamSheetCalibration,
   WebcamSheetQuad,
@@ -59,13 +70,18 @@ interface WebcamStudioViewportProps {
   onStopWebcam: () => void;
   onCaptureSnapshot: () => void;
   onUploadBedPhoto: (dataUrl: string) => void;
-  // Project & sheet data
+  // Remote PC Webcam Relay (when connected to another PC on the same account)
+  activeRemoteStation?: RemoteCutStation | null;
+  remoteLiveFeed?: RemoteLiveFeedDoc | null;
+  onRequestRemoteCamera?: (cmd: RemoteCameraCommand) => void;
+  // Project, sheet & machine bed data
   panels: CadPanel[];
   textElements: CadTextElement[];
   artworkElements: CadArtworkElement[];
   layers: CutLayerConfig[];
   sheetConfig: SheetConfig;
   activeSheetIndex: number;
+  machine?: MachineProfile;
   // Calibration state
   calibration: WebcamSheetCalibration;
   onChangeCalibration: (patch: Partial<WebcamSheetCalibration>) => void;
@@ -86,13 +102,103 @@ interface WebcamStudioViewportProps {
 }
 
 type CornerKey = keyof WebcamSheetQuad;
+type SideKey = 'top' | 'right' | 'bottom' | 'left';
+type ActivePinHandle =
+  | { kind: 'corner'; target: 'sheet' | 'bed'; key: CornerKey }
+  | { kind: 'side'; target: 'sheet' | 'bed'; key: SideKey };
 
-const CORNER_META: Array<{ key: CornerKey; label: string; short: string }> = [
-  { key: 'topLeft', label: 'Superior Esquerdo (0, 0)', short: 'C1' },
-  { key: 'topRight', label: 'Superior Direito', short: 'C2' },
-  { key: 'bottomRight', label: 'Inferior Direito', short: 'C3' },
-  { key: 'bottomLeft', label: 'Inferior Esquerdo (Home)', short: 'C4' },
+const DEFAULT_BED_QUAD: WebcamSheetQuad = {
+  topLeft: { x: 0.08, y: 0.08 },
+  topRight: { x: 0.92, y: 0.08 },
+  bottomRight: { x: 0.92, y: 0.92 },
+  bottomLeft: { x: 0.08, y: 0.92 },
+};
+
+const CORNER_META: Array<{ key: CornerKey; label: string; shortSheet: string; shortBed: string }> = [
+  { key: 'topLeft', label: 'Superior Esquerdo', shortSheet: 'C1', shortBed: 'M1' },
+  { key: 'topRight', label: 'Superior Direito', shortSheet: 'C2', shortBed: 'M2' },
+  { key: 'bottomRight', label: 'Inferior Direito', shortSheet: 'C3', shortBed: 'M3' },
+  { key: 'bottomLeft', label: 'Inferior Esquerdo (Home)', shortSheet: 'C4', shortBed: 'M4' },
 ];
+
+const SIDE_META: Array<{
+  key: SideKey;
+  corners: [CornerKey, CornerKey];
+  label: string;
+  horizontal: boolean;
+}> = [
+  { key: 'top', corners: ['topLeft', 'topRight'], label: 'Borda Superior', horizontal: true },
+  { key: 'right', corners: ['topRight', 'bottomRight'], label: 'Lateral Direita', horizontal: false },
+  { key: 'bottom', corners: ['bottomLeft', 'bottomRight'], label: 'Borda Inferior', horizontal: true },
+  { key: 'left', corners: ['topLeft', 'bottomLeft'], label: 'Lateral Esquerda', horizontal: false },
+];
+
+function clamp01(v: number): number {
+  return Math.max(0.01, Math.min(0.99, v));
+}
+
+function getSideMidpoint(quad: WebcamSheetQuad, side: SideKey): Point2D {
+  const meta = SIDE_META.find((s) => s.key === side)!;
+  const a = quad[meta.corners[0]];
+  const b = quad[meta.corners[1]];
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+function getMediaDimensions(
+  media: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement
+): { w: number; h: number } {
+  if (media instanceof HTMLVideoElement) {
+    return { w: media.videoWidth, h: media.videoHeight };
+  }
+  if (media instanceof HTMLImageElement) {
+    return { w: media.naturalWidth, h: media.naturalHeight };
+  }
+  return { w: media.width, h: media.height };
+}
+
+function drawTransformedMediaToCanvas(
+  source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
+  target: HTMLCanvasElement,
+  opts: {
+    flipX: boolean;
+    flipY: boolean;
+    zoom: number;
+    rotationDeg: number;
+    panX: number;
+    panY: number;
+  }
+): boolean {
+  const { w: rawW, h: rawH } = getMediaDimensions(source);
+  if (rawW <= 0 || rawH <= 0) return false;
+
+  // Cap internal working resolution for silky 60fps rendering + loupe clarity
+  const maxW = 1280;
+  const scaleDown = rawW > maxW ? maxW / rawW : 1;
+  const outW = Math.max(2, Math.round(rawW * scaleDown));
+  const outH = Math.max(2, Math.round(rawH * scaleDown));
+
+  if (target.width !== outW || target.height !== outH) {
+    target.width = outW;
+    target.height = outH;
+  }
+
+  const ctx = target.getContext('2d');
+  if (!ctx) return false;
+
+  ctx.save();
+  ctx.fillStyle = '#060a11';
+  ctx.fillRect(0, 0, outW, outH);
+
+  ctx.translate(outW / 2 + opts.panX * outW, outH / 2 + opts.panY * outH);
+  ctx.rotate((opts.rotationDeg * Math.PI) / 180);
+  ctx.scale(
+    (opts.flipX ? -1 : 1) * opts.zoom,
+    (opts.flipY ? -1 : 1) * opts.zoom
+  );
+  ctx.drawImage(source, -outW / 2, -outH / 2, outW, outH);
+  ctx.restore();
+  return true;
+}
 
 export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
   webcamActive,
@@ -106,12 +212,16 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
   onStopWebcam,
   onCaptureSnapshot,
   onUploadBedPhoto,
+  activeRemoteStation,
+  remoteLiveFeed,
+  onRequestRemoteCamera,
   panels,
   textElements,
   artworkElements,
   layers,
   sheetConfig,
   activeSheetIndex,
+  machine,
   calibration,
   onChangeCalibration,
   onBeginDragTransform,
@@ -129,15 +239,46 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const transformedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
   const snapshotImgRef = useRef<HTMLImageElement | null>(null);
+  const remoteImgRef = useRef<HTMLImageElement | null>(null);
   const demoCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [useDemoBed, setUseDemoBed] = useState(false);
+  const [preferLocalInRemoteMode, setPreferLocalInRemoteMode] = useState(false);
   const [detectMessage, setDetectMessage] = useState<string | null>(null);
-  const [nudgeStepMm, setNudgeStepMm] = useState<1 | 5>(2 as 1 | 5);
-  const [draggingCorner, setDraggingCorner] = useState<CornerKey | null>(null);
+  const [nudgeStepMm, setNudgeStepMm] = useState<1 | 5>(5);
+  const [draggingHandle, setDraggingHandle] = useState<ActivePinHandle | null>(null);
   const [draggingProject, setDraggingProject] = useState(false);
+  const [remoteImgTick, setRemoteImgTick] = useState(0);
+
+  const isRemoteMode = Boolean(activeRemoteStation) && !preferLocalInRemoteMode;
+  const canControlLaser = machineState.connected || Boolean(activeRemoteStation);
+
+  const calibrationTarget: 'sheet' | 'bed' = calibration.calibrationTarget ?? 'sheet';
+  const flipX = Boolean(calibration.flipX);
+  const flipY = Boolean(calibration.flipY);
+  const zoom = Math.max(0.5, Math.min(3.0, calibration.zoom ?? 1));
+  const rotationDeg = Math.max(-180, Math.min(180, calibration.rotationDeg ?? 0));
+  const panX = Math.max(-0.5, Math.min(0.5, calibration.panX ?? 0));
+  const panY = Math.max(-0.5, Math.min(0.5, calibration.panY ?? 0));
+  const bedCorners = calibration.bedCorners;
+
+  const bedWidthMm = activeRemoteStation?.bedWidthMm ?? machine?.bedWidthMm ?? sheetConfig.widthMm;
+  const bedHeightMm = activeRemoteStation?.bedHeightMm ?? machine?.bedHeightMm ?? sheetConfig.heightMm;
+
+  // Reset local override whenever switching remote stations
+  useEffect(() => {
+    setPreferLocalInRemoteMode(false);
+  }, [activeRemoteStation?.id]);
+
+  // Ensure offscreen transformed canvas exists
+  useEffect(() => {
+    if (!transformedCanvasRef.current) {
+      transformedCanvasRef.current = document.createElement('canvas');
+    }
+  }, []);
 
   // Refs for smooth 60fps pointer dragging without stale closures
   const videoRectRef = useRef<{ x: number; y: number; w: number; h: number }>({
@@ -151,13 +292,26 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
     lastNormY: number;
     cursorCanvasX: number;
     cursorCanvasY: number;
+    initialQuad?: WebcamSheetQuad;
+    startNormX?: number;
+    startNormY?: number;
   } | null>(null);
-  const activeMediaRef = useRef<HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null>(null);
 
-  // Normalize nudge step initial value cleanly to 1 or 5
+  // Load remote live webcam frame into HTMLImageElement whenever Firestore pushes a fresh frame
   useEffect(() => {
-    setNudgeStepMm(5);
-  }, []);
+    const frameUrl = remoteLiveFeed?.frameDataUrl;
+    if (!frameUrl) {
+      remoteImgRef.current = null;
+      setRemoteImgTick((t) => t + 1);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      remoteImgRef.current = img;
+      setRemoteImgTick((t) => t + 1);
+    };
+    img.src = frameUrl;
+  }, [remoteLiveFeed?.frameDataUrl]);
 
   // Load snapshot image element when snapshotDataUrl changes
   useEffect(() => {
@@ -172,1114 +326,1812 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
     img.src = snapshotDataUrl;
   }, [snapshotDataUrl]);
 
-  // Regenerate demo bed canvas whenever sheet aspect changes and demo mode is active
+  // Generate synthetic demo bed canvas when user activates demo mode
   useEffect(() => {
-    if (useDemoBed) {
-      demoCanvasRef.current = generateDemoBedWithSheetCanvas(sheetConfig);
+    if (!useDemoBed) {
+      demoCanvasRef.current = null;
+      return;
     }
-  }, [useDemoBed, sheetConfig.widthMm, sheetConfig.heightMm]);
+    demoCanvasRef.current = generateDemoBedWithSheetCanvas(sheetConfig);
+  }, [useDemoBed, sheetConfig]);
 
-  // Real-time sheet bounds verification
-  const boundsAnalysis = useMemo(
-    () =>
-      analyzeProjectSheetBounds(
-        panels,
-        textElements,
-        artworkElements,
-        sheetConfig,
-        activeSheetIndex
-      ),
-    [panels, textElements, artworkElements, sheetConfig, activeSheetIndex]
+  // Active sheet geometry (panels, text, artwork)
+  const activePanels = useMemo(
+    () => panels.filter((p) => !p.hidden && (p.sheetIndex ?? 0) === activeSheetIndex),
+    [panels, activeSheetIndex]
   );
 
-  // Layer color map
+  const activeTexts = useMemo(
+    () => textElements.filter((t) => t.enabled && t.sheetIndex === activeSheetIndex),
+    [textElements, activeSheetIndex]
+  );
+
+  const activeArtworks = useMemo(
+    () => artworkElements.filter((a) => a.enabled && a.sheetIndex === activeSheetIndex),
+    [artworkElements, activeSheetIndex]
+  );
+
   const layerColorByRole = useMemo(() => {
-    const cut = layers.find((l) => l.role === 'cut')?.color ?? '#ef4444';
-    const engrave = layers.find((l) => l.role === 'engrave')?.color ?? '#38bdf8';
-    const score = layers.find((l) => l.role === 'score')?.color ?? '#f59e0b';
-    return { cut, engrave, score };
+    const map: Record<string, string> = {
+      cut: '#f43f5e',
+      engrave: '#38bdf8',
+      score: '#fbbf24',
+    };
+    for (const l of layers) {
+      if (l.color) map[l.role] = l.color;
+    }
+    return map;
   }, [layers]);
 
-  // Pre-build active sheet vector paths for 60fps homography rendering
-  const projectedVectorItems = useMemo(() => {
-    const outPanelSet = new Set(boundsAnalysis.outOfBoundsPanelIds);
-    const outTextSet = new Set(boundsAnalysis.outOfBoundsTextIds);
-    const outArtSet = new Set(boundsAnalysis.outOfBoundsArtworkIds);
+  // Precompute Sheet-mm paths for fast 60fps overlay rendering
+  const sheetPaths = useMemo(() => {
+    const result: Array<{ role: 'cut' | 'engrave' | 'score'; closed: boolean; points: Point2D[] }> = [];
 
-    const items: Array<{
-      role: 'cut' | 'engrave' | 'score';
-      outOfBounds: boolean;
-      closed: boolean;
-      points: Point2D[];
-    }> = [];
-
-    for (const p of panels) {
-      if (p.hidden || (p.sheetIndex ?? 0) !== activeSheetIndex) continue;
-      const isOut = outPanelSet.has(p.id);
-      for (const path of p.paths) {
+    for (const panel of activePanels) {
+      for (const path of panel.paths) {
         if (path.ignored || path.points.length < 2) continue;
-        items.push({
+        result.push({
           role: path.role,
-          outOfBounds: isOut,
           closed: path.closed,
           points: path.points.map((pt) => ({
-            x: p.nestedX + pt.x,
-            y: p.nestedY + pt.y,
+            x: panel.nestedX + pt.x,
+            y: panel.nestedY + pt.y,
           })),
         });
       }
     }
 
-    for (const t of textElements) {
-      if (!t.enabled || t.sheetIndex !== activeSheetIndex) continue;
-      const isOut = outTextSet.has(t.id);
-      const tPaths = buildTextElementPaths(t);
-      for (const tp of tPaths) {
-        if (tp.points.length < 2) continue;
-        items.push({
-          role: tp.role,
-          outOfBounds: isOut,
-          closed: tp.closed,
-          points: tp.points,
+    for (const t of activeTexts) {
+      const built = buildTextElementPaths(t);
+      for (const vp of built) {
+        if (vp.points.length < 2) continue;
+        result.push({
+          role: vp.role,
+          closed: vp.closed,
+          points: vp.points,
         });
       }
     }
 
-    for (const a of artworkElements) {
-      if (!a.enabled || a.sheetIndex !== activeSheetIndex) continue;
-      const isOut = outArtSet.has(a.id);
-      const aPaths = buildArtworkElementPaths(a);
-      for (const ap of aPaths) {
-        if (ap.points.length < 2) continue;
-        items.push({
-          role: ap.role,
-          outOfBounds: isOut,
-          closed: ap.closed,
-          points: ap.points,
+    for (const art of activeArtworks) {
+      const built = buildArtworkElementPaths(art);
+      for (const vp of built) {
+        if (vp.points.length < 2) continue;
+        result.push({
+          role: vp.role,
+          closed: vp.closed,
+          points: vp.points,
         });
       }
     }
 
-    return items;
-  }, [panels, textElements, artworkElements, activeSheetIndex, boundsAnalysis]);
+    return result;
+  }, [activePanels, activeTexts, activeArtworks]);
 
+  // Analyze whether project fits completely inside sheet limits
+  const boundsAnalysis = useMemo(
+    () => analyzeProjectSheetBounds(panels, textElements, artworkElements, sheetConfig, activeSheetIndex),
+    [panels, textElements, artworkElements, sheetConfig, activeSheetIndex]
+  );
+
+  // Compute Sheet Homography pair (Sheet mm <-> Normalized Image 0..1)
   const homographyPair = useMemo(
     () => buildSheetHomographyPair(sheetConfig.widthMm, sheetConfig.heightMm, calibration.corners),
     [sheetConfig.widthMm, sheetConfig.heightMm, calibration.corners]
   );
 
-  // Resolve currently active visual media source (live webcam, IP URL, uploaded/captured snapshot, or Demo Bed)
-  const resolveMediaSource = (): HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null => {
-    if (useDemoBed && demoCanvasRef.current) {
-      return demoCanvasRef.current;
-    }
-    if (
-      cameraSourceType === 'webcam' &&
-      webcamActive &&
-      webcamVideoElement &&
-      webcamVideoElement.videoWidth > 0
-    ) {
-      return webcamVideoElement;
-    }
-    if (
-      cameraSourceType === 'url' &&
-      cameraStreamUrl &&
-      cameraUrlImageElement &&
-      cameraUrlImageElement.complete &&
-      cameraUrlImageElement.naturalWidth > 0
-    ) {
-      return cameraUrlImageElement;
-    }
-    if (snapshotImgRef.current && snapshotImgRef.current.complete && snapshotImgRef.current.naturalWidth > 0) {
-      return snapshotImgRef.current;
-    }
-    if (webcamActive && webcamVideoElement && webcamVideoElement.videoWidth > 0) {
-      return webcamVideoElement;
-    }
-    return null;
-  };
+  // Optional Machine Bed Homography (Bed mm <-> Normalized Image 0..1) for accurate laser head crosshair
+  const bedHomographyPair = useMemo(
+    () =>
+      bedCorners
+        ? buildSheetHomographyPair(bedWidthMm, bedHeightMm, bedCorners)
+        : null,
+    [bedCorners, bedWidthMm, bedHeightMm]
+  );
 
+  const hasRemoteFrame = Boolean(
+    isRemoteMode && remoteImgRef.current && remoteImgRef.current.naturalWidth > 0
+  );
+
+  const hasLiveFeed = useMemo(() => {
+    if (useDemoBed) return true;
+    if (isRemoteMode) return hasRemoteFrame;
+    if (cameraSourceType === 'webcam' && webcamActive && webcamVideoElement) return true;
+    if (cameraSourceType === 'url' && cameraStreamUrl.trim().length > 0) return true;
+    if (snapshotDataUrl) return true;
+    return false;
+  }, [
+    useDemoBed,
+    isRemoteMode,
+    hasRemoteFrame,
+    remoteImgTick,
+    cameraSourceType,
+    webcamActive,
+    webcamVideoElement,
+    cameraStreamUrl,
+    snapshotDataUrl,
+  ]);
+
+  // Effective laser head coordinates (uses remote live telemetry when connected remotely!)
+  const effectiveWpos = useMemo(() => {
+    if (isRemoteMode && remoteLiveFeed) {
+      return { x: remoteLiveFeed.wposX, y: remoteLiveFeed.wposY };
+    }
+    return { x: machineState.wpos.x, y: machineState.wpos.y };
+  }, [isRemoteMode, remoteLiveFeed, machineState.wpos.x, machineState.wpos.y]);
+
+  const effectiveLaserRunning = isRemoteMode
+    ? Boolean(remoteLiveFeed?.jobRunning || remoteLiveFeed?.machineStatus === 'Run')
+    : Boolean(machineState.jobRunning || machineState.status === 'Run');
+
+  // Auto-detect sheet corners from current transformed media frame
   const handleAutoDetectSheet = () => {
-    const src = resolveMediaSource();
-    if (!src) {
-      setDetectMessage(
-        'Conecte a Webcam USB, carregue uma foto da mesa ou clique em "Testar Mesa Demo" primeiro.'
-      );
+    const transformed = transformedCanvasRef.current;
+    if (!transformed || transformed.width < 10 || transformed.height < 10) {
+      setDetectMessage('Ative a webcam, conecte à webcam remota ou envie uma foto da mesa primeiro.');
       return;
     }
-    const res = detectSheetCornersFromMedia(src);
+
+    const res = detectSheetCornersFromMedia(transformed);
+    if (!res) {
+      setDetectMessage('Não foi possível analisar o quadro de vídeo. Aguarde a imagem carregar.');
+      return;
+    }
+
     onChangeCalibration({
       corners: res.corners,
-      detected: res.confidence >= 35,
+      calibrationTarget: 'sheet',
+      detected: res.confidence >= 38,
       detectionConfidence: res.confidence,
-      simulateProjectOverlay: true,
+      lockCorners: false,
     });
     setDetectMessage(res.message);
   };
 
-  const handleActivateDemoBed = () => {
-    const demo = generateDemoBedWithSheetCanvas(sheetConfig);
-    demoCanvasRef.current = demo;
-    setUseDemoBed(true);
-    const res = detectSheetCornersFromMedia(demo);
+  const handleResetCorners = () => {
+    if (calibrationTarget === 'bed') {
+      onChangeCalibration({
+        bedCorners: { ...DEFAULT_BED_QUAD },
+        lockCorners: false,
+      });
+      setDetectMessage('Limites da mesa redefinidos para a área padrão.');
+    } else {
+      onChangeCalibration({
+        corners: { ...DEFAULT_WEBCAM_SHEET_QUAD },
+        detected: false,
+        detectionConfidence: 0,
+        lockCorners: false,
+      });
+      setDetectMessage('Cantos da chapa redefinidos. Arraste os pinos das pontas ou laterais.');
+    }
+  };
+
+  const handleEnableBedCalibration = () => {
     onChangeCalibration({
-      corners: res.corners,
+      calibrationTarget: 'bed',
+      bedCorners: bedCorners ?? { ...DEFAULT_BED_QUAD },
+      lockCorners: false,
+    });
+    setDetectMessage('Modo Calibração da Mesa ativo — ajuste os pinos âmbar nas bordas reais da mesa.');
+  };
+
+  const handleFitSheetInsideBed = () => {
+    if (!bedCorners) {
+      setDetectMessage('Calibre primeiro os Limites da Mesa antes de encaixar a chapa.');
+      return;
+    }
+    // Inset sheet quad proportionally inside calibrated machine bed according to sheet/bed ratio
+    const rx = Math.min(1, Math.max(0.2, sheetConfig.widthMm / Math.max(1, bedWidthMm)));
+    const ry = Math.min(1, Math.max(0.2, sheetConfig.heightMm / Math.max(1, bedHeightMm)));
+    const bedPair = buildSheetHomographyPair(bedWidthMm, bedHeightMm, bedCorners);
+    if (!bedPair) return;
+    const marginX = ((1 - rx) * bedWidthMm) / 2;
+    const marginY = ((1 - ry) * bedHeightMm) / 2;
+    const nextQuad: WebcamSheetQuad = {
+      topLeft: applyHomography(bedPair.mmToNorm, marginX, marginY),
+      topRight: applyHomography(bedPair.mmToNorm, marginX + sheetConfig.widthMm, marginY),
+      bottomRight: applyHomography(
+        bedPair.mmToNorm,
+        marginX + sheetConfig.widthMm,
+        marginY + sheetConfig.heightMm
+      ),
+      bottomLeft: applyHomography(bedPair.mmToNorm, marginX, marginY + sheetConfig.heightMm),
+    };
+    onChangeCalibration({
+      corners: {
+        topLeft: { x: clamp01(nextQuad.topLeft.x), y: clamp01(nextQuad.topLeft.y) },
+        topRight: { x: clamp01(nextQuad.topRight.x), y: clamp01(nextQuad.topRight.y) },
+        bottomRight: { x: clamp01(nextQuad.bottomRight.x), y: clamp01(nextQuad.bottomRight.y) },
+        bottomLeft: { x: clamp01(nextQuad.bottomLeft.x), y: clamp01(nextQuad.bottomLeft.y) },
+      },
+      calibrationTarget: 'sheet',
       detected: true,
-      detectionConfidence: res.confidence,
-      simulateProjectOverlay: true,
+      detectionConfidence: 95,
     });
     setDetectMessage(
-      `Mesa Demo carregada e chapa detectada (${res.confidence}%). Arraste os cantos ou o projeto diretamente sobre a chapa!`
+      `Chapa (${sheetConfig.widthMm}×${sheetConfig.heightMm}mm) posicionada proporcionalmente dentro da mesa (${bedWidthMm}×${bedHeightMm}mm).`
     );
   };
 
-  const handleFilePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
-    e.target.value = '';
-    if (!f) return;
+  const handleResetOptics = () => {
+    onChangeCalibration({
+      flipX: false,
+      flipY: false,
+      zoom: 1,
+      rotationDeg: 0,
+      panX: 0,
+      panY: 0,
+    });
+  };
+
+  const handleUploadFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      const dataUrl = String(reader.result);
-      setUseDemoBed(false);
-      onUploadBedPhoto(dataUrl);
-      const img = new Image();
-      img.onload = () => {
-        snapshotImgRef.current = img;
-        const res = detectSheetCornersFromMedia(img);
-        onChangeCalibration({
-          corners: res.corners,
-          detected: res.confidence >= 35,
-          detectionConfidence: res.confidence,
-          simulateProjectOverlay: true,
-        });
-        setDetectMessage(res.message);
+      if (typeof reader.result === 'string') {
+        setUseDemoBed(false);
+        setPreferLocalInRemoteMode(true);
+        onUploadBedPhoto(reader.result);
+        setDetectMessage('Foto da mesa carregada! Clique em "Auto-Detectar Chapa" ou arraste os pinos.');
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  // Main real-time 60fps canvas rendering loop
+  useEffect(() => {
+    let rafId = 0;
+
+    const renderFrame = () => {
+      const canvas = canvasRef.current;
+      const container = containerRef.current;
+      const transformedCanvas = transformedCanvasRef.current;
+      if (!canvas || !container || !transformedCanvas) {
+        rafId = requestAnimationFrame(renderFrame);
+        return;
+      }
+
+      const cw = container.clientWidth;
+      const ch = container.clientHeight;
+      if (cw <= 0 || ch <= 0) {
+        rafId = requestAnimationFrame(renderFrame);
+        return;
+      }
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.round(cw * dpr);
+      const targetH = Math.round(ch * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        rafId = requestAnimationFrame(renderFrame);
+        return;
+      }
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // Dark studio background
+      ctx.fillStyle = '#070b12';
+      ctx.fillRect(0, 0, cw, ch);
+
+      // Subtle engineering dot/grid background
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.05)';
+      ctx.lineWidth = 1;
+      for (let gx = 0; gx < cw; gx += 32) {
+        ctx.beginPath();
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, ch);
+        ctx.stroke();
+      }
+      for (let gy = 0; gy < ch; gy += 32) {
+        ctx.beginPath();
+        ctx.moveTo(0, gy);
+        ctx.lineTo(cw, gy);
+        ctx.stroke();
+      }
+
+      // Resolve raw active media source
+      let rawMedia: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null = null;
+      if (useDemoBed && demoCanvasRef.current) {
+        rawMedia = demoCanvasRef.current;
+      } else if (isRemoteMode) {
+        if (remoteImgRef.current && remoteImgRef.current.naturalWidth > 0) {
+          rawMedia = remoteImgRef.current;
+        }
+      } else if (
+        cameraSourceType === 'webcam' &&
+        webcamActive &&
+        webcamVideoElement &&
+        webcamVideoElement.readyState >= 2 &&
+        webcamVideoElement.videoWidth > 0
+      ) {
+        rawMedia = webcamVideoElement;
+      } else if (
+        cameraSourceType === 'url' &&
+        cameraUrlImageElement &&
+        cameraUrlImageElement.complete &&
+        cameraUrlImageElement.naturalWidth > 0
+      ) {
+        rawMedia = cameraUrlImageElement;
+      } else if (snapshotImgRef.current && snapshotImgRef.current.naturalWidth > 0) {
+        rawMedia = snapshotImgRef.current;
+      }
+
+      const mediaReady = rawMedia
+        ? drawTransformedMediaToCanvas(rawMedia, transformedCanvas, {
+            flipX,
+            flipY,
+            zoom,
+            rotationDeg,
+            panX,
+            panY,
+          })
+        : false;
+
+      // Compute aspect-fit video rect inside canvas
+      const pad = 20;
+      const availW = Math.max(60, cw - pad * 2);
+      const availH = Math.max(60, ch - pad * 2);
+      const aspect =
+        mediaReady && transformedCanvas.width > 0 && transformedCanvas.height > 0
+          ? transformedCanvas.width / transformedCanvas.height
+          : 16 / 9;
+
+      let drawW = availW;
+      let drawH = drawW / aspect;
+      if (drawH > availH) {
+        drawH = availH;
+        drawW = drawH * aspect;
+      }
+      const drawX = (cw - drawW) / 2;
+      const drawY = (ch - drawH) / 2;
+      videoRectRef.current = { x: drawX, y: drawY, w: drawW, h: drawH };
+
+      // 1) Draw transformed camera frame or crisp frame border
+      if (mediaReady) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(drawX, drawY, drawW, drawH);
+        ctx.clip();
+        ctx.drawImage(transformedCanvas, drawX, drawY, drawW, drawH);
+        ctx.restore();
+
+        ctx.strokeStyle = isRemoteMode
+          ? 'rgba(34, 211, 238, 0.45)'
+          : 'rgba(148, 163, 184, 0.28)';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(drawX, drawY, drawW, drawH);
+      } else {
+        ctx.fillStyle = '#0d1320';
+        ctx.fillRect(drawX, drawY, drawW, drawH);
+        ctx.strokeStyle = 'rgba(71, 85, 105, 0.55)';
+        ctx.setLineDash([6, 6]);
+        ctx.strokeRect(drawX, drawY, drawW, drawH);
+        ctx.setLineDash([]);
+      }
+
+      const normToCanvas = (p: Point2D): Point2D => ({
+        x: drawX + p.x * drawW,
+        y: drawY + p.y * drawH,
+      });
+
+      const sheetToCanvas = (mx: number, my: number): Point2D | null => {
+        if (!homographyPair) return null;
+        const norm = applyHomography(homographyPair.mmToNorm, mx, my);
+        return normToCanvas(norm);
       };
-      img.src = dataUrl;
+
+      const bedToCanvas = (mx: number, my: number): Point2D | null => {
+        if (!bedHomographyPair) return null;
+        const norm = applyHomography(bedHomographyPair.mmToNorm, mx, my);
+        return normToCanvas(norm);
+      };
+
+      // 2) Draw Machine Bed Limits Quad (Amber dashed outline) if calibrated
+      if (bedCorners) {
+        const bTL = normToCanvas(bedCorners.topLeft);
+        const bTR = normToCanvas(bedCorners.topRight);
+        const bBR = normToCanvas(bedCorners.bottomRight);
+        const bBL = normToCanvas(bedCorners.bottomLeft);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(bTL.x, bTL.y);
+        ctx.lineTo(bTR.x, bTR.y);
+        ctx.lineTo(bBR.x, bBR.y);
+        ctx.lineTo(bBL.x, bBL.y);
+        ctx.closePath();
+        ctx.fillStyle =
+          calibrationTarget === 'bed'
+            ? 'rgba(245, 158, 11, 0.08)'
+            : 'rgba(245, 158, 11, 0.03)';
+        ctx.fill();
+        ctx.strokeStyle =
+          calibrationTarget === 'bed'
+            ? 'rgba(251, 191, 36, 0.95)'
+            : 'rgba(245, 158, 11, 0.6)';
+        ctx.lineWidth = calibrationTarget === 'bed' ? 2.4 : 1.5;
+        ctx.setLineDash([8, 6]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Bed dimension label at top-left edge
+        ctx.font = 'bold 10px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.95)';
+        ctx.textAlign = 'left';
+        ctx.fillText(`MESA ${bedWidthMm}×${bedHeightMm} mm`, bTL.x + 12, bTL.y - 8);
+        ctx.restore();
+      }
+
+      // 3) Draw Calibrated Sheet Quad (Cyan/Emerald boundary + optional dark outside vignette)
+      const cTL = normToCanvas(calibration.corners.topLeft);
+      const cTR = normToCanvas(calibration.corners.topRight);
+      const cBR = normToCanvas(calibration.corners.bottomRight);
+      const cBL = normToCanvas(calibration.corners.bottomLeft);
+
+      if (mediaReady) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(drawX, drawY, drawW, drawH);
+        ctx.moveTo(cTL.x, cTL.y);
+        ctx.lineTo(cBL.x, cBL.y);
+        ctx.lineTo(cBR.x, cBR.y);
+        ctx.lineTo(cTR.x, cTR.y);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.34)';
+        ctx.fill('evenodd');
+        ctx.restore();
+      }
+
+      // Sheet perspective grid (every 50mm)
+      if (homographyPair && calibration.simulateProjectOverlay) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
+        ctx.lineWidth = 1;
+        const stepMm = 50;
+        for (let gx = stepMm; gx < sheetConfig.widthMm; gx += stepMm) {
+          const p0 = sheetToCanvas(gx, 0);
+          const p1 = sheetToCanvas(gx, sheetConfig.heightMm);
+          if (p0 && p1) {
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+          }
+        }
+        for (let gy = stepMm; gy < sheetConfig.heightMm; gy += stepMm) {
+          const p0 = sheetToCanvas(0, gy);
+          const p1 = sheetToCanvas(sheetConfig.widthMm, gy);
+          if (p0 && p1) {
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+
+      // Sheet outer perimeter border
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(cTL.x, cTL.y);
+      ctx.lineTo(cTR.x, cTR.y);
+      ctx.lineTo(cBR.x, cBR.y);
+      ctx.lineTo(cBL.x, cBL.y);
+      ctx.closePath();
+      ctx.strokeStyle = !boundsAnalysis.inBounds
+        ? 'rgba(244, 63, 94, 0.92)'
+        : calibrationTarget === 'sheet'
+          ? 'rgba(34, 211, 238, 0.95)'
+          : 'rgba(34, 211, 238, 0.55)';
+      ctx.lineWidth = calibrationTarget === 'sheet' ? 2.4 : 1.6;
+      ctx.stroke();
+
+      // Sheet dimension labels along top & left edges
+      const topMid = { x: (cTL.x + cTR.x) / 2, y: (cTL.y + cTR.y) / 2 };
+      const leftMid = { x: (cTL.x + cBL.x) / 2, y: (cTL.y + cBL.y) / 2 };
+      ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace';
+      ctx.fillStyle = 'rgba(224, 242, 254, 0.95)';
+      ctx.textAlign = 'center';
+      ctx.fillText(`CHAPA ${sheetConfig.widthMm} mm`, topMid.x, topMid.y - 14);
+      ctx.save();
+      ctx.translate(leftMid.x - 16, leftMid.y);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText(`${sheetConfig.heightMm} mm`, 0, 0);
+      ctx.restore();
+      ctx.restore();
+
+      // 4) Draw 1:1 Perspective-Projected CAD Project Simulation Overlay
+      if (calibration.simulateProjectOverlay && homographyPair) {
+        ctx.save();
+        ctx.globalAlpha = Math.max(0.2, Math.min(1, calibration.overlayOpacity));
+
+        if (boundsAnalysis.totalItems > 0 && boundsAnalysis.projectBoundsMm) {
+          const b = boundsAnalysis.projectBoundsMm;
+          const b0 = sheetToCanvas(b.minX, b.minY);
+          const b1 = sheetToCanvas(b.maxX, b.minY);
+          const b2 = sheetToCanvas(b.maxX, b.maxY);
+          const b3 = sheetToCanvas(b.minX, b.maxY);
+          if (b0 && b1 && b2 && b3) {
+            ctx.beginPath();
+            ctx.moveTo(b0.x, b0.y);
+            ctx.lineTo(b1.x, b1.y);
+            ctx.lineTo(b2.x, b2.y);
+            ctx.lineTo(b3.x, b3.y);
+            ctx.closePath();
+            ctx.fillStyle = !boundsAnalysis.inBounds
+              ? 'rgba(244, 63, 94, 0.16)'
+              : 'rgba(16, 185, 129, 0.11)';
+            ctx.fill();
+            ctx.strokeStyle = !boundsAnalysis.inBounds
+              ? 'rgba(251, 113, 133, 0.92)'
+              : 'rgba(52, 211, 153, 0.78)';
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([6, 4]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+        }
+
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (const path of sheetPaths) {
+          ctx.beginPath();
+          let started = false;
+          for (let i = 0; i < path.points.length; i++) {
+            const p = sheetToCanvas(path.points[i].x, path.points[i].y);
+            if (!p) continue;
+            if (!started) {
+              ctx.moveTo(p.x, p.y);
+              started = true;
+            } else {
+              ctx.lineTo(p.x, p.y);
+            }
+          }
+          if (path.closed && started) ctx.closePath();
+
+          ctx.strokeStyle = '#020617';
+          ctx.lineWidth = path.role === 'cut' ? 4.0 : 2.6;
+          ctx.stroke();
+
+          ctx.strokeStyle =
+            path.role === 'cut'
+              ? layerColorByRole.cut || '#f43f5e'
+              : path.role === 'engrave'
+                ? layerColorByRole.engrave || '#38bdf8'
+                : layerColorByRole.score || '#fbbf24';
+          ctx.lineWidth = path.role === 'cut' ? 2.1 : 1.3;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // 5) Draw Live Laser Head Crosshair (uses Bed Homography when calibrated, else Sheet Homography)
+      if (calibration.showLaserCrosshair && (bedHomographyPair || homographyPair)) {
+        const useBedMap = Boolean(bedHomographyPair);
+        const refH = useBedMap ? bedHeightMm : sheetConfig.heightMm;
+        const headX = effectiveWpos.x;
+        const headY = refH - effectiveWpos.y;
+        const headCanvas = useBedMap ? bedToCanvas(headX, headY) : sheetToCanvas(headX, headY);
+        if (headCanvas) {
+          const isLaserHot = focusActive || framingActive || effectiveLaserRunning;
+          ctx.save();
+          if (isLaserHot) {
+            const grad = ctx.createRadialGradient(
+              headCanvas.x,
+              headCanvas.y,
+              1,
+              headCanvas.x,
+              headCanvas.y,
+              22
+            );
+            grad.addColorStop(0, focusActive ? 'rgba(56, 189, 248, 0.95)' : 'rgba(249, 115, 22, 0.95)');
+            grad.addColorStop(0.5, focusActive ? 'rgba(56, 189, 248, 0.35)' : 'rgba(249, 115, 22, 0.35)');
+            grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            ctx.arc(headCanvas.x, headCanvas.y, 22, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          ctx.strokeStyle = focusActive
+            ? '#38bdf8'
+            : framingActive || effectiveLaserRunning
+              ? '#fb923c'
+              : '#34d399';
+          ctx.lineWidth = 1.9;
+          ctx.beginPath();
+          ctx.arc(headCanvas.x, headCanvas.y, 10, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(headCanvas.x - 16, headCanvas.y);
+          ctx.lineTo(headCanvas.x - 5, headCanvas.y);
+          ctx.moveTo(headCanvas.x + 5, headCanvas.y);
+          ctx.lineTo(headCanvas.x + 16, headCanvas.y);
+          ctx.moveTo(headCanvas.x, headCanvas.y - 16);
+          ctx.lineTo(headCanvas.x, headCanvas.y - 5);
+          ctx.moveTo(headCanvas.x, headCanvas.y + 5);
+          ctx.lineTo(headCanvas.x, headCanvas.y + 16);
+          ctx.stroke();
+
+          ctx.fillStyle = focusActive ? '#e0f2fe' : '#f97316';
+          ctx.beginPath();
+          ctx.arc(headCanvas.x, headCanvas.y, 3, 0, Math.PI * 2);
+          ctx.fill();
+
+          const label = `LASER X:${effectiveWpos.x.toFixed(1)} Y:${effectiveWpos.y.toFixed(1)}`;
+          ctx.font = 'bold 10px ui-monospace, SFMono-Regular, monospace';
+          const tw = ctx.measureText(label).width + 10;
+          ctx.fillStyle = 'rgba(2, 6, 23, 0.86)';
+          ctx.fillRect(headCanvas.x + 14, headCanvas.y - 18, tw, 18);
+          ctx.strokeStyle = focusActive ? 'rgba(56, 189, 248, 0.75)' : 'rgba(52, 211, 153, 0.65)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(headCanvas.x + 14, headCanvas.y - 18, tw, 18);
+          ctx.fillStyle = focusActive ? '#7dd3fc' : '#6ee7b7';
+          ctx.textAlign = 'left';
+          ctx.fillText(label, headCanvas.x + 19, headCanvas.y - 6);
+          ctx.restore();
+        }
+      }
+
+      // 6) Draw Interactive 8-Point Pinning Frame (4 Corner Pins + 4 Side Midpoint Pins) for Active Quad
+      if (!calibration.lockCorners) {
+        const activeQuad =
+          calibrationTarget === 'bed' ? bedCorners ?? DEFAULT_BED_QUAD : calibration.corners;
+        const primaryStroke = calibrationTarget === 'bed' ? '#fbbf24' : '#22d3ee';
+        const activeAccent = '#f97316';
+
+        // 6A) 4 Side / Edge Midpoint Pins (pinos nas laterais do quadro)
+        for (const side of SIDE_META) {
+          const mid = getSideMidpoint(activeQuad, side.key);
+          const pos = normToCanvas(mid);
+          const isDraggingThis =
+            draggingHandle?.kind === 'side' &&
+            draggingHandle.target === calibrationTarget &&
+            draggingHandle.key === side.key;
+
+          const pw = side.horizontal ? 28 : 11;
+          const ph = side.horizontal ? 11 : 28;
+
+          ctx.save();
+          ctx.fillStyle = isDraggingThis ? activeAccent : 'rgba(15, 23, 42, 0.92)';
+          ctx.strokeStyle = isDraggingThis ? '#fff7ed' : primaryStroke;
+          ctx.lineWidth = isDraggingThis ? 2.4 : 2;
+          ctx.beginPath();
+          ctx.roundRect(pos.x - pw / 2, pos.y - ph / 2, pw, ph, 5);
+          ctx.fill();
+          ctx.stroke();
+
+          // Small grip notch lines inside the side pin
+          ctx.strokeStyle = isDraggingThis ? '#020617' : primaryStroke;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          if (side.horizontal) {
+            ctx.moveTo(pos.x - 5, pos.y);
+            ctx.lineTo(pos.x + 5, pos.y);
+          } else {
+            ctx.moveTo(pos.x, pos.y - 5);
+            ctx.lineTo(pos.x, pos.y + 5);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // 6B) 4 Corner Target Pins (pontas da chapa ou mesa)
+        for (const meta of CORNER_META) {
+          const pos = normToCanvas(activeQuad[meta.key]);
+          const isDraggingThis =
+            draggingHandle?.kind === 'corner' &&
+            draggingHandle.target === calibrationTarget &&
+            draggingHandle.key === meta.key;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, isDraggingThis ? 13 : 10.5, 0, Math.PI * 2);
+          ctx.fillStyle = isDraggingThis ? 'rgba(249, 115, 22, 0.95)' : 'rgba(15, 23, 42, 0.92)';
+          ctx.fill();
+          ctx.strokeStyle = isDraggingThis ? '#fff7ed' : primaryStroke;
+          ctx.lineWidth = 2.4;
+          ctx.stroke();
+
+          // Precision center dot
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, 2.3, 0, Math.PI * 2);
+          ctx.fillStyle = isDraggingThis ? '#ffffff' : primaryStroke;
+          ctx.fill();
+
+          // Label badge
+          ctx.font = 'bold 9px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillStyle = '#e0f2fe';
+          ctx.textAlign = 'center';
+          ctx.fillText(
+            calibrationTarget === 'bed' ? meta.shortBed : meta.shortSheet,
+            pos.x,
+            pos.y - 14
+          );
+          ctx.restore();
+        }
+      }
+
+      // 7) 2.5x Circular Precision Loupe while dragging any Corner or Side Pin
+      if (draggingHandle && mediaReady && transformedCanvas.width > 0 && transformedCanvas.height > 0) {
+        const activeQuad =
+          draggingHandle.target === 'bed'
+            ? bedCorners ?? DEFAULT_BED_QUAD
+            : calibration.corners;
+        const normPt =
+          draggingHandle.kind === 'corner'
+            ? activeQuad[draggingHandle.key]
+            : getSideMidpoint(activeQuad, draggingHandle.key);
+        const ptCanvas = normToCanvas(normPt);
+        const loupeR = 54;
+        const lx = ptCanvas.x + 86 > cw - 12 ? ptCanvas.x - 86 : ptCanvas.x + 86;
+        const ly = ptCanvas.y - 86 < 12 ? ptCanvas.y + 86 : ptCanvas.y - 86;
+
+        const srcX = normPt.x * transformedCanvas.width;
+        const srcY = normPt.y * transformedCanvas.height;
+        const sampleHalf = Math.min(transformedCanvas.width, transformedCanvas.height) * 0.055;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(lx, ly, loupeR, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.drawImage(
+          transformedCanvas,
+          srcX - sampleHalf,
+          srcY - sampleHalf,
+          sampleHalf * 2,
+          sampleHalf * 2,
+          lx - loupeR,
+          ly - loupeR,
+          loupeR * 2,
+          loupeR * 2
+        );
+        ctx.strokeStyle = 'rgba(249, 115, 22, 0.9)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(lx - loupeR, ly);
+        ctx.lineTo(lx + loupeR, ly);
+        ctx.moveTo(lx, ly - loupeR);
+        ctx.lineTo(lx, ly + loupeR);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(lx, ly, loupeR, 0, Math.PI * 2);
+        ctx.strokeStyle = draggingHandle.target === 'bed' ? '#fbbf24' : '#38bdf8';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      rafId = requestAnimationFrame(renderFrame);
     };
-    reader.readAsDataURL(f);
-  };
 
-  // Convert canvas coordinates to normalized 0..1 image coordinates inside the fitted video rect
-  const canvasToNorm = (cx: number, cy: number): Point2D => {
-    const vr = videoRectRef.current;
-    return {
-      x: (cx - vr.x) / Math.max(1, vr.w),
-      y: (cy - vr.y) / Math.max(1, vr.h),
-    };
-  };
+    rafId = requestAnimationFrame(renderFrame);
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    useDemoBed,
+    isRemoteMode,
+    remoteImgTick,
+    cameraSourceType,
+    webcamActive,
+    webcamVideoElement,
+    cameraUrlImageElement,
+    calibration,
+    calibrationTarget,
+    bedCorners,
+    flipX,
+    flipY,
+    zoom,
+    rotationDeg,
+    panX,
+    panY,
+    sheetConfig,
+    bedWidthMm,
+    bedHeightMm,
+    sheetPaths,
+    homographyPair,
+    bedHomographyPair,
+    boundsAnalysis,
+    layerColorByRole,
+    effectiveWpos,
+    effectiveLaserRunning,
+    focusActive,
+    framingActive,
+    draggingHandle,
+  ]);
 
-  const normToCanvas = (nx: number, ny: number): Point2D => {
-    const vr = videoRectRef.current;
-    return {
-      x: vr.x + nx * vr.w,
-      y: vr.y + ny * vr.h,
-    };
-  };
-
-  // Point-in-polygon check for clicking inside the calibrated sheet quad to drag the project
-  const isPointInSheetQuad = (nx: number, ny: number): boolean => {
-    const poly = [
-      calibration.corners.topLeft,
-      calibration.corners.topRight,
-      calibration.corners.bottomRight,
-      calibration.corners.bottomLeft,
-    ];
-    let inside = false;
-    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-      const xi = poly[i].x;
-      const yi = poly[i].y;
-      const xj = poly[j].x;
-      const yj = poly[j].y;
-      const intersect =
-        yi > ny !== yj > ny && nx < ((xj - xi) * (ny - yi)) / (yj - yi + 1e-9) + xi;
-      if (intersect) inside = !inside;
-    }
-    return inside;
-  };
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  // Pointer interaction: drag 4 corner pins, 4 side midpoint pins, OR drag CAD project directly on sheet!
+  const getPointerCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
     const cx = e.clientX - rect.left;
     const cy = e.clientY - rect.top;
-    const normPt = canvasToNorm(cx, cy);
+    const vr = videoRectRef.current;
+    const normX = (cx - vr.x) / Math.max(1, vr.w);
+    const normY = (cy - vr.y) / Math.max(1, vr.h);
+    return { cx, cy, normX, normY };
+  };
 
-    // 1. Check if clicking near any of the 4 corner handles (when unlocked)
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const pt = getPointerCoords(e);
+    if (!pt) return;
+    const vr = videoRectRef.current;
+
+    // 1) Hit-test active quad's 4 Corner Pins first, then 4 Side Midpoint Pins (if unlocked)
     if (!calibration.lockCorners) {
-      let bestKey: CornerKey | null = null;
-      let bestDist = 24;
+      const activeQuad =
+        calibrationTarget === 'bed' ? bedCorners ?? DEFAULT_BED_QUAD : calibration.corners;
+
+      // Corner pins hit test
       for (const meta of CORNER_META) {
-        const pt = calibration.corners[meta.key];
-        const cp = normToCanvas(pt.x, pt.y);
-        const d = Math.hypot(cx - cp.x, cy - cp.y);
-        if (d < bestDist) {
-          bestDist = d;
-          bestKey = meta.key;
+        const cp = activeQuad[meta.key];
+        const px = vr.x + cp.x * vr.w;
+        const py = vr.y + cp.y * vr.h;
+        if (Math.hypot(pt.cx - px, pt.cy - py) <= 20) {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          setDraggingHandle({ kind: 'corner', target: calibrationTarget, key: meta.key });
+          dragPointerStartRef.current = {
+            lastNormX: pt.normX,
+            lastNormY: pt.normY,
+            cursorCanvasX: pt.cx,
+            cursorCanvasY: pt.cy,
+            initialQuad: {
+              topLeft: { ...activeQuad.topLeft },
+              topRight: { ...activeQuad.topRight },
+              bottomRight: { ...activeQuad.bottomRight },
+              bottomLeft: { ...activeQuad.bottomLeft },
+            },
+            startNormX: pt.normX,
+            startNormY: pt.normY,
+          };
+          return;
         }
       }
-      if (bestKey) {
-        setDraggingCorner(bestKey);
-        dragPointerStartRef.current = {
-          lastNormX: normPt.x,
-          lastNormY: normPt.y,
-          cursorCanvasX: cx,
-          cursorCanvasY: cy,
-        };
-        canvas.setPointerCapture(e.pointerId);
-        return;
+
+      // Side midpoint pins hit test (pinos nas laterais do quadro)
+      for (const side of SIDE_META) {
+        const mid = getSideMidpoint(activeQuad, side.key);
+        const px = vr.x + mid.x * vr.w;
+        const py = vr.y + mid.y * vr.h;
+        if (Math.hypot(pt.cx - px, pt.cy - py) <= 22) {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          setDraggingHandle({ kind: 'side', target: calibrationTarget, key: side.key });
+          dragPointerStartRef.current = {
+            lastNormX: pt.normX,
+            lastNormY: pt.normY,
+            cursorCanvasX: pt.cx,
+            cursorCanvasY: pt.cy,
+            initialQuad: {
+              topLeft: { ...activeQuad.topLeft },
+              topRight: { ...activeQuad.topRight },
+              bottomRight: { ...activeQuad.bottomRight },
+              bottomLeft: { ...activeQuad.bottomLeft },
+            },
+            startNormX: pt.normX,
+            startNormY: pt.normY,
+          };
+          return;
+        }
       }
     }
 
-    // 2. Otherwise, if project simulation is ON and click is inside the sheet, start direct project drag!
-    if (calibration.simulateProjectOverlay && isPointInSheetQuad(normPt.x, normPt.y)) {
-      onBeginDragTransform();
-      setDraggingProject(true);
-      dragPointerStartRef.current = {
-        lastNormX: normPt.x,
-        lastNormY: normPt.y,
-        cursorCanvasX: cx,
-        cursorCanvasY: cy,
-      };
-      canvas.setPointerCapture(e.pointerId);
+    // 2) Otherwise if inside the sheet & simulation overlay is active, drag project directly on the physical sheet!
+    if (calibration.simulateProjectOverlay && homographyPair && boundsAnalysis.totalItems > 0) {
+      const sheetPt = applyHomography(homographyPair.normToMm, pt.normX, pt.normY);
+      if (
+        sheetPt.x >= -25 &&
+        sheetPt.x <= sheetConfig.widthMm + 25 &&
+        sheetPt.y >= -25 &&
+        sheetPt.y <= sheetConfig.heightMm + 25
+      ) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        onBeginDragTransform();
+        setDraggingProject(true);
+        dragPointerStartRef.current = {
+          lastNormX: pt.normX,
+          lastNormY: pt.normY,
+          cursorCanvasX: pt.cx,
+          cursorCanvasY: pt.cy,
+        };
+      }
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !dragPointerStartRef.current) return;
-    const rect = canvas.getBoundingClientRect();
-    const cx = e.clientX - rect.left;
-    const cy = e.clientY - rect.top;
-    const normPt = canvasToNorm(cx, cy);
+    const pt = getPointerCoords(e);
+    if (!pt) return;
 
-    if (draggingCorner) {
-      const clampedX = Number(Math.max(0.01, Math.min(0.99, normPt.x)).toFixed(4));
-      const clampedY = Number(Math.max(0.01, Math.min(0.99, normPt.y)).toFixed(4));
-      dragPointerStartRef.current.cursorCanvasX = cx;
-      dragPointerStartRef.current.cursorCanvasY = cy;
-      onChangeCalibration({
-        corners: {
-          ...calibration.corners,
-          [draggingCorner]: { x: clampedX, y: clampedY },
-        },
-        detected: true,
-      });
+    if (draggingHandle) {
+      const start = dragPointerStartRef.current;
+      const clampedX = clamp01(pt.normX);
+      const clampedY = clamp01(pt.normY);
+
+      if (draggingHandle.kind === 'corner') {
+        const baseQuad =
+          draggingHandle.target === 'bed'
+            ? bedCorners ?? DEFAULT_BED_QUAD
+            : calibration.corners;
+        const updatedQuad: WebcamSheetQuad = {
+          ...baseQuad,
+          [draggingHandle.key]: { x: clampedX, y: clampedY },
+        };
+        if (draggingHandle.target === 'bed') {
+          onChangeCalibration({ bedCorners: updatedQuad });
+        } else {
+          onChangeCalibration({ corners: updatedQuad });
+        }
+      } else if (draggingHandle.kind === 'side' && start?.initialQuad) {
+        const dx = pt.normX - (start.startNormX ?? pt.normX);
+        const dy = pt.normY - (start.startNormY ?? pt.normY);
+        const sideMeta = SIDE_META.find((s) => s.key === draggingHandle.key)!;
+        const [k1, k2] = sideMeta.corners;
+        const updatedQuad: WebcamSheetQuad = {
+          ...start.initialQuad,
+          [k1]: {
+            x: clamp01(start.initialQuad[k1].x + dx),
+            y: clamp01(start.initialQuad[k1].y + dy),
+          },
+          [k2]: {
+            x: clamp01(start.initialQuad[k2].x + dx),
+            y: clamp01(start.initialQuad[k2].y + dy),
+          },
+        };
+        if (draggingHandle.target === 'bed') {
+          onChangeCalibration({ bedCorners: updatedQuad });
+        } else {
+          onChangeCalibration({ corners: updatedQuad });
+        }
+      }
       return;
     }
 
-    if (draggingProject && homographyPair) {
+    if (draggingProject && dragPointerStartRef.current && homographyPair) {
       const prevMm = applyHomography(
         homographyPair.normToMm,
         dragPointerStartRef.current.lastNormX,
         dragPointerStartRef.current.lastNormY
       );
-      const nextMm = applyHomography(homographyPair.normToMm, normPt.x, normPt.y);
+      const nextMm = applyHomography(homographyPair.normToMm, pt.normX, pt.normY);
       const dxMm = nextMm.x - prevMm.x;
       const dyMm = nextMm.y - prevMm.y;
-      if (Math.abs(dxMm) >= 0.15 || Math.abs(dyMm) >= 0.15) {
+      if (Number.isFinite(dxMm) && Number.isFinite(dyMm) && (Math.abs(dxMm) > 0.1 || Math.abs(dyMm) > 0.1)) {
         onNudgeProjectMm(dxMm, dyMm);
-        dragPointerStartRef.current.lastNormX = normPt.x;
-        dragPointerStartRef.current.lastNormY = normPt.y;
+        dragPointerStartRef.current = {
+          lastNormX: pt.normX,
+          lastNormY: pt.normY,
+          cursorCanvasX: pt.cx,
+          cursorCanvasY: pt.cy,
+        };
       }
     }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (canvas && canvas.hasPointerCapture(e.pointerId)) {
-      canvas.releasePointerCapture(e.pointerId);
+    if (draggingHandle || draggingProject) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
     }
-    setDraggingCorner(null);
+    setDraggingHandle(null);
     setDraggingProject(false);
     dragPointerStartRef.current = null;
   };
 
-  // Main 60fps render loop for the dedicated Webcam Alignment & Simulation Canvas
-  useEffect(() => {
-    let rafId = 0;
-
-    const render = () => {
-      const container = containerRef.current;
-      const canvas = canvasRef.current;
-      if (container && canvas) {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const cssW = Math.max(1, container.clientWidth);
-        const cssH = Math.max(1, container.clientHeight);
-        if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-          canvas.width = Math.round(cssW * dpr);
-          canvas.height = Math.round(cssH * dpr);
-        }
-
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          ctx.fillStyle = '#090c11';
-          ctx.fillRect(0, 0, cssW, cssH);
-
-          const media = resolveMediaSource();
-          activeMediaRef.current = media;
-
-          if (media) {
-            const mediaW =
-              media instanceof HTMLVideoElement
-                ? media.videoWidth
-                : media instanceof HTMLImageElement
-                  ? media.naturalWidth
-                  : media.width;
-            const mediaH =
-              media instanceof HTMLVideoElement
-                ? media.videoHeight
-                : media instanceof HTMLImageElement
-                  ? media.naturalHeight
-                  : media.height;
-
-            // Letterbox-fit media cleanly preserving exact aspect ratio
-            const pad = 18;
-            const availW = Math.max(1, cssW - pad * 2);
-            const availH = Math.max(1, cssH - pad * 2);
-            const scale = Math.min(availW / Math.max(1, mediaW), availH / Math.max(1, mediaH));
-            const drawW = mediaW * scale;
-            const drawH = mediaH * scale;
-            const drawX = (cssW - drawW) / 2;
-            const drawY = (cssH - drawH) / 2;
-
-            videoRectRef.current = { x: drawX, y: drawY, w: drawW, h: drawH };
-
-            ctx.drawImage(media, drawX, drawY, drawW, drawH);
-
-            // Subtle dark vignette outside the detected sheet quadrilateral so the physical sheet pops
-            const q = calibration.corners;
-            const cTL = { x: drawX + q.topLeft.x * drawW, y: drawY + q.topLeft.y * drawH };
-            const cTR = { x: drawX + q.topRight.x * drawW, y: drawY + q.topRight.y * drawH };
-            const cBR = { x: drawX + q.bottomRight.x * drawW, y: drawY + q.bottomRight.y * drawH };
-            const cBL = { x: drawX + q.bottomLeft.x * drawW, y: drawY + q.bottomLeft.y * drawH };
-
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(drawX, drawY, drawW, drawH);
-            ctx.moveTo(cTL.x, cTL.y);
-            ctx.lineTo(cBL.x, cBL.y);
-            ctx.lineTo(cBR.x, cBR.y);
-            ctx.lineTo(cTR.x, cTR.y);
-            ctx.closePath();
-            ctx.fillStyle = 'rgba(2, 6, 23, 0.42)';
-            ctx.fill('evenodd');
-            ctx.restore();
-
-            // Draw perspective millimeter calibration grid inside the sheet (every 50mm)
-            if (homographyPair) {
-              const projectMm = (mx: number, my: number): Point2D => {
-                const np = applyHomography(homographyPair.mmToNorm, mx, my);
-                return { x: drawX + np.x * drawW, y: drawY + np.y * drawH };
-              };
-
-              ctx.save();
-              ctx.strokeStyle = 'rgba(6, 182, 212, 0.22)';
-              ctx.lineWidth = 1;
-              const stepMm = sheetConfig.widthMm > 300 ? 50 : 25;
-              for (let xMm = stepMm; xMm < sheetConfig.widthMm; xMm += stepMm) {
-                const a = projectMm(xMm, 0);
-                const b = projectMm(xMm, sheetConfig.heightMm);
-                ctx.beginPath();
-                ctx.moveTo(a.x, a.y);
-                ctx.lineTo(b.x, b.y);
-                ctx.stroke();
-              }
-              for (let yMm = stepMm; yMm < sheetConfig.heightMm; yMm += stepMm) {
-                const a = projectMm(0, yMm);
-                const b = projectMm(sheetConfig.widthMm, yMm);
-                ctx.beginPath();
-                ctx.moveTo(a.x, a.y);
-                ctx.lineTo(b.x, b.y);
-                ctx.stroke();
-              }
-              ctx.restore();
-
-              // Draw calibrated sheet outer boundary (Cyan if in-bounds, Crimson pulse if overflowing!)
-              ctx.save();
-              ctx.strokeStyle = boundsAnalysis.inBounds ? '#06b6d4' : '#ef4444';
-              ctx.lineWidth = 2.2;
-              ctx.setLineDash([8, 5]);
-              ctx.beginPath();
-              ctx.moveTo(cTL.x, cTL.y);
-              ctx.lineTo(cTR.x, cTR.y);
-              ctx.lineTo(cBR.x, cBR.y);
-              ctx.lineTo(cBL.x, cBL.y);
-              ctx.closePath();
-              ctx.stroke();
-              ctx.setLineDash([]);
-
-              // Edge dimension labels (Width mm along top edge, Height mm along left edge)
-              const topMid = { x: (cTL.x + cTR.x) / 2, y: (cTL.y + cTR.y) / 2 };
-              const leftMid = { x: (cTL.x + cBL.x) / 2, y: (cTL.y + cBL.y) / 2 };
-              ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
-              const drawDimTag = (tx: number, ty: number, label: string) => {
-                const tw = ctx.measureText(label).width + 12;
-                ctx.fillStyle = 'rgba(9, 12, 17, 0.85)';
-                ctx.fillRect(tx - tw / 2, ty - 10, tw, 18);
-                ctx.strokeStyle = 'rgba(6, 182, 212, 0.5)';
-                ctx.lineWidth = 1;
-                ctx.strokeRect(tx - tw / 2, ty - 10, tw, 18);
-                ctx.fillStyle = '#67e8f9';
-                ctx.textAlign = 'center';
-                ctx.textBaseline = 'middle';
-                ctx.fillText(label, tx, ty - 1);
-              };
-              drawDimTag(topMid.x, topMid.y - 14, `Chapa ${sheetConfig.widthMm} mm`);
-              drawDimTag(leftMid.x - 42, leftMid.y, `${sheetConfig.heightMm} mm`);
-              ctx.restore();
-
-              // PROJECT SIMULATION OVERLAY: Perspective-accurate 1:1 CAD projection onto the physical sheet!
-              if (calibration.simulateProjectOverlay) {
-                ctx.save();
-                ctx.globalAlpha = Math.max(0.25, Math.min(1, calibration.overlayOpacity));
-
-                // Draw projected safe margin rectangle
-                if (sheetConfig.marginMm > 0) {
-                  const m = sheetConfig.marginMm;
-                  const mTL = projectMm(m, m);
-                  const mTR = projectMm(sheetConfig.widthMm - m, m);
-                  const mBR = projectMm(sheetConfig.widthMm - m, sheetConfig.heightMm - m);
-                  const mBL = projectMm(m, sheetConfig.heightMm - m);
-                  ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
-                  ctx.lineWidth = 1;
-                  ctx.setLineDash([4, 4]);
-                  ctx.beginPath();
-                  ctx.moveTo(mTL.x, mTL.y);
-                  ctx.lineTo(mTR.x, mTR.y);
-                  ctx.lineTo(mBR.x, mBR.y);
-                  ctx.lineTo(mBL.x, mBL.y);
-                  ctx.closePath();
-                  ctx.stroke();
-                  ctx.setLineDash([]);
-                }
-
-                // Draw every vector path projected via exact 3x3 homography
-                for (const item of projectedVectorItems) {
-                  if (item.points.length < 2) continue;
-                  ctx.beginPath();
-                  for (let i = 0; i < item.points.length; i++) {
-                    const sp = projectMm(item.points[i].x, item.points[i].y);
-                    if (i === 0) ctx.moveTo(sp.x, sp.y);
-                    else ctx.lineTo(sp.x, sp.y);
-                  }
-                  if (item.closed) ctx.closePath();
-
-                  if (item.outOfBounds) {
-                    ctx.strokeStyle = '#ef4444';
-                    ctx.lineWidth = 2.4;
-                    ctx.shadowColor = 'rgba(239, 68, 68, 0.75)';
-                    ctx.shadowBlur = 6;
-                  } else {
-                    ctx.strokeStyle =
-                      item.role === 'cut'
-                        ? layerColorByRole.cut
-                        : item.role === 'engrave'
-                          ? layerColorByRole.engrave
-                          : layerColorByRole.score;
-                    ctx.lineWidth = item.role === 'cut' ? 2.0 : 1.4;
-                    ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
-                    ctx.shadowBlur = 3;
-                  }
-                  ctx.stroke();
-                }
-
-                // Projected project bounding box outline (shows exact framing area!)
-                if (boundsAnalysis.totalItems > 0) {
-                  const b = boundsAnalysis.projectBoundsMm;
-                  const bTL = projectMm(b.minX, b.minY);
-                  const bTR = projectMm(b.maxX, b.minY);
-                  const bBR = projectMm(b.maxX, b.maxY);
-                  const bBL = projectMm(b.minX, b.maxY);
-                  ctx.shadowBlur = 0;
-                  ctx.strokeStyle = boundsAnalysis.inBounds
-                    ? 'rgba(251, 191, 36, 0.85)'
-                    : 'rgba(239, 68, 68, 0.95)';
-                  ctx.lineWidth = 1.5;
-                  ctx.setLineDash([6, 4]);
-                  ctx.beginPath();
-                  ctx.moveTo(bTL.x, bTL.y);
-                  ctx.lineTo(bTR.x, bTR.y);
-                  ctx.lineTo(bBR.x, bBR.y);
-                  ctx.lineTo(bBL.x, bBL.y);
-                  ctx.closePath();
-                  ctx.stroke();
-                  ctx.setLineDash([]);
-                }
-
-                ctx.restore();
-              }
-
-              // LIVE LASER HEAD CROSSHAIR projected onto the physical sheet on the webcam!
-              if (calibration.showLaserCrosshair && machineState.connected) {
-                const laserSheetX = machineState.wpos.x;
-                const laserSheetY = sheetConfig.heightMm - machineState.wpos.y;
-                const lp = projectMm(laserSheetX, laserSheetY);
-                const pulse = 0.65 + 0.35 * Math.sin(performance.now() * 0.008);
-                const isFiring = focusActive || framingActive || machineState.liveSpindleS > 0;
-                const crossColor = isFiring ? '#f59e0b' : '#22d3ee';
-
-                ctx.save();
-                ctx.strokeStyle = crossColor;
-                ctx.lineWidth = 2;
-                ctx.beginPath();
-                ctx.arc(lp.x, lp.y, 12 + pulse * 4, 0, Math.PI * 2);
-                ctx.stroke();
-
-                ctx.beginPath();
-                ctx.moveTo(lp.x - 20, lp.y);
-                ctx.lineTo(lp.x - 6, lp.y);
-                ctx.moveTo(lp.x + 6, lp.y);
-                ctx.lineTo(lp.x + 20, lp.y);
-                ctx.moveTo(lp.x, lp.y - 20);
-                ctx.lineTo(lp.x, lp.y - 6);
-                ctx.moveTo(lp.x, lp.y + 6);
-                ctx.lineTo(lp.x, lp.y + 20);
-                ctx.stroke();
-
-                ctx.fillStyle = isFiring ? '#fbbf24' : '#67e8f9';
-                ctx.beginPath();
-                ctx.arc(lp.x, lp.y, isFiring ? 4.5 : 3, 0, Math.PI * 2);
-                ctx.fill();
-
-                const coordText = `LASER X${machineState.wpos.x.toFixed(1)} Y${machineState.wpos.y.toFixed(1)}`;
-                ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-                const cw = ctx.measureText(coordText).width + 10;
-                ctx.fillStyle = 'rgba(9, 12, 17, 0.88)';
-                ctx.fillRect(lp.x + 16, lp.y - 18, cw, 17);
-                ctx.strokeStyle = crossColor;
-                ctx.lineWidth = 1;
-                ctx.strokeRect(lp.x + 16, lp.y - 18, cw, 17);
-                ctx.fillStyle = crossColor;
-                ctx.textAlign = 'left';
-                ctx.textBaseline = 'middle';
-                ctx.fillText(coordText, lp.x + 21, lp.y - 9.5);
-                ctx.restore();
-              }
-            }
-
-            // Draw 4 draggable corner handles (when unlocked)
-            if (!calibration.lockCorners) {
-              for (const meta of CORNER_META) {
-                const pt = calibration.corners[meta.key];
-                const cp = { x: drawX + pt.x * drawW, y: drawY + pt.y * drawH };
-                const isActive = draggingCorner === meta.key;
-
-                ctx.save();
-                ctx.fillStyle = isActive ? '#f59e0b' : '#06b6d4';
-                ctx.strokeStyle = '#090c11';
-                ctx.lineWidth = 2.5;
-                ctx.beginPath();
-                ctx.arc(cp.x, cp.y, isActive ? 10 : 8, 0, Math.PI * 2);
-                ctx.fill();
-                ctx.stroke();
-
-                ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-                ctx.fillStyle = '#ffffff';
-                ctx.textAlign = 'center';
-                ctx.textBaseline = 'middle';
-                ctx.fillText(meta.short, cp.x, cp.y - 16);
-                ctx.restore();
-              }
-            }
-
-            // 2.5x Circular Precision Loupe while dragging any corner handle!
-            if (draggingCorner && dragPointerStartRef.current) {
-              const pt = calibration.corners[draggingCorner];
-              const loupeR = 54;
-              const cx = drawX + pt.x * drawW;
-              const cy = drawY + pt.y * drawH;
-              const lx = cx > cssW * 0.72 ? cx - 92 : cx + 92;
-              const ly = cy < cssH * 0.28 ? cy + 92 : cy - 92;
-
-              const srcX = pt.x * mediaW;
-              const srcY = pt.y * mediaH;
-              const sampleHalf = Math.max(18, Math.min(mediaW, mediaH) * 0.045);
-
-              ctx.save();
-              ctx.beginPath();
-              ctx.arc(lx, ly, loupeR, 0, Math.PI * 2);
-              ctx.clip();
-              ctx.drawImage(
-                media,
-                srcX - sampleHalf,
-                srcY - sampleHalf,
-                sampleHalf * 2,
-                sampleHalf * 2,
-                lx - loupeR,
-                ly - loupeR,
-                loupeR * 2,
-                loupeR * 2
-              );
-              // Precision reticle inside loupe
-              ctx.strokeStyle = '#f59e0b';
-              ctx.lineWidth = 1.5;
-              ctx.beginPath();
-              ctx.moveTo(lx - loupeR, ly);
-              ctx.lineTo(lx + loupeR, ly);
-              ctx.moveTo(lx, ly - loupeR);
-              ctx.lineTo(lx, ly + loupeR);
-              ctx.stroke();
-              ctx.restore();
-
-              ctx.save();
-              ctx.strokeStyle = '#f59e0b';
-              ctx.lineWidth = 2.5;
-              ctx.beginPath();
-              ctx.arc(lx, ly, loupeR, 0, Math.PI * 2);
-              ctx.stroke();
-              ctx.restore();
-            }
-          }
-        }
-      }
-      rafId = window.requestAnimationFrame(render);
-    };
-
-    rafId = window.requestAnimationFrame(render);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [
-    webcamActive,
-    webcamVideoElement,
-    cameraUrlImageElement,
-    cameraStreamUrl,
-    cameraSourceType,
-    useDemoBed,
-    calibration,
-    homographyPair,
-    projectedVectorItems,
-    boundsAnalysis,
-    sheetConfig,
-    layerColorByRole,
-    machineState,
-    focusActive,
-    framingActive,
-    draggingCorner,
-  ]);
-
-  const hasMedia = Boolean(
-    useDemoBed ||
-      (webcamActive && webcamVideoElement) ||
-      (cameraSourceType === 'url' && cameraStreamUrl) ||
-      snapshotDataUrl
-  );
-
-  const overflowSideNames: string[] = [];
-  if (boundsAnalysis.overflowSides.left) overflowSideNames.push('Esquerda');
-  if (boundsAnalysis.overflowSides.right) overflowSideNames.push('Direita');
-  if (boundsAnalysis.overflowSides.top) overflowSideNames.push('Topo');
-  if (boundsAnalysis.overflowSides.bottom) overflowSideNames.push('Base');
-
-  const formatCountdown = (sec: number) =>
-    `00:${String(Math.max(0, Math.floor(sec))).padStart(2, '0')}`;
+  const handlePrimaryCameraToggle = () => {
+    setUseDemoBed(false);
+    if (isRemoteMode && onRequestRemoteCamera) {
+      onRequestRemoteCamera(remoteLiveFeed?.cameraActive ? 'stop' : 'start');
+      return;
+    }
+    if (webcamActive) {
+      onStopWebcam();
+    } else {
+      onStartWebcam();
+    }
+  };
 
   return (
-    <div className="flex-1 h-full flex flex-col min-w-0 bg-[#090c11] overflow-hidden">
-      {/* Dedicated Webcam Screen Top Action Strip */}
-      <div className="px-3.5 py-2 border-b border-hairline surface-panel flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="font-semibold text-xs flex items-center gap-1.5 text-cyan-300 whitespace-nowrap">
-            <Camera className="w-4 h-4" />
-            Tela Exclusiva da Webcam · Simulação na Chapa
-          </span>
-
-          <button
-            type="button"
-            onClick={() => {
-              setUseDemoBed(false);
-              if (webcamActive) onStopWebcam();
-              else onStartWebcam();
-            }}
-            className={`px-2.5 py-1 rounded-md border text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap ${
-              webcamActive && !useDemoBed
-                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                : 'border-hairline surface-elevated text-[var(--text-primary)] hover:border-[var(--accent)]'
-            }`}
-          >
-            {webcamActive && !useDemoBed ? (
-              <>
-                <VideoOff className="w-3.5 h-3.5" /> Parar Webcam
-              </>
+    <div className="flex-1 flex flex-col lg:flex-row min-h-0 bg-[#070b12] text-[var(--text-primary)] overflow-hidden">
+      {/* LEFT / CENTER: Dedicated Full-Screen Webcam & Sheet Calibration Stage */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+        {/* Top Stage Bar */}
+        <div className="h-11 px-3 border-b border-[var(--border-subtle)] bg-[var(--bg-panel)] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            {isRemoteMode ? (
+              <Radio className="w-4 h-4 text-cyan-400 shrink-0 animate-pulse" />
             ) : (
-              <>
-                <Video className="w-3.5 h-3.5 text-emerald-400" /> Ligar Webcam USB
-              </>
+              <Camera className="w-4 h-4 text-cyan-400 shrink-0" />
             )}
-          </button>
-
-          <input
-            ref={photoInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={handleFilePhotoUpload}
-          />
-          <button
-            type="button"
-            onClick={() => photoInputRef.current?.click()}
-            className="px-2.5 py-1 rounded-md border border-hairline surface-elevated hover:border-[var(--accent)] text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap"
-            title="Carregar foto tirada da mesa com a chapa"
-          >
-            <Upload className="w-3.5 h-3.5" /> Foto da Mesa
-          </button>
-
-          <button
-            type="button"
-            onClick={handleActivateDemoBed}
-            className={`px-2.5 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap ${
-              useDemoBed
-                ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
-                : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
-            }`}
-            title="Testar detecção dos 4 cantos e projeção em perspectiva sem câmera conectada"
-          >
-            Mesa Demo
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <button
-            type="button"
-            onClick={handleAutoDetectSheet}
-            className="px-2.5 py-1 rounded-md border border-cyan-500/50 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <Scan className="w-3.5 h-3.5" />
-            Detectar Cantos da Chapa
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              onChangeCalibration({
-                simulateProjectOverlay: !calibration.simulateProjectOverlay,
-              })
-            }
-            className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap ${
-              calibration.simulateProjectOverlay
-                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                : 'border-hairline surface-elevated text-muted'
-            }`}
-          >
-            {calibration.simulateProjectOverlay ? (
-              <Eye className="w-3.5 h-3.5" />
-            ) : (
-              <EyeOff className="w-3.5 h-3.5" />
-            )}
-            Simular Projeto
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeCalibration({ lockCorners: !calibration.lockCorners })}
-            className={`px-2 py-1 rounded-md border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
-              calibration.lockCorners
-                ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
-                : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
-            }`}
-            title="Travar os 4 cantos calibrados da chapa para evitar mover sem querer"
-          >
-            {calibration.lockCorners ? (
-              <Lock className="w-3.5 h-3.5" />
-            ) : (
-              <Unlock className="w-3.5 h-3.5" />
-            )}
-            {calibration.lockCorners ? 'Cantos Travados' : 'Ajustar Cantos'}
-          </button>
-
-          <button
-            type="button"
-            onClick={onBackToCad}
-            className="px-2.5 py-1 rounded-md border border-hairline surface-elevated hover:border-[var(--accent)] text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
-          >
-            <LayoutGrid className="w-3.5 h-3.5" />
-            Voltar ao CAD 2D
-          </button>
-        </div>
-      </div>
-
-      {/* Live Limit Status Banner + Out-of-Bounds 1-Click Auto-Fit */}
-      <div className="px-3.5 py-1.5 border-b border-hairline surface-elevated flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
-        <div className="flex items-center gap-3 flex-wrap">
-          {boundsAnalysis.inBounds ? (
-            <span className="flex items-center gap-1.5 text-emerald-300 font-medium">
-              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-              Projeto dentro dos limites da chapa ({sheetConfig.widthMm}×{sheetConfig.heightMm} mm · margem mín.{' '}
-              <span className="font-mono tabular-nums">{boundsAnalysis.minMarginMm.toFixed(1)} mm</span>)
+            <span className="text-xs font-semibold truncate">
+              {isRemoteMode
+                ? `Webcam Remota · ${activeRemoteStation?.stationName}`
+                : 'Tela Dedicada da Webcam · Simulação na Chapa'}
             </span>
-          ) : (
-            <span className="flex items-center gap-1.5 text-red-300 font-semibold">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-red-400" />
-              Atenção: peça fora da chapa ({overflowSideNames.join(', ')}) — risco de cortar fora do material!
-            </span>
-          )}
+            {isRemoteMode ? (
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${
+                  remoteLiveFeed?.cameraActive
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                    : 'bg-amber-500/15 text-amber-200 border-amber-500/40'
+                }`}
+              >
+                {remoteLiveFeed?.cameraActive ? 'AO VIVO (REMOTA)' : 'REMOTA EM ESPERA'}
+              </span>
+            ) : (
+              <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
+                Chapa {sheetConfig.widthMm}×{sheetConfig.heightMm} mm
+              </span>
+            )}
+          </div>
 
-          {detectMessage && (
-            <span className="text-subtle hidden xl:inline">· {detectMessage}</span>
-          )}
-        </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {activeRemoteStation && (
+              <button
+                type="button"
+                onClick={() => setPreferLocalInRemoteMode((v) => !v)}
+                className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                  preferLocalInRemoteMode
+                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
+                    : 'bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-white'
+                }`}
+                title="Alternar entre webcam do PC remoto e webcam local"
+              >
+                {preferLocalInRemoteMode ? 'Voltar p/ Remota' : 'Câmera Local'}
+              </button>
+            )}
 
-        <div className="flex items-center gap-2 shrink-0">
-          {!boundsAnalysis.inBounds && (
             <button
               type="button"
-              onClick={onFitProjectToSheet}
-              className="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-500 text-white font-semibold text-[11px] flex items-center gap-1 whitespace-nowrap"
+              onClick={handlePrimaryCameraToggle}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 border transition-colors ${
+                (isRemoteMode ? remoteLiveFeed?.cameraActive : webcamActive)
+                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-500/25'
+                  : 'bg-emerald-500 text-slate-950 border-emerald-400 hover:bg-emerald-400'
+              }`}
             >
-              <Maximize2 className="w-3.5 h-3.5" />
-              Encaixar na Chapa
-            </button>
-          )}
-          {boundsAnalysis.inBounds && boundsAnalysis.totalItems > 0 && (
-            <button
-              type="button"
-              onClick={onFitProjectToSheet}
-              className="px-2 py-1 rounded border border-hairline surface-panel hover:border-[var(--accent)] text-[11px] text-muted hover:text-[var(--text-primary)] whitespace-nowrap"
-              title="Centralizar e encaixar todas as peças com margem segura dentro da chapa"
-            >
-              Encaixar / Centralizar
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() =>
-              onChangeCalibration({
-                corners: DEFAULT_WEBCAM_SHEET_QUAD,
-                detected: false,
-                detectionConfidence: 0,
-              })
-            }
-            className="px-2 py-1 rounded border border-hairline surface-panel text-[11px] text-muted hover:text-[var(--text-primary)] whitespace-nowrap"
-          >
-            Resetar Cantos
-          </button>
-        </div>
-      </div>
-
-      {/* Main Dedicated Full-Size Webcam Canvas */}
-      <div ref={containerRef} className="flex-1 min-h-0 relative overflow-hidden">
-        <canvas
-          ref={canvasRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          className={`w-full h-full block ${
-            draggingCorner
-              ? 'cursor-crosshair'
-              : draggingProject
-                ? 'cursor-grabbing'
-                : calibration.simulateProjectOverlay
-                  ? 'cursor-grab'
-                  : 'cursor-default'
-          }`}
-        />
-
-        {/* Clean Empty State when no camera/photo/demo is active */}
-        {!hasMedia && (
-          <div className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none">
-            <div className="max-w-md w-full p-6 rounded-xl border border-hairline surface-panel text-center space-y-4 pointer-events-auto shadow-2xl">
-              <div className="w-12 h-12 rounded-xl bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center mx-auto">
-                <Camera className="w-6 h-6 text-cyan-400" />
-              </div>
-              <div className="space-y-1">
-                <h3 className="font-display font-bold text-base">
-                  Tela Dedicada da Webcam · Alinhamento na Chapa
-                </h3>
-                <p className="text-xs text-muted leading-relaxed">
-                  Ligue a webcam apontada para a mesa da laser para detectar automaticamente os 4 cantos da chapa e simular seu projeto em escala real de{' '}
-                  <strong className="font-mono text-[var(--text-primary)]">
-                    {sheetConfig.widthMm}×{sheetConfig.heightMm} mm
-                  </strong>
-                  .
-                </p>
-              </div>
-              {webcamError && (
-                <div className="p-2.5 rounded-lg border border-red-500/40 bg-red-500/10 text-[11px] text-red-200">
-                  {webcamError}
-                </div>
+              {(isRemoteMode ? remoteLiveFeed?.cameraActive : webcamActive) ? (
+                <>
+                  <VideoOff className="w-3.5 h-3.5" />
+                  {isRemoteMode ? 'Parar Remota' : 'Parar Câmera'}
+                </>
+              ) : (
+                <>
+                  <Video className="w-3.5 h-3.5" />
+                  {isRemoteMode ? 'Ligar Webcam Remota' : 'Ligar Webcam'}
+                </>
               )}
-              <div className="flex flex-wrap items-center justify-center gap-2">
+            </button>
+
+            <button
+              type="button"
+              onClick={onBackToCad}
+              className="px-2.5 py-1 rounded-md text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-1"
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              Voltar ao CAD
+            </button>
+          </div>
+        </div>
+
+        {/* Canvas Container */}
+        <div ref={containerRef} className="flex-1 relative min-h-[320px] select-none overflow-hidden">
+          <canvas
+            ref={canvasRef}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            className={`w-full h-full block touch-none ${
+              draggingHandle
+                ? 'cursor-grabbing'
+                : draggingProject
+                  ? 'cursor-move'
+                  : 'cursor-crosshair'
+            }`}
+          />
+
+          {/* Top-Left Live Status & Bounds Warning Banner */}
+          <div className="absolute top-3 left-3 flex flex-col gap-1.5 pointer-events-none max-w-[75%]">
+            {boundsAnalysis.totalItems > 0 && (
+              <div
+                className={`px-2.5 py-1.5 rounded-lg border backdrop-blur-md text-[11px] font-medium flex items-center gap-2 shadow-lg pointer-events-auto ${
+                  !boundsAnalysis.inBounds
+                    ? 'bg-rose-950/90 border-rose-500/70 text-rose-100'
+                    : 'bg-emerald-950/85 border-emerald-500/50 text-emerald-100'
+                }`}
+              >
+                {!boundsAnalysis.inBounds ? (
+                  <>
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>
+                      <strong>Peça fora da chapa!</strong> Excesso máx:{' '}
+                      {Math.abs(Math.min(0, boundsAnalysis.minMarginMm)).toFixed(1)} mm
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onFitProjectToSheet}
+                      className="ml-1 px-2 py-0.5 rounded bg-rose-500 text-white text-[10px] font-bold hover:bg-rose-400 shrink-0"
+                    >
+                      Encaixar na Chapa
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>
+                      Projeto 100% dentro da chapa (
+                      {(boundsAnalysis.projectBoundsMm.maxX - boundsAnalysis.projectBoundsMm.minX).toFixed(0)}×
+                      {(boundsAnalysis.projectBoundsMm.maxY - boundsAnalysis.projectBoundsMm.minY).toFixed(0)} mm)
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+
+            {focusActive && (
+              <div className="px-2.5 py-1 rounded-lg bg-sky-950/90 border border-sky-400/70 text-sky-100 text-[11px] font-semibold flex items-center gap-2 w-fit backdrop-blur-md">
+                <Target className="w-3.5 h-3.5 text-sky-300 animate-pulse" />
+                Foco Baixo ({alignmentConfig.focusPowerPct}%) · Desliga em {focusRemainingSec}s
+              </div>
+            )}
+          </div>
+
+          {/* Center Empty Prompt when no webcam/remote feed/photo is loaded yet */}
+          {!hasLiveFeed && (
+            <div className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none">
+              <div className="pointer-events-auto max-w-md w-full rounded-2xl bg-slate-950/92 border border-slate-700/80 p-5 text-center space-y-3.5 shadow-2xl backdrop-blur-md">
+                <div className="w-12 h-12 rounded-2xl bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center mx-auto">
+                  {isRemoteMode ? (
+                    <Radio className="w-6 h-6 text-cyan-300" />
+                  ) : (
+                    <Camera className="w-6 h-6 text-cyan-300" />
+                  )}
+                </div>
+
+                {isRemoteMode ? (
+                  <>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-100">
+                        Webcam Remota · {activeRemoteStation?.stationName}
+                      </h3>
+                      <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                        {remoteLiveFeed?.cameraCommand === 'start'
+                          ? 'Solicitação enviada! Aguardando o computador conectado à laser ativar a câmera e enviar o primeiro quadro...'
+                          : 'Você está conectado remotamente. Clique abaixo para ligar a webcam do computador ligado à laser e visualizar a mesa em tempo real aqui.'}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => onRequestRemoteCamera?.('start')}
+                        className="px-4 py-2 rounded-lg bg-emerald-500 text-slate-950 text-xs font-bold hover:bg-emerald-400 flex items-center gap-1.5"
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        Ligar Webcam Remota
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setUseDemoBed(true)}
+                        className="px-3 py-2 rounded-lg bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 text-xs font-semibold hover:bg-cyan-500/25 flex items-center gap-1.5"
+                      >
+                        <Scan className="w-3.5 h-3.5" />
+                        Mesa Simulada
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-100">
+                        Simulação Visual Real na Chapa
+                      </h3>
+                      <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                        Ligue a webcam apontada para a mesa da laser ou envie uma foto da chapa.
+                        Calibre a mesa e a chapa com os pinos nas pontas e laterais, espelhe, gire ou dê zoom.
+                      </p>
+                    </div>
+
+                    {webcamError && (
+                      <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2">
+                        {webcamError}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={onStartWebcam}
+                        className="px-3.5 py-2 rounded-lg bg-emerald-500 text-slate-950 text-xs font-bold hover:bg-emerald-400 flex items-center gap-1.5"
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        Ligar Webcam
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => photoInputRef.current?.click()}
+                        className="px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold hover:bg-slate-700 flex items-center gap-1.5"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        Enviar Foto da Mesa
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setUseDemoBed(true)}
+                        className="px-3 py-2 rounded-lg bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 text-xs font-semibold hover:bg-cyan-500/25 flex items-center gap-1.5"
+                      >
+                        <Scan className="w-3.5 h-3.5" />
+                        Testar com Mesa Simulada
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Bottom-Left Compact Instruction Hint */}
+          <div className="absolute bottom-3 left-3 px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-slate-800 backdrop-blur-sm text-[10px] text-slate-300 pointer-events-none flex items-center gap-2">
+            <Move className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span>
+              {calibration.lockCorners
+                ? 'Pinos travados · Arraste o projeto diretamente sobre a chapa'
+                : calibrationTarget === 'bed'
+                  ? 'Calibrando MESA · Arraste os pinos M1–M4 ou as 4 alças laterais'
+                  : 'Calibrando CHAPA · Arraste os pinos C1–C4 (pontas) ou as 4 alças laterais'}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* RIGHT SIDEBAR: Calibration, Optical Controls, Project Positioning & Laser Alignment */}
+      <aside className="w-full lg:w-80 xl:w-[340px] border-t lg:border-t-0 lg:border-l border-[var(--border-subtle)] bg-[var(--bg-panel)] flex flex-col min-h-0 overflow-y-auto shrink-0">
+        <div className="p-3.5 space-y-3.5">
+          {/* Section 1: Optical Camera Adjustments (Mirror, Zoom, Rotation) */}
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Camera className="w-3.5 h-3.5 text-cyan-400" />
+                <h3 className="text-[11px] font-bold uppercase tracking-wider">
+                  Ajuste Óptico da Câmera
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={handleResetOptics}
+                className="text-[10px] text-slate-400 hover:text-cyan-300 underline"
+              >
+                Resetar
+              </button>
+            </div>
+
+            {/* Mirror H / V + Quick 90° Rotate */}
+            <div className="grid grid-cols-4 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onChangeCalibration({ flipX: !flipX })}
+                className={`py-1.5 px-1 rounded-lg text-[10px] font-semibold border flex flex-col items-center gap-0.5 transition-colors ${
+                  flipX
+                    ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200'
+                    : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-white'
+                }`}
+                title="Espelhar câmera horizontalmente"
+              >
+                <FlipHorizontal2 className="w-3.5 h-3.5" />
+                Espelhar H
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onChangeCalibration({ flipY: !flipY })}
+                className={`py-1.5 px-1 rounded-lg text-[10px] font-semibold border flex flex-col items-center gap-0.5 transition-colors ${
+                  flipY
+                    ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200'
+                    : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-white'
+                }`}
+                title="Espelhar câmera verticalmente"
+              >
+                <FlipVertical2 className="w-3.5 h-3.5" />
+                Espelhar V
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  let next = rotationDeg - 90;
+                  if (next < -180) next += 360;
+                  onChangeCalibration({ rotationDeg: next });
+                }}
+                className="py-1.5 px-1 rounded-lg text-[10px] font-semibold border bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-white flex flex-col items-center gap-0.5"
+                title="Girar -90°"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                -90°
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  let next = rotationDeg + 90;
+                  if (next > 180) next -= 360;
+                  onChangeCalibration({ rotationDeg: next });
+                }}
+                className="py-1.5 px-1 rounded-lg text-[10px] font-semibold border bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-white flex flex-col items-center gap-0.5"
+                title="Girar +90°"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+                +90°
+              </button>
+            </div>
+
+            {/* Fine Rotation Angle Slider */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="text-[var(--text-secondary)]">Ângulo / Girar Câmera</span>
+                <span className="font-mono text-cyan-300 font-semibold">{rotationDeg.toFixed(1)}°</span>
+              </div>
+              <input
+                type="range"
+                min={-180}
+                max={180}
+                step={0.5}
+                value={rotationDeg}
+                onChange={(e) => onChangeCalibration({ rotationDeg: Number(e.target.value) })}
+                className="w-full accent-cyan-400"
+              />
+            </div>
+
+            {/* Zoom Slider + Quick Buttons */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="text-[var(--text-secondary)]">Zoom Digital</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onChangeCalibration({ zoom: Math.max(0.5, Number((zoom - 0.15).toFixed(2))) })}
+                    className="p-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-slate-300 hover:text-white"
+                    title="Reduzir zoom"
+                  >
+                    <ZoomOut className="w-3 h-3" />
+                  </button>
+                  <span className="font-mono text-cyan-300 font-semibold w-10 text-center">
+                    {Math.round(zoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onChangeCalibration({ zoom: Math.min(3, Number((zoom + 0.15).toFixed(2))) })}
+                    className="p-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-slate-300 hover:text-white"
+                    title="Aumentar zoom"
+                  >
+                    <ZoomIn className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+              <input
+                type="range"
+                min={0.5}
+                max={3.0}
+                step={0.05}
+                value={zoom}
+                onChange={(e) => onChangeCalibration({ zoom: Number(e.target.value) })}
+                className="w-full accent-cyan-400"
+              />
+            </div>
+
+            {/* Pan X / Y sliders when zoomed in */}
+            {zoom > 1.02 && (
+              <div className="grid grid-cols-2 gap-2 pt-1 border-t border-[var(--border-subtle)]">
+                <div>
+                  <div className="flex justify-between text-[9px] text-[var(--text-muted)]">
+                    <span>Pan X</span>
+                    <span className="font-mono">{Math.round(panX * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-0.45}
+                    max={0.45}
+                    step={0.01}
+                    value={panX}
+                    onChange={(e) => onChangeCalibration({ panX: Number(e.target.value) })}
+                    className="w-full accent-cyan-400"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[9px] text-[var(--text-muted)]">
+                    <span>Pan Y</span>
+                    <span className="font-mono">{Math.round(panY * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-0.45}
+                    max={0.45}
+                    step={0.01}
+                    value={panY}
+                    onChange={(e) => onChangeCalibration({ panY: Number(e.target.value) })}
+                    className="w-full accent-cyan-400"
+                  />
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Section 2: Bed & Sheet Limits Calibration (Pinos nas Pontas e Laterais) */}
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <Scan className="w-3.5 h-3.5 text-cyan-400" />
+                <h3 className="text-[11px] font-bold uppercase tracking-wider">
+                  Limites da Mesa & Chapa
+                </h3>
+              </div>
+              {calibration.detectionConfidence > 0 && (
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                  {calibration.detectionConfidence}%
+                </span>
+              )}
+            </div>
+
+            {/* Target Selector: Chapa vs Mesa */}
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onChangeCalibration({ calibrationTarget: 'sheet', lockCorners: false })}
+                className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold border transition-colors ${
+                  calibrationTarget === 'sheet'
+                    ? 'bg-cyan-500/20 border-cyan-400 text-cyan-100'
+                    : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-white'
+                }`}
+              >
+                Chapa ({sheetConfig.widthMm}×{sheetConfig.heightMm})
+              </button>
+              <button
+                type="button"
+                onClick={handleEnableBedCalibration}
+                className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold border transition-colors ${
+                  calibrationTarget === 'bed'
+                    ? 'bg-amber-500/20 border-amber-400 text-amber-100'
+                    : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-white'
+                }`}
+              >
+                Mesa ({bedWidthMm}×{bedHeightMm})
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleAutoDetectSheet}
+              className="w-full py-2 px-3 rounded-lg bg-cyan-500 text-slate-950 hover:bg-cyan-400 text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+            >
+              <Scan className="w-4 h-4" />
+              Auto-Detectar Cantos da Chapa
+            </button>
+
+            {bedCorners && (
+              <button
+                type="button"
+                onClick={handleFitSheetInsideBed}
+                className="w-full py-1.5 px-2.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-200 hover:bg-amber-500/25 text-[11px] font-semibold"
+              >
+                Posicionar Chapa dentro da Mesa Calibrada
+              </button>
+            )}
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onChangeCalibration({ lockCorners: !calibration.lockCorners })}
+                className={`py-1.5 px-2 rounded-lg text-[11px] font-medium border flex items-center justify-center gap-1.5 ${
+                  calibration.lockCorners
+                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                    : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {calibration.lockCorners ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                {calibration.lockCorners ? 'Pinos Travados' : 'Travar Pinos'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleResetCorners}
+                className="py-1.5 px-2 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                Redefinir {calibrationTarget === 'bed' ? 'Mesa' : 'Chapa'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => photoInputRef.current?.click()}
+                className="py-1.5 px-2 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center gap-1"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Foto da Mesa
+              </button>
+
+              {isRemoteMode ? (
+                <button
+                  type="button"
+                  onClick={() => onRequestRemoteCamera?.('snapshot')}
+                  className="py-1.5 px-2 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center gap-1"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  Capturar Remoto
+                </button>
+              ) : webcamActive ? (
+                <button
+                  type="button"
+                  onClick={onCaptureSnapshot}
+                  className="py-1.5 px-2 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center gap-1"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  Congelar Foto
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setUseDemoBed((v) => !v)}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-medium border flex items-center justify-center gap-1 ${
+                    useDemoBed
+                      ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-200'
+                      : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <Scan className="w-3.5 h-3.5" />
+                  {useDemoBed ? 'Demo Ativa' : 'Mesa Demo'}
+                </button>
+              )}
+            </div>
+
+            <input
+              ref={photoInputRef}
+              type="file"
+              accept="image/*"
+              onChange={handleUploadFileChange}
+              className="hidden"
+            />
+
+            {detectMessage && (
+              <p className="text-[11px] leading-relaxed text-cyan-200/90 bg-cyan-500/10 border border-cyan-500/25 rounded-lg px-2.5 py-1.5">
+                {detectMessage}
+              </p>
+            )}
+          </section>
+
+          {/* Section 3: Project Simulation Overlay & On-Sheet Positioning */}
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[11px] font-bold uppercase tracking-wider">
+                Simular Projeto na Chapa
+              </h3>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeCalibration({
+                    simulateProjectOverlay: !calibration.simulateProjectOverlay,
+                  })
+                }
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold border flex items-center gap-1 ${
+                  calibration.simulateProjectOverlay
+                    ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                    : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-muted)]'
+                }`}
+              >
+                {calibration.simulateProjectOverlay ? (
+                  <>
+                    <Eye className="w-3 h-3" /> ATIVO
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="w-3 h-3" /> OCULTO
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
+                <span>Opacidade do Projeto</span>
+                <span className="font-mono">{Math.round(calibration.overlayOpacity * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0.25}
+                max={1}
+                step={0.05}
+                value={calibration.overlayOpacity}
+                onChange={(e) => onChangeCalibration({ overlayOpacity: Number(e.target.value) })}
+                className="w-full accent-cyan-400"
+              />
+            </div>
+
+            <label className="flex items-center justify-between text-[11px] text-[var(--text-secondary)] cursor-pointer">
+              <span className="flex items-center gap-1.5">
+                <Crosshair className="w-3.5 h-3.5 text-emerald-400" />
+                Mira da cabeça laser em tempo real
+              </span>
+              <input
+                type="checkbox"
+                checked={calibration.showLaserCrosshair}
+                onChange={(e) => onChangeCalibration({ showLaserCrosshair: e.target.checked })}
+                className="accent-emerald-400"
+              />
+            </label>
+
+            {/* Quick Nudge Pad + Fit to Sheet */}
+            <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-semibold text-[var(--text-secondary)]">
+                  Mover Projeto na Chapa
+                </span>
+                <div className="flex items-center gap-1">
+                  {([1, 5] as const).map((step) => (
+                    <button
+                      key={step}
+                      type="button"
+                      onClick={() => setNudgeStepMm(step)}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                        nudgeStepMm === step
+                          ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200'
+                          : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {step}mm
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 max-w-[168px] mx-auto">
+                <div />
                 <button
                   type="button"
                   onClick={() => {
-                    setUseDemoBed(false);
-                    onStartWebcam();
+                    onBeginDragTransform();
+                    onNudgeProjectMm(0, -nudgeStepMm);
                   }}
-                  className="px-4 py-2 rounded-lg btn-accent text-xs font-semibold flex items-center gap-1.5"
+                  className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-cyan-500/50 flex items-center justify-center"
+                  title="Mover projeto para cima"
                 >
-                  <Video className="w-4 h-4" />
-                  Conectar Webcam USB
+                  <ArrowUp className="w-3.5 h-3.5" />
+                </button>
+                <div />
+                <button
+                  type="button"
+                  onClick={() => {
+                    onBeginDragTransform();
+                    onNudgeProjectMm(-nudgeStepMm, 0);
+                  }}
+                  className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-cyan-500/50 flex items-center justify-center"
+                  title="Mover projeto para esquerda"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => photoInputRef.current?.click()}
-                  className="px-3.5 py-2 rounded-lg border border-hairline surface-elevated hover:border-[var(--accent)] text-xs font-medium flex items-center gap-1.5"
+                  onClick={onFitProjectToSheet}
+                  className="p-2 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 flex items-center justify-center"
+                  title="Encaixar projeto dentro da chapa"
                 >
-                  <Upload className="w-4 h-4" />
-                  Foto da Mesa
+                  <Maximize2 className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={handleActivateDemoBed}
-                  className="px-3.5 py-2 rounded-lg border border-cyan-500/45 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 text-xs font-medium"
+                  onClick={() => {
+                    onBeginDragTransform();
+                    onNudgeProjectMm(nudgeStepMm, 0);
+                  }}
+                  className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-cyan-500/50 flex items-center justify-center"
+                  title="Mover projeto para direita"
                 >
-                  Testar Mesa Demo
+                  <ArrowRight className="w-3.5 h-3.5" />
                 </button>
+                <div />
+                <button
+                  type="button"
+                  onClick={() => {
+                    onBeginDragTransform();
+                    onNudgeProjectMm(0, nudgeStepMm);
+                  }}
+                  className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-cyan-500/50 flex items-center justify-center"
+                  title="Mover projeto para baixo"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                </button>
+                <div />
               </div>
             </div>
-          </div>
-        )}
-      </div>
+          </section>
 
-      {/* Bottom Precision Bar: Direct Nudge, Overlay Opacity, Crosshair Toggle & Instant Focus/Framing */}
-      <div className="px-3.5 py-2 border-t border-hairline surface-panel flex flex-wrap items-center justify-between gap-3 text-[11px] shrink-0">
-        {/* Direct Project Nudge & Drag hint */}
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="text-muted flex items-center gap-1 whitespace-nowrap">
-            <Move className="w-3.5 h-3.5 text-cyan-400" />
-            Arraste o projeto na chapa ou mova:
-          </span>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => {
-                onBeginDragTransform();
-                onNudgeProjectMm(-nudgeStepMm, 0);
-              }}
-              className="p-1 rounded border border-hairline surface-elevated hover:border-[var(--accent)]"
-              title={`Mover -${nudgeStepMm} mm em X`}
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onBeginDragTransform();
-                onNudgeProjectMm(0, -nudgeStepMm);
-              }}
-              className="p-1 rounded border border-hairline surface-elevated hover:border-[var(--accent)]"
-              title={`Mover -${nudgeStepMm} mm em Y`}
-            >
-              <ArrowUp className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onBeginDragTransform();
-                onNudgeProjectMm(0, nudgeStepMm);
-              }}
-              className="p-1 rounded border border-hairline surface-elevated hover:border-[var(--accent)]"
-              title={`Mover +${nudgeStepMm} mm em Y`}
-            >
-              <ArrowDown className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onBeginDragTransform();
-                onNudgeProjectMm(nudgeStepMm, 0);
-              }}
-              className="p-1 rounded border border-hairline surface-elevated hover:border-[var(--accent)]"
-              title={`Mover +${nudgeStepMm} mm em X`}
-            >
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setNudgeStepMm((s) => (s === 1 ? 5 : 1))}
-              className="px-2 py-0.5 rounded border border-hairline surface-elevated font-mono tabular-nums text-[10px] hover:border-[var(--accent)]"
-            >
-              Passo {nudgeStepMm} mm
-            </button>
-          </div>
+          {/* Section 4: Low-Power Visual Focus & Laser Framing right inside Webcam screen */}
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <Target className="w-3.5 h-3.5 text-sky-400" />
+                <h3 className="text-[11px] font-bold uppercase tracking-wider">
+                  Foco & Framing Laser
+                </h3>
+              </div>
+              <span
+                className={`text-[10px] font-mono ${
+                  canControlLaser ? 'text-emerald-400' : 'text-[var(--text-muted)]'
+                }`}
+              >
+                {activeRemoteStation
+                  ? `Remoto · ${activeRemoteStation.machineStatus}`
+                  : machineState.connected
+                    ? machineState.status
+                    : 'Offline'}
+              </span>
+            </div>
 
-          <div className="flex items-center gap-1.5 ml-1">
-            <span className="text-subtle">Opacidade</span>
-            <input
-              type="range"
-              min={0.3}
-              max={1}
-              step={0.05}
-              value={calibration.overlayOpacity}
-              onChange={(e) => onChangeCalibration({ overlayOpacity: Number(e.target.value) })}
-              className="w-16 accent-[var(--accent)]"
-            />
-          </div>
-
-          <button
-            type="button"
-            onClick={() =>
-              onChangeCalibration({ showLaserCrosshair: !calibration.showLaserCrosshair })
-            }
-            className={`px-2 py-1 rounded border text-[11px] flex items-center gap-1 whitespace-nowrap ${
-              calibration.showLaserCrosshair
-                ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200'
-                : 'border-hairline surface-elevated text-muted'
-            }`}
-          >
-            <Crosshair className="w-3.5 h-3.5" />
-            Mira Laser
-          </button>
-
-          {webcamActive && !useDemoBed && (
             <button
               type="button"
-              onClick={onCaptureSnapshot}
-              className="px-2 py-1 rounded border border-hairline surface-elevated hover:border-[var(--accent)] text-[11px] whitespace-nowrap"
+              onClick={onToggleFocus}
+              disabled={!canControlLaser}
+              className={`w-full py-2 px-3 rounded-lg text-xs font-bold border flex items-center justify-center gap-2 transition-colors disabled:opacity-45 ${
+                focusActive
+                  ? 'bg-sky-500 text-slate-950 border-sky-300 shadow-[0_0_16px_rgba(56,189,248,0.4)]'
+                  : 'bg-sky-500/15 border-sky-500/40 text-sky-200 hover:bg-sky-500/25'
+              }`}
             >
-              Congelar Foto
+              <Target className="w-4 h-4" />
+              {focusActive
+                ? `Desligar Foco (${focusRemainingSec}s)`
+                : `Ponto de Foco (${alignmentConfig.focusPowerPct}%)`}
             </button>
-          )}
+
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  { id: 'rect', label: 'Retangular' },
+                  { id: 'contour', label: 'Contorno' },
+                  { id: 'corners', label: '4 Cantos' },
+                ] as Array<{ id: LaserFrameMode; label: string }>
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  disabled={!canControlLaser || framingActive}
+                  onClick={() => onRunFrame(m.id)}
+                  className={`py-1.5 px-1.5 rounded-lg text-[10px] font-semibold border flex items-center justify-center gap-1 disabled:opacity-45 ${
+                    alignmentConfig.frameMode === m.id
+                      ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
+                      : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Frame className="w-3 h-3 shrink-0" />
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {framingActive && (
+              <button
+                type="button"
+                onClick={onStopFrame}
+                className="w-full py-1.5 px-3 rounded-lg bg-rose-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-rose-400"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                Parar Framing Agora (M5)
+              </button>
+            )}
+          </section>
         </div>
-
-        {/* Instant Optical Focus & Framing Controls right inside the Webcam Screen */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            disabled={!machineState.connected || machineState.jobRunning}
-            onClick={onToggleFocus}
-            className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap disabled:opacity-40 ${
-              focusActive
-                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
-                : 'border-hairline surface-elevated text-[var(--text-primary)] hover:border-amber-400'
-            }`}
-            title="Ligar ponto de foco visual de baixíssima potência para enxergar exatamente onde o laser está"
-          >
-            <Target className="w-3.5 h-3.5 text-amber-400" />
-            {focusActive
-              ? `Foco ON · ${formatCountdown(focusRemainingSec)}`
-              : `Foco ${alignmentConfig.focusPowerPct.toFixed(1)}%`}
-          </button>
-
-          {framingActive ? (
-            <button
-              type="button"
-              onClick={onStopFrame}
-              className="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
-            >
-              <Square className="w-3 h-3" /> Parar Framing
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={!machineState.connected || machineState.jobRunning}
-              onClick={() => onRunFrame()}
-              className="px-2.5 py-1 rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] hover:brightness-110 text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap disabled:opacity-40"
-              title="Contornar a área do projeto em baixa potência para confirmar posicionamento na chapa real"
-            >
-              <Frame className="w-3.5 h-3.5" />
-              Framing (
-              {alignmentConfig.frameMode === 'contour'
-                ? 'Contorno'
-                : alignmentConfig.frameMode === 'corners'
-                  ? '4 Cantos'
-                  : 'Retângulo'}
-              )
-            </button>
-          )}
-        </div>
-      </div>
+      </aside>
     </div>
   );
 };

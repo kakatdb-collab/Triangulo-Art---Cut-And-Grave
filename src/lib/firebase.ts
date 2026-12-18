@@ -39,11 +39,13 @@ import {
   AuditLogEntry,
   GrblMachineState,
   PostProcessorId,
+  RemoteCameraCommand,
   RemoteControlCommand,
   RemoteCutJob,
   RemoteCutStation,
   RemoteJobStatus,
   RemoteLiveAction,
+  RemoteLiveFeedDoc,
   RemoteMonitorSession,
   RemoteStationWorkspaceDoc,
   RemoteWorkspaceSnapshotData,
@@ -1495,6 +1497,287 @@ export function subscribeRemoteStationWorkspace(
       if (onError) onError(error);
       try {
         handleFirestoreError(error, OperationType.GET, path);
+      } catch {
+        // already logged
+      }
+    }
+  );
+}
+
+// ============================================================================
+// Cloud-Relayed Live Remote Webcam & Real-Time Cutting Simulation Feed
+// ============================================================================
+
+const MAX_LIVE_FEED_FRAME_CHARS = 140000;
+const MAX_LIVE_FEED_GCODE_CHARS = 152000;
+
+export function compactGcodeForLiveFeed(lines: string[]): string {
+  const exec = lines
+    .map((l) => l.split(';')[0].trim())
+    .filter((l) => l.length > 0);
+  if (exec.length === 0) return '';
+
+  const joined = exec.join('\n');
+  if (joined.length <= MAX_LIVE_FEED_GCODE_CHARS) return joined;
+
+  // Decimate evenly while preserving header/footer & modal commands so live preview still renders accurately
+  const approxRatio = MAX_LIVE_FEED_GCODE_CHARS / joined.length;
+  const stride = Math.max(2, Math.ceil(1 / approxRatio));
+  const out: string[] = [];
+  let charCount = 0;
+  for (let i = 0; i < exec.length; i++) {
+    const line = exec[i];
+    const isModal = /^(G90|G91|G21|M3|M4|M5|G0\b)/i.test(line);
+    if (i < 12 || i >= exec.length - 8 || isModal || i % stride === 0) {
+      if (charCount + line.length + 1 > MAX_LIVE_FEED_GCODE_CHARS) break;
+      out.push(line);
+      charCount += line.length + 1;
+    }
+  }
+  return out.join('\n');
+}
+
+function mapRemoteLiveFeedDoc(
+  stationId: string,
+  data: Record<string, unknown>
+): RemoteLiveFeedDoc {
+  const rawCmd = data.cameraCommand;
+  const cameraCommand: RemoteCameraCommand =
+    rawCmd === 'start' || rawCmd === 'stop' || rawCmd === 'snapshot' ? rawCmd : 'none';
+  return {
+    stationId,
+    ownerId: String(data.ownerId ?? ''),
+    stationName: String(data.stationName ?? 'Estação Laser'),
+    cameraActive: Boolean(data.cameraActive),
+    frameDataUrl: typeof data.frameDataUrl === 'string' ? data.frameDataUrl : undefined,
+    cameraCommand,
+    machineConnected: Boolean(data.machineConnected),
+    machineStatus: (data.machineStatus as GrblMachineState['status']) ?? 'Offline',
+    laserPowerWatts: Number(data.laserPowerWatts ?? 20),
+    wposX: Number(data.wposX ?? 0),
+    wposY: Number(data.wposY ?? 0),
+    wposZ: Number(data.wposZ ?? 0),
+    liveSpindleS: Number(data.liveSpindleS ?? 0),
+    jobRunning: Boolean(data.jobRunning),
+    jobPaused: Boolean(data.jobPaused),
+    jobLineCurrent: Number(data.jobLineCurrent ?? 0),
+    jobLineTotal: Number(data.jobLineTotal ?? 0),
+    progressPct: Number(data.progressPct ?? 0),
+    projectName: String(data.projectName ?? 'Projeto Laser'),
+    materialName: String(data.materialName ?? 'MDF 3mm'),
+    machineName: String(data.machineName ?? 'Laser GRBL'),
+    sheetWidthMm: Number(data.sheetWidthMm ?? 400),
+    sheetHeightMm: Number(data.sheetHeightMm ?? 400),
+    simGcodeCompact:
+      typeof data.simGcodeCompact === 'string' ? data.simGcodeCompact : undefined,
+    createdAt: toIsoDate(data.createdAt),
+    updatedAt: toIsoDate(data.updatedAt),
+  };
+}
+
+export async function upsertRemoteLiveFeed(input: {
+  stationId: string;
+  stationName: string;
+  cameraActive: boolean;
+  frameDataUrl?: string | null;
+  clearCameraCommand?: boolean;
+  machineConnected: boolean;
+  machineStatus: GrblMachineState['status'];
+  laserPowerWatts: number;
+  wposX: number;
+  wposY: number;
+  wposZ: number;
+  liveSpindleS: number;
+  jobRunning: boolean;
+  jobPaused: boolean;
+  jobLineCurrent: number;
+  jobLineTotal: number;
+  progressPct: number;
+  projectName: string;
+  materialName: string;
+  machineName: string;
+  sheetWidthMm: number;
+  sheetHeightMm: number;
+  simGcodeCompact?: string;
+}): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = sanitizeId(input.stationId);
+  const path = `remoteLiveFeeds/${safeId}`;
+  const clampNum = (v: number, min: number, max: number, decimals = 2) => {
+    const n = Number.isFinite(v) ? v : 0;
+    const clamped = Math.max(min, Math.min(max, n));
+    const f = Math.pow(10, decimals);
+    return Math.round(clamped * f) / f;
+  };
+
+  const baseFields: Record<string, unknown> = {
+    stationName: input.stationName.trim().slice(0, 80) || 'Estação Laser',
+    cameraActive: Boolean(input.cameraActive),
+    machineConnected: Boolean(input.machineConnected),
+    machineStatus: input.machineStatus,
+    laserPowerWatts: clampNum(input.laserPowerWatts, 0, 1000, 1),
+    wposX: clampNum(input.wposX, -10000, 10000, 2),
+    wposY: clampNum(input.wposY, -10000, 10000, 2),
+    wposZ: clampNum(input.wposZ, -1000, 1000, 2),
+    liveSpindleS: clampNum(input.liveSpindleS, 0, 100000, 0),
+    jobRunning: Boolean(input.jobRunning),
+    jobPaused: Boolean(input.jobPaused),
+    jobLineCurrent: clampNum(input.jobLineCurrent, 0, 500000, 0),
+    jobLineTotal: clampNum(input.jobLineTotal, 0, 500000, 0),
+    progressPct: clampNum(input.progressPct, 0, 100, 1),
+    projectName: input.projectName.trim().slice(0, 120) || 'Projeto Laser',
+    materialName: input.materialName.trim().slice(0, 80) || 'MDF 3mm',
+    machineName: input.machineName.trim().slice(0, 100) || 'Laser GRBL',
+    sheetWidthMm: clampNum(input.sheetWidthMm, 10, 5000, 1),
+    sheetHeightMm: clampNum(input.sheetHeightMm, 10, 5000, 1),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (typeof input.frameDataUrl === 'string' && input.frameDataUrl.length <= MAX_LIVE_FEED_FRAME_CHARS) {
+    baseFields.frameDataUrl = input.frameDataUrl;
+  } else if (input.frameDataUrl === null) {
+    baseFields.frameDataUrl = deleteField();
+  }
+
+  if (
+    typeof input.simGcodeCompact === 'string' &&
+    input.simGcodeCompact.length <= MAX_LIVE_FEED_GCODE_CHARS
+  ) {
+    baseFields.simGcodeCompact = input.simGcodeCompact;
+  }
+
+  try {
+    const ref = doc(db, 'remoteLiveFeeds', safeId);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      if (input.clearCameraCommand) {
+        baseFields.cameraCommand = 'none';
+      }
+      await updateDoc(ref, baseFields);
+    } else {
+      const createPayload: Record<string, unknown> = {
+        ...baseFields,
+        ownerId: uid,
+        stationId: safeId,
+        cameraCommand: 'none',
+        createdAt: serverTimestamp(),
+      };
+      if (input.frameDataUrl === null) {
+        delete createPayload.frameDataUrl;
+      }
+      await setDoc(ref, createPayload);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function sendRemoteCameraCommand(
+  stationId: string,
+  command: RemoteCameraCommand,
+  fallbackMeta?: {
+    stationName?: string;
+    machineName?: string;
+    projectName?: string;
+    materialName?: string;
+  }
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = sanitizeId(stationId);
+  const path = `remoteLiveFeeds/${safeId}`;
+  try {
+    const ref = doc(db, 'remoteLiveFeeds', safeId);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        cameraCommand: command,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        stationId: safeId,
+        stationName: (fallbackMeta?.stationName || 'Estação Laser').slice(0, 80),
+        cameraActive: false,
+        cameraCommand: command,
+        machineConnected: false,
+        machineStatus: 'Offline',
+        laserPowerWatts: 20,
+        wposX: 0,
+        wposY: 0,
+        wposZ: 0,
+        liveSpindleS: 0,
+        jobRunning: false,
+        jobPaused: false,
+        jobLineCurrent: 0,
+        jobLineTotal: 0,
+        progressPct: 0,
+        projectName: (fallbackMeta?.projectName || 'Projeto Laser').slice(0, 120),
+        materialName: (fallbackMeta?.materialName || 'MDF 3mm').slice(0, 80),
+        machineName: (fallbackMeta?.machineName || 'Laser GRBL').slice(0, 100),
+        sheetWidthMm: 400,
+        sheetHeightMm: 400,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeRemoteLiveFeed(
+  stationId: string,
+  cb: (feed: RemoteLiveFeedDoc | null) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const safeId = sanitizeId(stationId);
+  const path = `remoteLiveFeeds/${safeId}`;
+  return onSnapshot(
+    doc(db, 'remoteLiveFeeds', safeId),
+    (snap) => {
+      if (!snap.exists()) {
+        cb(null);
+        return;
+      }
+      cb(mapRemoteLiveFeedDoc(safeId, snap.data() as Record<string, unknown>));
+    },
+    (error) => {
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch {
+        // already logged
+      }
+    }
+  );
+}
+
+export function subscribeMyRemoteLiveFeeds(
+  uid: string,
+  cb: (feeds: RemoteLiveFeedDoc[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = 'remoteLiveFeeds';
+  const q = query(
+    collection(db, path),
+    where('ownerId', '==', uid),
+    limit(15)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapRemoteLiveFeedDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+      cb(list);
+    },
+    (error) => {
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
       } catch {
         // already logged
       }

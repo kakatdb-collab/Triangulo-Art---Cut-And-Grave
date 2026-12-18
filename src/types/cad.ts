@@ -31,12 +31,21 @@ export interface WebcamSheetQuad {
 
 export interface WebcamSheetCalibration {
   corners: WebcamSheetQuad;
+  bedCorners?: WebcamSheetQuad; // Machine bed outer boundary on camera (normalized 0..1)
+  calibrationTarget?: 'sheet' | 'bed'; // Active quad being edited/pinned
   detected: boolean;
   detectionConfidence: number; // 0..100
   simulateProjectOverlay: boolean;
   showLaserCrosshair: boolean;
   overlayOpacity: number; // 0.25..1.0
   lockCorners: boolean;
+  // Optical camera adjustments
+  flipX?: boolean; // Mirror horizontally
+  flipY?: boolean; // Flip vertically
+  zoom?: number; // 0.5..3.0
+  rotationDeg?: number; // -180..180
+  panX?: number; // -0.5..0.5 normalized
+  panY?: number; // -0.5..0.5 normalized
 }
 
 export type LayerRole = 'cut' | 'engrave' | 'score';
@@ -766,4 +775,33 @@ export interface AutosaveRecoveryEntry {
   data: RemoteWorkspaceSnapshotData;
 }
 
+export type RemoteCameraCommand = 'none' | 'start' | 'stop' | 'snapshot';
 
+export interface RemoteLiveFeedDoc {
+  stationId: string;
+  ownerId: string;
+  stationName: string;
+  cameraActive: boolean;
+  frameDataUrl?: string;
+  cameraCommand: RemoteCameraCommand;
+  machineConnected: boolean;
+  machineStatus: GrblMachineState['status'];
+  laserPowerWatts: number;
+  wposX: number;
+  wposY: number;
+  wposZ: number;
+  liveSpindleS: number;
+  jobRunning: boolean;
+  jobPaused: boolean;
+  jobLineCurrent: number;
+  jobLineTotal: number;
+  progressPct: number;
+  projectName: string;
+  materialName: string;
+  machineName: string;
+  sheetWidthMm: number;
+  sheetHeightMm: number;
+  simGcodeCompact?: string;
+  createdAt: string;
+  updatedAt: string;
+}

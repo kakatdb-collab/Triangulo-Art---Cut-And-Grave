@@ -580,6 +580,79 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "RemoteLiveFeed": {
+      "title": "RemoteLiveFeed",
+      "description": "Cloud-relayed live webcam snapshot frame, remote camera command channel, live GRBL head telemetry, and compact G-Code for real-time cutting simulation on remote desktop and iPhone",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "cameraActive": { "type": "boolean" },
+        "frameDataUrl": { "type": "string", "maxLength": 145000 },
+        "cameraCommand": {
+          "type": "string",
+          "enum": ["none", "start", "stop", "snapshot"]
+        },
+        "machineConnected": { "type": "boolean" },
+        "machineStatus": {
+          "type": "string",
+          "enum": ["Idle", "Run", "Hold", "Home", "Alarm", "Check", "Offline"]
+        },
+        "laserPowerWatts": { "type": "number" },
+        "wposX": { "type": "number" },
+        "wposY": { "type": "number" },
+        "wposZ": { "type": "number" },
+        "liveSpindleS": { "type": "number" },
+        "jobRunning": { "type": "boolean" },
+        "jobPaused": { "type": "boolean" },
+        "jobLineCurrent": { "type": "number" },
+        "jobLineTotal": { "type": "number" },
+        "progressPct": { "type": "number" },
+        "projectName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "materialName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "machineName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sheetWidthMm": { "type": "number" },
+        "sheetHeightMm": { "type": "number" },
+        "simGcodeCompact": { "type": "string", "maxLength": 160000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "stationId",
+        "stationName",
+        "cameraActive",
+        "cameraCommand",
+        "machineConnected",
+        "machineStatus",
+        "laserPowerWatts",
+        "wposX",
+        "wposY",
+        "wposZ",
+        "liveSpindleS",
+        "jobRunning",
+        "jobPaused",
+        "jobLineCurrent",
+        "jobLineTotal",
+        "progressPct",
+        "projectName",
+        "materialName",
+        "machineName",
+        "sheetWidthMm",
+        "sheetHeightMm",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -626,6 +699,10 @@
     "/remoteWorkspaces/{stationId}": {
       "schema": { "$ref": "#/entities/RemoteStationWorkspace" },
       "description": "Live bidirectional synchronized workspace state and remote command channel per user-owned cutting station"
+    },
+    "/remoteLiveFeeds/{stationId}": {
+      "schema": { "$ref": "#/entities/RemoteLiveFeed" },
+      "description": "Cloud-relayed live webcam frames, remote camera control commands, live GRBL position, and active G-Code simulation per user-owned cutting station"
     }
   }
 }
