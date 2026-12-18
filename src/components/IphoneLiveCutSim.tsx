@@ -15,8 +15,14 @@ interface ParsedSegment {
   layerName?: string;
 }
 
+interface ExecutableGcodeLine {
+  execNum: number; // 1-based executable line number matching GRBL jobLineCurrent
+  text: string;
+}
+
 interface ParsedGcodeToolpath {
   segments: ParsedSegment[];
+  execLines: ExecutableGcodeLine[];
   minX: number;
   maxX: number;
   minY: number;
@@ -27,6 +33,7 @@ interface ParsedGcodeToolpath {
 function parseGcodeToToolpath(gcodeText: string): ParsedGcodeToolpath {
   const rawLines = gcodeText.split(/\r?\n/);
   const segments: ParsedSegment[] = [];
+  const execLines: ExecutableGcodeLine[] = [];
 
   let x = 0;
   let y = 0;
@@ -68,6 +75,7 @@ function parseGcodeToToolpath(gcodeText: string): ParsedGcodeToolpath {
     const clean = trimmed.split(';')[0].replace(/\(.*?\)/g, '').trim();
     if (!clean) continue;
     execLineIdx++;
+    execLines.push({ execNum: execLineIdx, text: clean });
 
     const upper = clean.toUpperCase();
     if (/\bG90\b/.test(upper)) absoluteMode = true;
@@ -143,6 +151,7 @@ function parseGcodeToToolpath(gcodeText: string): ParsedGcodeToolpath {
 
   return {
     segments,
+    execLines,
     minX,
     maxX,
     minY,
@@ -158,6 +167,10 @@ interface IphoneLiveCutSimProps {
     wposY: number;
     jobRunning: boolean;
     liveSpindleS: number;
+    activeLineIndex?: number;
+    activeLineText?: string;
+    jobLineCurrent?: number;
+    jobLineTotal?: number;
   } | null;
   liveCutMeta?: LiveCutMeta | null;
 }
@@ -535,6 +548,95 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({
       : 0
     : Math.max(0, Math.min(100, job.progressPct));
 
+  // Exact executing G-Code line number & 5-line scrolling live code context window
+  const liveGcodeContext = useMemo(() => {
+    const execLines = toolpath.execLines;
+    const totalExec = Math.max(
+      1,
+      (!replayMode && (liveTelemetry?.jobLineTotal || job.totalLines)) || execLines.length
+    );
+
+    const exactLineNum = replayMode
+      ? activeSegment?.lineIndex ?? 0
+      : Math.max(
+          0,
+          liveTelemetry?.jobLineCurrent ??
+            job.currentLine ??
+            activeSegment?.lineIndex ??
+            0
+        );
+
+    // Map exact GRBL line into our parsed execLines array (handles both full & compacted G-Code seamlessly)
+    let matchedArrIdx = -1;
+    if (execLines.length > 0) {
+      if (exactLineNum > 0) {
+        const totalsClose = Math.abs(execLines.length - totalExec) <= Math.max(4, totalExec * 0.06);
+        matchedArrIdx = totalsClose
+          ? Math.min(execLines.length - 1, Math.max(0, exactLineNum - 1))
+          : Math.min(
+              execLines.length - 1,
+              Math.max(0, Math.round((exactLineNum / totalExec) * (execLines.length - 1)))
+            );
+      } else if (activeSegment) {
+        matchedArrIdx = Math.min(execLines.length - 1, Math.max(0, activeSegment.lineIndex - 1));
+      } else {
+        matchedArrIdx = 0;
+      }
+    }
+
+    const activeCommandText =
+      (!replayMode && liveTelemetry?.activeLineText?.trim()) ||
+      (matchedArrIdx >= 0 ? execLines[matchedArrIdx]?.text : '') ||
+      activeSegment?.lineText ||
+      'Aguardando início do corte...';
+
+    // Build compact 5-line window centered on the exact executing line
+    const windowRows: Array<{ lineNum: number; text: string; isCurrent: boolean; isDone: boolean }> = [];
+    if (execLines.length > 0 && matchedArrIdx >= 0) {
+      const start = Math.max(0, matchedArrIdx - 2);
+      const end = Math.min(execLines.length - 1, start + 4);
+      const adjStart = Math.max(0, end - 4);
+      const scaleFactor = totalExec / Math.max(1, execLines.length);
+      const totalsClose = Math.abs(execLines.length - totalExec) <= Math.max(4, totalExec * 0.06);
+
+      for (let i = adjStart; i <= end; i++) {
+        const isCurrent = i === matchedArrIdx;
+        const displayNum =
+          isCurrent && exactLineNum > 0
+            ? exactLineNum
+            : totalsClose
+              ? execLines[i].execNum
+              : Math.max(1, Math.round(execLines[i].execNum * scaleFactor));
+        const displayText =
+          isCurrent && !replayMode && liveTelemetry?.activeLineText?.trim()
+            ? liveTelemetry.activeLineText.trim()
+            : execLines[i].text;
+        windowRows.push({
+          lineNum: displayNum,
+          text: displayText,
+          isCurrent,
+          isDone: i < matchedArrIdx,
+        });
+      }
+    }
+
+    return {
+      exactLineNum,
+      totalExec,
+      activeCommandText,
+      windowRows,
+    };
+  }, [
+    toolpath.execLines,
+    replayMode,
+    liveTelemetry?.jobLineCurrent,
+    liveTelemetry?.jobLineTotal,
+    liveTelemetry?.activeLineText,
+    job.currentLine,
+    job.totalLines,
+    activeSegment,
+  ]);
+
   return (
     <div className="space-y-2.5">
       {/* Canvas Container */}
@@ -728,12 +830,65 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({
           </div>
           <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
             <span>
-              Linha {job.currentLine} / {job.totalLines}
+              Linha {liveGcodeContext.exactLineNum} / {liveGcodeContext.totalExec}
             </span>
             <span className="text-emerald-300 font-bold">{pctShown}%</span>
           </div>
         </div>
       )}
+
+      {/* Exact Live G-Code Executing Line Inspector (5-line scrolling window) */}
+      <div className="rounded-xl bg-[#070b13] border border-slate-800/95 overflow-hidden">
+        <div className="px-2.5 py-1.5 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between gap-2">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5 truncate">
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                !replayMode && job.status === 'running'
+                  ? 'bg-orange-400 animate-pulse'
+                  : 'bg-emerald-400'
+              }`}
+            />
+            {!replayMode && job.status === 'running'
+              ? `Executando Linha #${liveGcodeContext.exactLineNum}`
+              : !replayMode && job.status === 'paused'
+                ? `Pausado na Linha #${liveGcodeContext.exactLineNum}`
+                : `Prévia G-Code (${liveGcodeContext.totalExec} linhas)`}
+          </span>
+          <span className="text-[10px] font-mono text-emerald-300 font-semibold truncate max-w-[48%]">
+            {liveGcodeContext.activeCommandText}
+          </span>
+        </div>
+
+        {liveGcodeContext.windowRows.length > 0 ? (
+          <div className="py-1 font-mono text-[10.5px] leading-snug">
+            {liveGcodeContext.windowRows.map((row) => (
+              <div
+                key={`${row.lineNum}-${row.text}`}
+                className={`px-2.5 py-0.5 flex items-center gap-2 ${
+                  row.isCurrent
+                    ? 'bg-orange-500/18 border-l-2 border-orange-400 text-white font-bold'
+                    : row.isDone
+                      ? 'text-slate-500 border-l-2 border-transparent'
+                      : 'text-slate-400 border-l-2 border-transparent'
+                }`}
+              >
+                <span
+                  className={`w-12 shrink-0 tabular-nums text-right ${
+                    row.isCurrent ? 'text-orange-300' : 'text-slate-600'
+                  }`}
+                >
+                  {row.isCurrent ? `▶ ${row.lineNum}` : row.lineNum}
+                </span>
+                <span className="truncate flex-1">{row.text}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="px-3 py-2 font-mono text-[11px] text-slate-400">
+            {liveGcodeContext.activeCommandText}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

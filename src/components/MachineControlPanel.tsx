@@ -22,6 +22,7 @@ import {
   Plus,
   Power,
   Radio,
+  Repeat,
   Send,
   ShieldCheck,
   Sliders,
@@ -146,6 +147,18 @@ interface MachineControlPanelProps {
   onToggleFocus: () => void;
   onRunFrame: (modeOverride?: LaserFrameMode) => void;
   onStopFrame: () => void;
+  // Batch Production Repeat (1x..50x with safe manual material swap between copies)
+  requestedBatchCopies?: number;
+  onChangeRequestedBatchCopies?: (copies: number) => void;
+  batchCutState?: {
+    totalCopies: number;
+    completedCopies: number;
+    awaitingNextCopy: boolean;
+    sheetIndex: number;
+    projectName: string;
+  } | null;
+  onStartNextBatchCopy?: () => void;
+  onCancelBatchQueue?: () => void;
 }
 
 const ORIGIN_GRID: JobOriginAnchor[] = [
@@ -226,6 +239,11 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   onToggleFocus,
   onRunFrame,
   onStopFrame,
+  requestedBatchCopies = 1,
+  onChangeRequestedBatchCopies,
+  batchCutState = null,
+  onStartNextBatchCopy,
+  onCancelBatchQueue,
 }) => {
   const isRemoteMode = Boolean(remoteTargetStation);
   const [jogStep, setJogStep] = useState(10);
@@ -1289,6 +1307,97 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
           )}
         </div>
 
+        {/* Machine Batch Repeat Selector (1x, 2x, 3x ... 50x) */}
+        {!machineState.jobRunning && onChangeRequestedBatchCopies && (
+          <div className="rounded-md border border-hairline surface-elevated p-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium flex items-center gap-1.5">
+                <Repeat className="w-3.5 h-3.5 text-sky-400" />
+                Corte em Lote (Repetir na Máquina)
+              </span>
+              {requestedBatchCopies > 1 && (
+                <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 font-mono text-[10px] font-semibold">
+                  {requestedBatchCopies}× cópias
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1">
+              {[1, 2, 3, 5].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() => onChangeRequestedBatchCopies(n)}
+                  className={`flex-1 py-1 rounded border text-[11px] font-mono font-semibold transition-colors ${
+                    requestedBatchCopies === n
+                      ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                      : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {n}×
+                </button>
+              ))}
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={requestedBatchCopies}
+                onChange={(e) =>
+                  onChangeRequestedBatchCopies(
+                    Math.max(1, Math.min(50, Math.round(Number(e.target.value) || 1)))
+                  )
+                }
+                className="w-12 px-1.5 py-1 rounded border border-hairline surface-panel text-center font-mono text-[11px] text-[var(--text-primary)]"
+                title="Quantas vezes deseja repetir este corte (1 a 50)"
+              />
+            </div>
+            {requestedBatchCopies > 1 && (
+              <p className="text-[10px] text-muted leading-snug">
+                A máquina pausa com segurança após cada cópia (com som + Push) para você trocar a chapa antes da próxima.
+              </p>
+            )}
+          </div>
+        )}
+
+        {/* Safe Workshop Pause Between Batch Copies */}
+        {!machineState.jobRunning && batchCutState?.awaitingNextCopy && (
+          <div className="rounded-md border border-emerald-500/50 bg-emerald-500/12 p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-emerald-300 flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                Cópia {batchCutState.completedCopies} de {batchCutState.totalCopies} concluída!
+              </span>
+              <span className="font-mono text-[10px] text-emerald-200/80">
+                Chapa {batchCutState.sheetIndex + 1}
+              </span>
+            </div>
+            <p className="text-[10.5px] text-emerald-100/90 leading-snug">
+              Troque a madeira/chapa na mesa da laser, confira o foco e clique abaixo para iniciar a{' '}
+              <strong>
+                Cópia {batchCutState.completedCopies + 1} de {batchCutState.totalCopies}
+              </strong>
+              .
+            </p>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!machineState.connected || !allSafe || cutBlocked}
+                onClick={onStartNextBatchCopy}
+                className="flex-1 py-1.5 px-2.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-[11px] flex items-center justify-center gap-1.5 disabled:opacity-40"
+              >
+                <Play className="w-3.5 h-3.5" />
+                Iniciar Cópia {batchCutState.completedCopies + 1}/{batchCutState.totalCopies}
+              </button>
+              <button
+                type="button"
+                onClick={onCancelBatchQueue}
+                className="py-1.5 px-2.5 rounded border border-white/20 hover:bg-white/10 text-[11px] text-muted"
+              >
+                Encerrar Lote
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Job Action Buttons */}
         <div className="grid grid-cols-2 gap-1.5 pt-1">
           {!machineState.jobRunning ? (
@@ -1302,9 +1411,11 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                 {cutBlocked ? <Lock className="w-4 h-4" /> : <Play className="w-4 h-4" />}
                 {cutBlocked
                   ? `Corte Bloqueado · Corrija ${totalBlockers} Falha(s) Crítica(s)`
-                  : isRemoteMode
-                    ? `Iniciar Corte Remoto (${gcodeProgram.lines.length} linhas)`
-                    : `Iniciar Corte (${gcodeProgram.lines.length} linhas)`}
+                  : requestedBatchCopies > 1
+                    ? `${isRemoteMode ? 'Iniciar Lote Remoto' : 'Iniciar Lote'} · Cópia 1/${requestedBatchCopies} (${gcodeProgram.lines.length} linhas)`
+                    : isRemoteMode
+                      ? `Iniciar Corte Remoto (${gcodeProgram.lines.length} linhas)`
+                      : `Iniciar Corte (${gcodeProgram.lines.length} linhas)`}
               </button>
               {machineState.connected && machineState.status === 'Alarm' && (
                 <button
@@ -1351,8 +1462,15 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
         {/* Progress, Active G-Code Line & Overrides */}
         {machineState.jobRunning && (
           <div className="space-y-1.5 pt-1">
-            <div className="flex justify-between font-mono text-[11px] tabular-nums">
-              <span>Progresso do Corte</span>
+            <div className="flex justify-between items-center font-mono text-[11px] tabular-nums">
+              <span className="flex items-center gap-1.5">
+                Progresso do Corte
+                {batchCutState && batchCutState.totalCopies > 1 && (
+                  <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[10px] font-semibold">
+                    Lote {batchCutState.completedCopies + 1}/{batchCutState.totalCopies}
+                  </span>
+                )}
+              </span>
               <span>
                 {pctDone}% ({machineState.jobLineCurrent}/{machineState.jobLineTotal})
               </span>

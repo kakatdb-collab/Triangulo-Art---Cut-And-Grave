@@ -43,6 +43,8 @@ export async function pushStationLiveRelay(input: {
   jobPaused: boolean;
   jobLineCurrent: number;
   jobLineTotal: number;
+  activeLineIndex?: number;
+  activeLineText?: string;
   progressPct: number;
   projectName: string;
   materialName: string;
@@ -50,18 +52,27 @@ export async function pushStationLiveRelay(input: {
   sheetWidthMm: number;
   sheetHeightMm: number;
   simGcodeCompact?: string;
-}): Promise<boolean> {
+}): Promise<{ ok: boolean; remoteViewerCount?: number }> {
   const headers = await getAuthHeaders();
-  if (!headers) return false;
+  if (!headers) return { ok: false };
   try {
     const res = await fetch(`/api/live/station/${encodeURIComponent(input.stationId)}`, {
       method: 'POST',
       headers,
       body: JSON.stringify(input),
     });
-    return res.ok;
+    if (!res.ok) return { ok: false };
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      remoteViewerCount?: number;
+    };
+    return {
+      ok: true,
+      remoteViewerCount:
+        typeof data.remoteViewerCount === 'number' ? data.remoteViewerCount : undefined,
+    };
   } catch {
-    return false;
+    return { ok: false };
   }
 }
 
@@ -109,14 +120,26 @@ export async function fetchStationLiveRelayList(): Promise<RemoteLiveFeedDoc[]> 
   }
 }
 
+export interface LiveRelaySubscribeOptions {
+  role?: 'desktop' | 'mobile';
+  clientStationId?: string;
+  onConnectionChange?: (connected: boolean) => void;
+  onViewerCountChange?: (remoteViewerCount: number) => void;
+}
+
 /**
  * Subscribe to real-time SSE live station updates (webcam frames, G-Code, cutting progress, camera commands)
- * for the signed-in user with automatic ticket refresh & exponential backoff reconnection.
+ * for the signed-in user with automatic ticket refresh, viewer-count awareness & exponential backoff reconnection.
  */
 export function subscribeLiveRelayFeeds(
   onFeeds: (feeds: RemoteLiveFeedDoc[]) => void,
-  onConnectionChange?: (connected: boolean) => void
+  onConnectionChangeOrOpts?: ((connected: boolean) => void) | LiveRelaySubscribeOptions
 ): () => void {
+  const opts: LiveRelaySubscribeOptions =
+    typeof onConnectionChangeOrOpts === 'function'
+      ? { onConnectionChange: onConnectionChangeOrOpts }
+      : onConnectionChangeOrOpts ?? {};
+
   let closed = false;
   let es: EventSource | null = null;
   let reconnectTimer: number | null = null;
@@ -126,7 +149,7 @@ export function subscribeLiveRelayFeeds(
     if (closed) return;
     const headers = await getAuthHeaders();
     if (!headers || closed) {
-      onConnectionChange?.(false);
+      opts.onConnectionChange?.(false);
       reconnectTimer = window.setTimeout(connect, 3500);
       return;
     }
@@ -135,6 +158,10 @@ export function subscribeLiveRelayFeeds(
       const ticketRes = await fetch('/api/live/ticket', {
         method: 'POST',
         headers,
+        body: JSON.stringify({
+          role: opts.role ?? 'desktop',
+          clientStationId: opts.clientStationId ?? '',
+        }),
       });
       if (!ticketRes.ok || closed) {
         throw new Error('ticket failed');
@@ -146,7 +173,7 @@ export function subscribeLiveRelayFeeds(
 
       es.onopen = () => {
         backoffMs = 1200;
-        onConnectionChange?.(true);
+        opts.onConnectionChange?.(true);
       };
 
       es.addEventListener('feeds', (ev: MessageEvent) => {
@@ -160,8 +187,19 @@ export function subscribeLiveRelayFeeds(
         }
       });
 
+      es.addEventListener('viewers', (ev: MessageEvent) => {
+        try {
+          const parsed = JSON.parse(ev.data) as { remoteViewerCount?: number };
+          if (typeof parsed.remoteViewerCount === 'number') {
+            opts.onViewerCountChange?.(parsed.remoteViewerCount);
+          }
+        } catch {
+          // ignore malformed payload
+        }
+      });
+
       es.onerror = () => {
-        onConnectionChange?.(false);
+        opts.onConnectionChange?.(false);
         es?.close();
         es = null;
         if (!closed) {
@@ -170,7 +208,7 @@ export function subscribeLiveRelayFeeds(
         }
       };
     } catch {
-      onConnectionChange?.(false);
+      opts.onConnectionChange?.(false);
       if (!closed) {
         reconnectTimer = window.setTimeout(connect, backoffMs);
         backoffMs = Math.min(10000, Math.round(backoffMs * 1.5));
@@ -187,13 +225,13 @@ export function subscribeLiveRelayFeeds(
       es.close();
       es = null;
     }
-    onConnectionChange?.(false);
+    opts.onConnectionChange?.(false);
   };
 }
 
 /**
  * Merges high-frequency Express live relay feeds with Firestore fallback feeds,
- * always keeping the fresher timestamp (and preferring relay frame/G-Code when present).
+ * always keeping the fresher timestamp (and preferring relay frame/G-Code & exact activeLineText when present).
  */
 export function mergeLiveFeeds(
   firestoreFeeds: RemoteLiveFeedDoc[],
@@ -229,6 +267,8 @@ export function mergeLiveFeeds(
         ...rf,
         frameDataUrl: pickFrame(rf.frameDataUrl, existing.frameDataUrl),
         simGcodeCompact: pickGcode(rf.simGcodeCompact, existing.simGcodeCompact),
+        activeLineText: rf.activeLineText ?? existing.activeLineText,
+        activeLineIndex: rf.activeLineIndex ?? existing.activeLineIndex,
       });
     } else {
       byId.set(rf.stationId, {
@@ -236,6 +276,8 @@ export function mergeLiveFeeds(
         ...existing,
         frameDataUrl: pickFrame(existing.frameDataUrl, rf.frameDataUrl),
         simGcodeCompact: pickGcode(existing.simGcodeCompact, rf.simGcodeCompact),
+        activeLineText: existing.activeLineText ?? rf.activeLineText,
+        activeLineIndex: existing.activeLineIndex ?? rf.activeLineIndex,
       });
     }
   }

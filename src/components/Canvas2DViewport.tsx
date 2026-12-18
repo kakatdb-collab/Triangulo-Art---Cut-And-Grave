@@ -1,5 +1,6 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
+  ClipboardPaste,
   Crosshair,
   Eye,
   EyeOff,
@@ -114,6 +115,9 @@ interface Canvas2DViewportProps {
   onToolModeChange?: (mode: DrawToolMode) => void;
   onAddDrawnPanel?: (panel: CadPanel) => void;
   gcodeProgram?: GCodeProgram;
+  clipboardCount?: number;
+  clipboardMode?: 'copy' | 'cut' | null;
+  onPasteClipboard?: () => void;
 }
 
 type DragAction =
@@ -209,6 +213,9 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       onToolModeChange,
       onAddDrawnPanel,
       gcodeProgram,
+      clipboardCount = 0,
+      clipboardMode = null,
+      onPasteClipboard,
     },
     ref
   ) {
@@ -2263,6 +2270,17 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
               <LayoutGrid className="w-3 h-3" />
               Auto-Chapas
             </button>
+            {clipboardCount > 0 && onPasteClipboard && (
+              <button
+                type="button"
+                onClick={onPasteClipboard}
+                className="px-2 py-1 rounded border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 font-semibold flex items-center gap-1 whitespace-nowrap"
+                title={`Colar ${clipboardCount} item(ns) (${clipboardMode === 'cut' ? 'recortados' : 'copiados'}) na Chapa ${activeSheetIndex + 1} (Ctrl+V)`}
+              >
+                <ClipboardPaste className="w-3 h-3" />
+                Colar aqui ({clipboardCount})
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">

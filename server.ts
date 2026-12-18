@@ -601,6 +601,8 @@ interface UserLiveFeedRecord {
   jobPaused: boolean;
   jobLineCurrent: number;
   jobLineTotal: number;
+  activeLineIndex?: number;
+  activeLineText?: string;
   progressPct: number;
   projectName: string;
   materialName: string;
@@ -615,7 +617,16 @@ interface UserLiveFeedRecord {
 
 interface SseTicketRecord {
   uid: string;
+  clientStationId: string;
+  role: 'desktop' | 'mobile';
   expiresAtMs: number;
+}
+
+interface LiveSseClient {
+  res: express.Response;
+  uid: string;
+  clientStationId: string;
+  role: 'desktop' | 'mobile';
 }
 
 const VALID_STATION_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -628,8 +639,38 @@ const RELAY_STATION_TTL_MS = 30 * 60 * 1000;
 const SSE_TICKET_TTL_MS = 60 * 1000;
 
 const userLiveFeeds = new Map<string, Map<string, UserLiveFeedRecord>>();
-const userLiveSseListeners = new Map<string, Set<express.Response>>();
+const userLiveSseListeners = new Map<string, Set<LiveSseClient>>();
 const liveSseTickets = new Map<string, SseTicketRecord>();
+
+function countRemoteViewersForStation(uid: string, stationId: string): number {
+  const listeners = userLiveSseListeners.get(uid);
+  if (!listeners || listeners.size === 0) return 0;
+  let count = 0;
+  for (const client of listeners) {
+    // Any mobile viewer OR any other desktop station watching counts as a remote viewer
+    if (client.role === 'mobile' || (client.clientStationId && client.clientStationId !== stationId)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function broadcastViewerCounts(uid: string) {
+  const listeners = userLiveSseListeners.get(uid);
+  if (!listeners || listeners.size === 0) return;
+  for (const client of listeners) {
+    const remoteViewers = countRemoteViewersForStation(uid, client.clientStationId);
+    const payload = JSON.stringify({
+      remoteViewerCount: remoteViewers,
+      totalClients: listeners.size,
+    });
+    try {
+      client.res.write(`event: viewers\ndata: ${payload}\n\n`);
+    } catch {
+      listeners.delete(client);
+    }
+  }
+}
 
 function serializeUserFeeds(uid: string): Array<Omit<UserLiveFeedRecord, 'lastActivityMs'>> {
   const map = userLiveFeeds.get(uid);
@@ -648,11 +689,11 @@ function broadcastUserLiveFeeds(uid: string) {
   if (!listeners || listeners.size === 0) return;
   const payload = JSON.stringify({ feeds: serializeUserFeeds(uid) });
   const chunk = `event: feeds\ndata: ${payload}\n\n`;
-  for (const res of listeners) {
+  for (const client of listeners) {
     try {
-      res.write(chunk);
+      client.res.write(chunk);
     } catch {
-      listeners.delete(res);
+      listeners.delete(client);
     }
   }
 }
@@ -689,8 +730,16 @@ setInterval(() => {
 
 app.post('/api/live/ticket', requireFirebaseAuth, (req: AuthedRequest, res) => {
   const uid = req.uid!;
+  const rawStationId = typeof req.body?.clientStationId === 'string' ? req.body.clientStationId : '';
+  const clientStationId = VALID_STATION_ID_REGEX.test(rawStationId) ? rawStationId : '';
+  const role: 'desktop' | 'mobile' = req.body?.role === 'mobile' ? 'mobile' : 'desktop';
   const ticket = crypto.randomBytes(24).toString('hex');
-  liveSseTickets.set(ticket, { uid, expiresAtMs: Date.now() + SSE_TICKET_TTL_MS });
+  liveSseTickets.set(ticket, {
+    uid,
+    clientStationId,
+    role,
+    expiresAtMs: Date.now() + SSE_TICKET_TTL_MS,
+  });
   return res.json({ ticket });
 });
 
@@ -723,25 +772,35 @@ app.get('/api/live/stream', (req, res) => {
     listeners = new Set();
     userLiveSseListeners.set(uid, listeners);
   }
-  listeners.add(res);
+  const client: LiveSseClient = {
+    res,
+    uid,
+    clientStationId: info.clientStationId,
+    role: info.role,
+  };
+  listeners.add(client);
 
   const initialPayload = JSON.stringify({ feeds: serializeUserFeeds(uid) });
   res.write(`event: feeds\ndata: ${initialPayload}\n\n`);
+  broadcastViewerCounts(uid);
 
   const keepAlive = setInterval(() => {
     try {
       res.write(': keepalive\n\n');
     } catch {
       clearInterval(keepAlive);
-      listeners?.delete(res);
+      listeners?.delete(client);
+      broadcastViewerCounts(uid);
     }
   }, 20_000);
 
   req.on('close', () => {
     clearInterval(keepAlive);
-    listeners?.delete(res);
+    listeners?.delete(client);
     if (listeners && listeners.size === 0) {
       userLiveSseListeners.delete(uid);
+    } else {
+      broadcastViewerCounts(uid);
     }
   });
 });
@@ -793,6 +852,16 @@ app.post('/api/live/station/:stationId', requireFirebaseAuth, (req: AuthedReques
     VALID_MACHINE_STATUSES.has(rawStatus) ? rawStatus : existing?.machineStatus ?? 'Offline'
   ) as UserLiveFeedRecord['machineStatus'];
 
+  const activeLineIndex =
+    body.activeLineIndex !== undefined && Number.isFinite(Number(body.activeLineIndex))
+      ? Math.max(-1, Math.min(500000, Math.round(Number(body.activeLineIndex))))
+      : existing?.activeLineIndex;
+
+  const activeLineText =
+    typeof body.activeLineText === 'string'
+      ? body.activeLineText.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 160)
+      : existing?.activeLineText;
+
   const nowIso = new Date().toISOString();
   const nextRecord: UserLiveFeedRecord = {
     stationId,
@@ -816,6 +885,8 @@ app.post('/api/live/station/:stationId', requireFirebaseAuth, (req: AuthedReques
     jobPaused: typeof body.jobPaused === 'boolean' ? body.jobPaused : existing?.jobPaused ?? false,
     jobLineCurrent: clampFinite(body.jobLineCurrent, 0, 500000, existing?.jobLineCurrent ?? 0, 0),
     jobLineTotal: clampFinite(body.jobLineTotal, 0, 500000, existing?.jobLineTotal ?? 0, 0),
+    activeLineIndex,
+    activeLineText,
     progressPct: clampFinite(body.progressPct, 0, 100, existing?.progressPct ?? 0, 1),
     projectName: sanitizeLabel(body.projectName, existing?.projectName ?? 'Projeto Laser', 120),
     materialName: sanitizeLabel(body.materialName, existing?.materialName ?? 'MDF 3mm', 80),
@@ -830,7 +901,8 @@ app.post('/api/live/station/:stationId', requireFirebaseAuth, (req: AuthedReques
 
   userMap.set(stationId, nextRecord);
   broadcastUserLiveFeeds(uid);
-  return res.json({ ok: true });
+  const remoteViewerCount = countRemoteViewersForStation(uid, stationId);
+  return res.json({ ok: true, remoteViewerCount });
 });
 
 app.post('/api/live/station/:stationId/command', requireFirebaseAuth, (req: AuthedRequest, res) => {

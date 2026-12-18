@@ -3,6 +3,10 @@ export type ShortcutCategory = 'editing' | 'viewport' | 'tools' | 'project';
 export type ShortcutActionId =
   | 'undo'
   | 'redo'
+  | 'copySelected'
+  | 'cutSelected'
+  | 'pasteClipboard'
+  | 'selectAllSheet'
   | 'duplicate'
   | 'deleteSelected'
   | 'autoFix'
@@ -71,6 +75,34 @@ export const DEFAULT_SHORTCUTS: ShortcutDefinition[] = [
     category: 'editing',
     defaultCombo: 'Ctrl+Y',
     secondaryDefaultCombo: 'Ctrl+Shift+Z',
+  },
+  {
+    id: 'copySelected',
+    label: 'Copiar Selecionado',
+    description: 'Copia peças, texto ou arte selecionada para colar na mesma ou em outra chapa',
+    category: 'editing',
+    defaultCombo: 'Ctrl+C',
+  },
+  {
+    id: 'cutSelected',
+    label: 'Recortar Selecionado',
+    description: 'Recorta peças, texto ou arte para mover de uma chapa para outra',
+    category: 'editing',
+    defaultCombo: 'Ctrl+X',
+  },
+  {
+    id: 'pasteClipboard',
+    label: 'Colar na Chapa Ativa',
+    description: 'Cola as peças, textos ou artes copiadas/recortadas na chapa aberta',
+    category: 'editing',
+    defaultCombo: 'Ctrl+V',
+  },
+  {
+    id: 'selectAllSheet',
+    label: 'Selecionar Tudo na Chapa',
+    description: 'Seleciona todas as peças visíveis da chapa ativa de uma vez',
+    category: 'editing',
+    defaultCombo: 'Ctrl+A',
   },
   {
     id: 'duplicate',

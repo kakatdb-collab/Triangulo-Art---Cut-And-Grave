@@ -957,6 +957,8 @@ export interface RemoteLiveFeedDoc {
   jobPaused: boolean;
   jobLineCurrent: number;
   jobLineTotal: number;
+  activeLineIndex?: number;
+  activeLineText?: string;
   progressPct: number;
   projectName: string;
   materialName: string;

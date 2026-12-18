@@ -8,7 +8,11 @@ import {
   AlignStartHorizontal,
   AlignStartVertical,
   AlignVerticalDistributeCenter,
+  ArrowRightLeft,
   CircleDot,
+  ClipboardPaste,
+  Copy,
+  CopyPlus,
   FileText,
   FlipHorizontal2,
   FlipVertical2,
@@ -17,6 +21,8 @@ import {
   Link2,
   Link2Off,
   PanelRight,
+  Plus,
+  Scissors,
   Sparkles,
   SquareDashedBottom,
 } from 'lucide-react';
@@ -25,6 +31,16 @@ import { AlignMode, ZOrderAction } from '../engine/cadToolsEngine';
 
 interface ContextualTransformBarProps {
   selectedPanels: CadPanel[];
+  hasAnySelection?: boolean;
+  clipboardCount?: number;
+  clipboardMode?: 'copy' | 'cut' | null;
+  sheetCount?: number;
+  activeSheetIndex?: number;
+  onCopySelected?: () => void;
+  onCutSelected?: () => void;
+  onPasteClipboard?: () => void;
+  onSendSelectedToSheet?: (targetSheetIdx: number, mode: 'move' | 'copy') => void;
+  onMultiplyBatch?: (copies: number, scope: 'all-project' | 'active-sheet') => void;
   onMirror: (axis: 'h' | 'v') => void;
   onAlign: (mode: AlignMode) => void;
   onDistribute: (axis: 'horizontal' | 'vertical') => void;
@@ -44,6 +60,8 @@ interface ContextualTransformBarProps {
 
 type OpenMenu =
   | 'none'
+  | 'send-sheet'
+  | 'batch-multiply'
   | 'mirror'
   | 'align'
   | 'distribute'
@@ -56,6 +74,16 @@ type OpenMenu =
 
 export const ContextualTransformBar: React.FC<ContextualTransformBarProps> = ({
   selectedPanels,
+  hasAnySelection,
+  clipboardCount = 0,
+  clipboardMode = null,
+  sheetCount = 1,
+  activeSheetIndex = 0,
+  onCopySelected,
+  onCutSelected,
+  onPasteClipboard,
+  onSendSelectedToSheet,
+  onMultiplyBatch,
   onMirror,
   onAlign,
   onDistribute,
@@ -87,14 +115,18 @@ export const ContextualTransformBar: React.FC<ContextualTransformBarProps> = ({
   const [circAngle, setCircAngle] = useState(360);
   const [circRotate, setCircRotate] = useState(true);
 
-  // Outline / Simplify state
+  // Outline / Simplify / Batch & Send-to-Sheet popover state
   const [outlineMm, setOutlineMm] = useState(3);
   const [outlineRole, setOutlineRole] = useState<LayerRole>('cut');
   const [simplifyTol, setSimplifyTol] = useState(0.5);
+  const [sendSheetMode, setSendSheetMode] = useState<'move' | 'copy'>('move');
+  const [batchCopies, setBatchCopies] = useState(2);
+  const [batchScope, setBatchScope] = useState<'all-project' | 'active-sheet'>('all-project');
 
   // Local numeric inputs synced with primary selected panel
   const primary = selectedPanels.length === 1 ? selectedPanels[0] : null;
   const hasSel = selectedPanels.length > 0;
+  const canClipboard = hasAnySelection ?? hasSel;
   const [wStr, setWStr] = useState('');
   const [hStr, setHStr] = useState('');
   const [xStr, setXStr] = useState('');
@@ -191,8 +223,88 @@ export const ContextualTransformBar: React.FC<ContextualTransformBarProps> = ({
       ref={barRef}
       className="h-9 shrink-0 border-b border-hairline surface-panel px-2.5 flex items-center justify-between gap-2 text-[11px] relative z-20 select-none"
     >
-      {/* Left: CAD Action Popovers */}
+      {/* Left: Clipboard, Cross-Sheet, Batch & CAD Action Popovers */}
       <div className="flex items-center gap-0.5 overflow-x-auto no-scrollbar">
+        {onCopySelected && (
+          <button
+            type="button"
+            disabled={!canClipboard}
+            onClick={onCopySelected}
+            className={toolBtn(false, !canClipboard)}
+            title="Copiar peça(s), texto ou arte selecionada (Ctrl+C)"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">Copiar</span>
+          </button>
+        )}
+
+        {onCutSelected && (
+          <button
+            type="button"
+            disabled={!canClipboard}
+            onClick={onCutSelected}
+            className={toolBtn(false, !canClipboard)}
+            title="Recortar seleção para colar em outra chapa (Ctrl+X)"
+          >
+            <Scissors className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">Recortar</span>
+          </button>
+        )}
+
+        {onPasteClipboard && (
+          <button
+            type="button"
+            disabled={clipboardCount === 0}
+            onClick={onPasteClipboard}
+            className={
+              clipboardCount > 0
+                ? 'px-2 py-1 rounded text-[11px] flex items-center gap-1 transition-colors whitespace-nowrap bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/25 font-semibold'
+                : toolBtn(false, true)
+            }
+            title={
+              clipboardCount > 0
+                ? `Colar ${clipboardCount} item(ns) (${clipboardMode === 'cut' ? 'recortados' : 'copiados'}) na Chapa ${activeSheetIndex + 1} (Ctrl+V)`
+                : 'Colar na chapa ativa (Ctrl+V)'
+            }
+          >
+            <ClipboardPaste className="w-3.5 h-3.5" />
+            <span>Colar{clipboardCount > 0 ? ` (${clipboardCount})` : ''}</span>
+          </button>
+        )}
+
+        {onSendSelectedToSheet && (
+          <button
+            type="button"
+            disabled={!canClipboard}
+            onClick={() => setMenu((m) => (m === 'send-sheet' ? 'none' : 'send-sheet'))}
+            className={toolBtn(menu === 'send-sheet', !canClipboard)}
+            title="Mover ou copiar seleção diretamente para outra chapa"
+          >
+            <ArrowRightLeft className="w-3.5 h-3.5" />
+            Chapa
+          </button>
+        )}
+
+        {onMultiplyBatch && (
+          <button
+            type="button"
+            onClick={() => setMenu((m) => (m === 'batch-multiply' ? 'none' : 'batch-multiply'))}
+            className={
+              menu === 'batch-multiply'
+                ? 'px-2 py-1 rounded text-[11px] flex items-center gap-1 transition-colors whitespace-nowrap bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                : 'px-2 py-1 rounded text-[11px] flex items-center gap-1 transition-colors whitespace-nowrap text-sky-300 hover:bg-sky-500/15 border border-sky-500/30 font-medium'
+            }
+            title="Multiplicar projeto ou chapa em lote (2×, 3×, ... 50×) com auto-organização nas chapas"
+          >
+            <CopyPlus className="w-3.5 h-3.5" />
+            Lote ×N
+          </button>
+        )}
+
+        {(onCopySelected || onMultiplyBatch) && (
+          <div className="w-px h-4 bg-white/10 mx-1 shrink-0" />
+        )}
+
         {/* Espelhar */}
         <div className="relative">
           <button
@@ -773,6 +885,154 @@ export const ContextualTransformBar: React.FC<ContextualTransformBarProps> = ({
               className="px-3 py-1 rounded bg-[var(--accent)] text-slate-950 font-semibold"
             >
               Simplificar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {menu === 'send-sheet' && onSendSelectedToSheet && (
+        <div className="absolute left-32 top-10 w-64 rounded-lg border border-hairline surface-panel shadow-2xl p-3 space-y-2.5 z-50">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-xs">Enviar seleção para chapa</span>
+            <span className="text-[10px] font-mono text-muted">
+              Atual: Chapa {activeSheetIndex + 1}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1 p-0.5 rounded border border-hairline surface-elevated">
+            <button
+              type="button"
+              onClick={() => setSendSheetMode('move')}
+              className={`py-1 rounded text-[11px] font-medium ${
+                sendSheetMode === 'move' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Mover (Recortar)
+            </button>
+            <button
+              type="button"
+              onClick={() => setSendSheetMode('copy')}
+              className={`py-1 rounded text-[11px] font-medium ${
+                sendSheetMode === 'copy' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Copiar
+            </button>
+          </div>
+          <div className="space-y-1 max-h-44 overflow-y-auto">
+            {Array.from({ length: Math.max(1, sheetCount) }).map((_, idx) => {
+              const isCurrent = idx === activeSheetIndex;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  disabled={isCurrent && sendSheetMode === 'move'}
+                  onClick={() => {
+                    onSendSelectedToSheet(idx, sendSheetMode);
+                    setMenu('none');
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded border border-hairline hover:bg-white/10 disabled:opacity-40 text-left flex items-center justify-between text-[11px]"
+                >
+                  <span>Chapa {idx + 1}</span>
+                  <span className="text-[10px] text-muted">
+                    {isCurrent ? 'Atual' : sendSheetMode === 'move' ? 'Mover →' : 'Copiar →'}
+                  </span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => {
+                onSendSelectedToSheet(Math.max(1, sheetCount), sendSheetMode);
+                setMenu('none');
+              }}
+              className="w-full px-2.5 py-1.5 rounded border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 font-medium text-left flex items-center justify-between text-[11px]"
+            >
+              <span className="flex items-center gap-1">
+                <Plus className="w-3.5 h-3.5" />
+                Nova Chapa (Chapa {Math.max(1, sheetCount) + 1})
+              </span>
+              <span className="text-[10px]">{sendSheetMode === 'move' ? 'Mover →' : 'Copiar →'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {menu === 'batch-multiply' && onMultiplyBatch && (
+        <div className="absolute left-44 top-10 w-72 rounded-lg border border-hairline surface-panel shadow-2xl p-3 space-y-2.5 z-50">
+          <div className="font-semibold text-xs flex items-center gap-1.5">
+            <CopyPlus className="w-3.5 h-3.5 text-sky-400" />
+            Produção em Lote nas Chapas
+          </div>
+          <p className="text-[10px] text-muted leading-snug">
+            Funciona para modelos paramétricos e projetos importados (SVG/DXF/PNG). Multiplica as peças e organiza automaticamente nas chapas com rotação otimizada.
+          </p>
+          <div className="grid grid-cols-2 gap-1 p-0.5 rounded border border-hairline surface-elevated">
+            <button
+              type="button"
+              onClick={() => setBatchScope('all-project')}
+              className={`py-1 rounded text-[10.5px] font-medium ${
+                batchScope === 'all-project' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Projeto inteiro
+            </button>
+            <button
+              type="button"
+              onClick={() => setBatchScope('active-sheet')}
+              className={`py-1 rounded text-[10.5px] font-medium ${
+                batchScope === 'active-sheet' ? 'btn-accent' : 'text-muted hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Só Chapa {activeSheetIndex + 1}
+            </button>
+          </div>
+          <div className="space-y-1.5">
+            <div className="text-[10px] text-muted">Quantidade total de cópias:</div>
+            <div className="flex items-center gap-1">
+              {[2, 3, 4, 5, 10].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() => setBatchCopies(n)}
+                  className={`flex-1 py-1 rounded border text-[11px] font-mono font-semibold ${
+                    batchCopies === n
+                      ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                      : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {n}×
+                </button>
+              ))}
+              <input
+                type="number"
+                min={2}
+                max={50}
+                value={batchCopies}
+                onChange={(e) =>
+                  setBatchCopies(Math.max(2, Math.min(50, Math.round(Number(e.target.value) || 2))))
+                }
+                className="w-12 px-1.5 py-1 rounded border border-hairline bg-[var(--bg-elevated)] text-center font-mono text-[11px] text-[var(--text-primary)]"
+                title="Digite qualquer quantidade entre 2 e 50"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-1.5 pt-1">
+            <button
+              type="button"
+              onClick={() => setMenu('none')}
+              className="px-2.5 py-1 rounded border border-hairline text-muted"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onMultiplyBatch(batchCopies, batchScope);
+                setMenu('none');
+              }}
+              className="px-3 py-1 rounded bg-[var(--accent)] text-slate-950 font-semibold"
+            >
+              Multiplicar {batchCopies}×
             </button>
           </div>
         </div>

@@ -25,6 +25,7 @@ interface IphoneWebcamFeedProps {
   sessions: RemoteMonitorSession[];
   liveFeeds?: RemoteLiveFeedDoc[];
   stations?: RemoteCutStation[];
+  lockedStationId?: string;
   onRequestRemoteCamera?: (
     stationId: string,
     command: RemoteCameraCommand,
@@ -36,11 +37,14 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
   sessions,
   liveFeeds = [],
   stations = [],
+  lockedStationId,
   onRequestRemoteCamera,
 }) => {
-  const [selectedStationId, setSelectedStationId] = useState<string>('');
+  const [selectedStationId, setSelectedStationId] = useState<string>(lockedStationId || '');
   const [selectedSessionId, setSelectedSessionId] = useState<string>('');
   const [sseFrameDataUrl, setSseFrameDataUrl] = useState<string | null>(null);
+  const [lastFrameAtMs, setLastFrameAtMs] = useState<number>(0);
+  const [ageTick, setAgeTick] = useState<number>(0);
   const [sseTelemetry, setSseTelemetry] = useState<RemoteTelemetryPayload | null>(null);
   const [viewers, setViewers] = useState(1);
   const [streamState, setStreamState] = useState<'idle' | 'connecting' | 'live' | 'ended' | 'error'>(
@@ -93,10 +97,9 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
       }
     }
     const merged = Array.from(map.values());
-    // Always prioritize stations physically connected to the laser machine!
-    const connectedOnly = merged.filter((c) => Boolean(c.station?.connected || c.feed?.machineConnected));
-    const pool = connectedOnly.length > 0 ? connectedOnly : merged;
-    return pool.sort((a, b) => {
+    return merged.sort((a, b) => {
+      if (lockedStationId && a.stationId === lockedStationId) return -1;
+      if (lockedStationId && b.stationId === lockedStationId) return 1;
       const aRunning =
         a.feed?.jobRunning ||
         a.feed?.jobPaused ||
@@ -119,19 +122,42 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
       const bLive = b.feed?.cameraActive ? 1 : 0;
       return bLive - aLive;
     });
-  }, [liveFeeds, stations]);
+  }, [liveFeeds, stations, lockedStationId]);
+
+  useEffect(() => {
+    if (lockedStationId) {
+      setSelectedStationId(lockedStationId);
+      setUseCustomMode(false);
+    }
+  }, [lockedStationId]);
 
   const activeChoice =
-    stationChoices.find((c) => c.stationId === selectedStationId) ?? stationChoices[0] ?? null;
+    stationChoices.find((c) => c.stationId === (lockedStationId || selectedStationId)) ??
+    stationChoices[0] ??
+    null;
 
   useEffect(() => {
     if (
+      !lockedStationId &&
       stationChoices.length > 0 &&
       (!selectedStationId || !stationChoices.some((c) => c.stationId === selectedStationId))
     ) {
       setSelectedStationId(stationChoices[0].stationId);
     }
-  }, [stationChoices, selectedStationId]);
+  }, [stationChoices, selectedStationId, lockedStationId]);
+
+  // Track exact 1 FPS frame updates so user can see live 1 frame/sec freshness
+  useEffect(() => {
+    if (activeChoice?.feed?.frameDataUrl) {
+      setLastFrameAtMs(Date.now());
+    }
+  }, [activeChoice?.feed?.frameDataUrl, activeChoice?.feed?.updatedAt]);
+
+  useEffect(() => {
+    if (!activeChoice?.feed?.cameraActive) return;
+    const id = window.setInterval(() => setAgeTick((t) => t + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [activeChoice?.feed?.cameraActive]);
 
   const activeSession =
     sessions.find((s) => s.id === selectedSessionId) ?? sessions[0] ?? null;
@@ -247,11 +273,14 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
 
   const isCloudLive = !useCustomMode && Boolean(activeFeed?.cameraActive && activeFeed?.frameDataUrl);
   const isSseLive = !useCustomMode && !isCloudLive && streamState === 'live' && Boolean(sseFrameDataUrl);
+  const frameAgeSec =
+    lastFrameAtMs > 0 ? Math.max(0, Math.floor((Date.now() - lastFrameAtMs) / 1000)) : null;
+  void ageTick;
 
   return (
     <div className="space-y-2.5">
-      {/* Station / Camera Source Switcher */}
-      {(stationChoices.length > 1 || Boolean(customUrl)) && (
+      {/* Station / Camera Source Switcher (hidden when locked to user's chosen station unless IP cam exists) */}
+      {((!lockedStationId && stationChoices.length > 1) || Boolean(customUrl)) && (
         <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {stationChoices.map((c) => (
             <button
@@ -380,7 +409,7 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
           </div>
         )}
 
-        {/* Top-left Live Badge */}
+        {/* Top-left Live Badge (1 FPS Real-Time) */}
         {(isCloudLive || isSseLive || (useCustomMode && customUrl)) && (
           <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/75 border border-red-500/40 backdrop-blur-sm text-[10px] font-mono">
             <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
@@ -388,9 +417,14 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
               {useCustomMode
                 ? 'CÂMERA IP'
                 : isCloudLive
-                  ? 'CÂMERA DA LASER · AO VIVO'
+                  ? 'AO VIVO · 1 FPS'
                   : 'CÂMERA DA LASER'}
             </span>
+            {isCloudLive && frameAgeSec !== null && (
+              <span className="text-emerald-300/90 pl-1 border-l border-slate-700">
+                {frameAgeSec <= 2 ? 'agora' : `há ${frameAgeSec}s`}
+              </span>
+            )}
             {isSseLive && (
               <span className="inline-flex items-center gap-0.5 text-slate-300 pl-1 border-l border-slate-700">
                 <Eye className="w-3 h-3" />

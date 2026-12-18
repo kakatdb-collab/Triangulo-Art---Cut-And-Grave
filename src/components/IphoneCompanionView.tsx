@@ -7,6 +7,7 @@ import {
   BellRing,
   Camera,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -16,15 +17,18 @@ import {
   Laptop,
   Layers,
   LayoutList,
+  Link2,
   LogIn,
   LogOut,
   Pause,
   Play,
+  Radio,
   Share,
   Smartphone,
   Square,
   Timer,
   Trash2,
+  Usb,
   Volume2,
   VolumeX,
   X,
@@ -127,6 +131,15 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     }
   });
   const [previewJobId, setPreviewJobId] = useState<string | null>(null);
+  const [selectedStationId, setSelectedStationId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('cag_mobile_selected_station_id') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [machinePickerOpen, setMachinePickerOpen] = useState(false);
+  const [relayConnected, setRelayConnected] = useState(false);
   const [muted, setMuted] = useState(() => isSoundMuted());
   const [alertsArmed, setAlertsArmed] = useState(false);
   const [webPushActive, setWebPushActive] = useState(false);
@@ -315,10 +328,16 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
 
     const unsubStations = subscribeMyRemoteStations(user.uid, setStations);
     const unsubMonitors = subscribeMyActiveMonitorSessions(user.uid, setMonitorSessions);
-    const unsubRelay = subscribeLiveRelayFeeds((nextRelayFeeds) => {
-      setRelayLiveFeeds(nextRelayFeeds);
-      processIncomingFeeds(nextRelayFeeds);
-    });
+    const unsubRelay = subscribeLiveRelayFeeds(
+      (nextRelayFeeds) => {
+        setRelayLiveFeeds(nextRelayFeeds);
+        processIncomingFeeds(nextRelayFeeds);
+      },
+      {
+        role: 'mobile',
+        onConnectionChange: setRelayConnected,
+      }
+    );
     const unsubLiveFeeds = subscribeMyRemoteLiveFeeds(user.uid, (nextFeeds) => {
       setFirestoreLiveFeeds(nextFeeds);
       processIncomingFeeds(nextFeeds);
@@ -360,25 +379,178 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     };
   }, [user, isIOS]);
 
-  const onlineStationIds = useMemo(() => {
-    const ids = new Set<string>();
+  const handleSelectMachine = (stationId: string) => {
+    setSelectedStationId(stationId);
+    setPreviewJobId(null);
+    setMachinePickerOpen(false);
+    try {
+      if (stationId) localStorage.setItem('cag_mobile_selected_station_id', stationId);
+      else localStorage.removeItem('cag_mobile_selected_station_id');
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  // Unified list of ALL computers/stations signed into the same account (combining Express Relay + Firestore)
+  const accountMachines = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        stationId: string;
+        stationName: string;
+        machineName: string;
+        laserPowerWatts: number;
+        projectName: string;
+        materialName: string;
+        machineStatus: RemoteLiveFeedDoc['machineStatus'];
+        isFresh: boolean;
+        laserConnected: boolean;
+        isCutting: boolean;
+        isPaused: boolean;
+        cameraActive: boolean;
+        progressPct: number;
+        updatedAt: string;
+        feed: RemoteLiveFeedDoc | null;
+        station: RemoteCutStation | null;
+      }
+    >();
+
     for (const st of stations) {
-      if (st.connected && isStationFresh(st.updatedAt)) ids.add(st.id);
+      const fresh = isStationFresh(st.updatedAt);
+      const isCutting = Boolean(
+        fresh && (st.machineStatus === 'Run' || st.machineStatus === 'Hold')
+      );
+      map.set(st.id, {
+        stationId: st.id,
+        stationName: st.stationName,
+        machineName: st.machineName,
+        laserPowerWatts: st.laserPowerWatts,
+        projectName: st.activeProjectName || '',
+        materialName: st.materialName || '',
+        machineStatus: fresh ? st.machineStatus : 'Offline',
+        isFresh: fresh,
+        laserConnected: Boolean(st.connected && fresh),
+        isCutting,
+        isPaused: Boolean(fresh && st.machineStatus === 'Hold'),
+        cameraActive: false,
+        progressPct: st.progressPct ?? 0,
+        updatedAt: st.updatedAt,
+        feed: null,
+        station: st,
+      });
     }
+
     for (const f of liveFeeds) {
-      if (f.machineConnected && isStationFresh(f.updatedAt)) ids.add(f.stationId);
+      const prev = map.get(f.stationId);
+      const feedFresh = isStationFresh(f.updatedAt);
+      const isFresh = feedFresh || Boolean(prev?.isFresh);
+      const feedUpdatedMs = Date.parse(f.updatedAt || '') || 0;
+      const prevUpdatedMs = Date.parse(prev?.updatedAt || '') || 0;
+      const preferFeed = feedUpdatedMs >= prevUpdatedMs - 1500;
+
+      const laserConnected = Boolean(
+        (f.machineConnected && feedFresh) || (prev?.laserConnected ?? false)
+      );
+      const isCutting = Boolean(
+        (feedFresh && (f.jobRunning || f.jobPaused || f.machineStatus === 'Run' || f.machineStatus === 'Hold')) ||
+          prev?.isCutting
+      );
+      const isPaused = Boolean(
+        (feedFresh && (f.jobPaused || f.machineStatus === 'Hold')) || prev?.isPaused
+      );
+
+      map.set(f.stationId, {
+        stationId: f.stationId,
+        stationName: preferFeed ? f.stationName : prev?.stationName || f.stationName,
+        machineName: preferFeed ? f.machineName : prev?.machineName || f.machineName,
+        laserPowerWatts: f.laserPowerWatts || prev?.laserPowerWatts || 20,
+        projectName:
+          (preferFeed ? f.projectName : prev?.projectName || f.projectName) ||
+          prev?.projectName ||
+          '',
+        materialName:
+          (preferFeed ? f.materialName : prev?.materialName || f.materialName) ||
+          prev?.materialName ||
+          '',
+        machineStatus: isFresh
+          ? preferFeed
+            ? f.machineStatus
+            : prev?.machineStatus || f.machineStatus
+          : 'Offline',
+        isFresh,
+        laserConnected,
+        isCutting,
+        isPaused,
+        cameraActive: Boolean(f.cameraActive && feedFresh),
+        progressPct: preferFeed ? f.progressPct : prev?.progressPct ?? f.progressPct,
+        updatedAt: feedUpdatedMs >= prevUpdatedMs ? f.updatedAt : prev?.updatedAt || f.updatedAt,
+        feed: f,
+        station: prev?.station ?? null,
+      });
     }
-    return ids;
+
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.isCutting !== b.isCutting) return a.isCutting ? -1 : 1;
+      if (a.laserConnected !== b.laserConnected) return a.laserConnected ? -1 : 1;
+      if (a.isFresh !== b.isFresh) return a.isFresh ? -1 : 1;
+      if (a.cameraActive !== b.cameraActive) return a.cameraActive ? -1 : 1;
+      return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+    });
   }, [stations, liveFeeds]);
 
-  // Separate real active/running jobs from stale queued jobs targeting offline stations (fixes the 0% hijack bug!)
+  // Keep selectedStationId locked to the user's explicit choice; auto-select top active machine only when none is chosen or the old one disappeared
+  useEffect(() => {
+    if (accountMachines.length === 0) return;
+    const stillExists = selectedStationId
+      ? accountMachines.some((m) => m.stationId === selectedStationId)
+      : false;
+    if (!stillExists) {
+      const best =
+        accountMachines.find((m) => m.isCutting) ??
+        accountMachines.find((m) => m.laserConnected) ??
+        accountMachines.find((m) => m.isFresh) ??
+        accountMachines[0];
+      if (best) {
+        setSelectedStationId(best.stationId);
+      }
+    }
+  }, [accountMachines, selectedStationId]);
+
+  const connectedMachine = useMemo(
+    () =>
+      accountMachines.find((m) => m.stationId === selectedStationId) ??
+      accountMachines[0] ??
+      null,
+    [accountMachines, selectedStationId]
+  );
+
+  const onlineStationIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const m of accountMachines) {
+      if (m.laserConnected || m.isFresh) ids.add(m.stationId);
+    }
+    return ids;
+  }, [accountMachines]);
+
+  // Scope jobs strictly to the connected machine when one is selected (never hijack with another PC's stale job!)
   const runningOrPausedJobs = useMemo(
-    () => jobs.filter((j) => j.status === 'running' || j.status === 'paused'),
-    [jobs]
+    () =>
+      jobs.filter(
+        (j) =>
+          (j.status === 'running' || j.status === 'paused') &&
+          (!connectedMachine || j.targetStationId === connectedMachine.stationId)
+      ),
+    [jobs, connectedMachine]
   );
   const onlineQueuedJobs = useMemo(
-    () => jobs.filter((j) => j.status === 'queued' && onlineStationIds.has(j.targetStationId)),
-    [jobs, onlineStationIds]
+    () =>
+      jobs.filter(
+        (j) =>
+          j.status === 'queued' &&
+          onlineStationIds.has(j.targetStationId) &&
+          (!connectedMachine || j.targetStationId === connectedMachine.stationId)
+      ),
+    [jobs, onlineStationIds, connectedMachine]
   );
   const staleOfflineQueuedJobs = useMemo(
     () => jobs.filter((j) => j.status === 'queued' && !onlineStationIds.has(j.targetStationId)),
@@ -387,30 +559,22 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
 
   const heroJob = runningOrPausedJobs[0] ?? onlineQueuedJobs[0] ?? null;
   const recentJobs = useMemo(
-    () => jobs.filter((j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled').slice(0, 12),
+    () =>
+      jobs
+        .filter((j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled')
+        .slice(0, 12),
     [jobs]
   );
 
-  // Pick the most relevant live Host PC feed (actively cutting > fresh connected > any with G-code preview)
-  const primaryLiveFeed = useMemo(() => {
-    if (liveFeeds.length === 0) return null;
-    return (
-      liveFeeds.find((f) => (f.jobRunning || f.jobPaused) && isStationFresh(f.updatedAt)) ??
-      liveFeeds.find((f) => f.jobRunning || f.jobPaused) ??
-      liveFeeds.find((f) => f.machineConnected && isStationFresh(f.updatedAt) && f.simGcodeCompact) ??
-      liveFeeds.find((f) => f.machineConnected && f.simGcodeCompact) ??
-      liveFeeds.find((f) => Boolean(f.simGcodeCompact)) ??
-      liveFeeds[0] ??
-      null
-    );
-  }, [liveFeeds]);
+  // Strict lock: primaryLiveFeed ALWAYS comes from the chosen machine (never swaps behind the user's back!)
+  const primaryLiveFeed = connectedMachine?.feed ?? null;
 
   const primaryLiveCutMeta = useMemo(
     () => parseLiveCutMetaFromGcode(primaryLiveFeed?.simGcodeCompact),
     [primaryLiveFeed?.simGcodeCompact]
   );
 
-  // Synthesize a live simulation job from Host PC's live feed (covers local USB cuts + open projects!)
+  // Build real-time job object strictly from the connected machine's live feed (covers local USB cuts + real open project!)
   const liveFeedSimJob = useMemo<RemoteCutJob | null>(() => {
     if (!primaryLiveFeed) return null;
     const isActivelyCutting =
@@ -442,8 +606,8 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       machineName: primaryLiveFeed.machineName,
       gcodeText: primaryLiveFeed.simGcodeCompact || '',
       totalLines: lineCount,
-      currentLine: isActivelyCutting ? primaryLiveFeed.jobLineCurrent : lineCount,
-      progressPct: isActivelyCutting ? primaryLiveFeed.progressPct : 100,
+      currentLine: isActivelyCutting ? primaryLiveFeed.jobLineCurrent : 0,
+      progressPct: isActivelyCutting ? primaryLiveFeed.progressPct : 0,
       estimatedSeconds: primaryLiveCutMeta?.estimatedSeconds ?? 0,
       status,
       controlCommand: 'none',
@@ -453,7 +617,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   }, [primaryLiveFeed, primaryLiveCutMeta]);
 
   const effectiveLiveCutJob = useMemo(() => {
-    // PRIORITY 1: Any station actively cutting RIGHT NOW via live feed (never let a queued job shadow an active cut!)
+    // PRIORITY 1: Connected machine is actively cutting RIGHT NOW via live feed
     if (liveFeedSimJob && (liveFeedSimJob.status === 'running' || liveFeedSimJob.status === 'paused')) {
       const matchingJob = runningOrPausedJobs.find(
         (j) => j.targetStationId === liveFeedSimJob.targetStationId
@@ -471,9 +635,9 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       return liveFeedSimJob;
     }
 
-    // PRIORITY 2: Active running/paused/online-queued remote job
+    // PRIORITY 2: Active running/paused/online-queued remote job on the connected machine
     if (heroJob) {
-      const feedMatch = liveFeeds.find((f) => f.stationId === heroJob.targetStationId);
+      const feedMatch = primaryLiveFeed;
       if (feedMatch && (feedMatch.jobRunning || feedMatch.jobPaused)) {
         return {
           ...heroJob,
@@ -486,37 +650,32 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       return heroJob;
     }
 
-    // PRIORITY 3: Fallback if an online station reports Run/Hold before feed snapshot arrives
-    const runningStation = stations.find(
-      (s) =>
-        s.connected &&
-        isStationFresh(s.updatedAt) &&
-        (s.machineStatus === 'Run' || s.machineStatus === 'Hold')
-    );
-    if (runningStation) {
+    // PRIORITY 3: Connected machine reports Run/Hold via Firestore station heartbeat
+    if (connectedMachine?.isCutting && connectedMachine.station) {
+      const st = connectedMachine.station;
       return {
-        id: `station_run_${runningStation.id}`,
-        ownerId: runningStation.ownerId,
-        targetStationId: runningStation.id,
-        targetStationName: runningStation.stationName,
-        senderInstanceLabel: runningStation.stationName,
-        projectName: runningStation.activeProjectName || 'Corte em Andamento',
-        materialName: runningStation.materialName || 'MDF 3mm',
-        machineName: runningStation.machineName,
-        gcodeText: '',
-        totalLines: 100,
-        currentLine: Math.round(runningStation.progressPct || 0),
-        progressPct: runningStation.progressPct || 0,
+        id: `station_run_${st.id}`,
+        ownerId: st.ownerId,
+        targetStationId: st.id,
+        targetStationName: st.stationName,
+        senderInstanceLabel: st.stationName,
+        projectName: st.activeProjectName || connectedMachine.projectName || 'Projeto em Execução',
+        materialName: st.materialName || connectedMachine.materialName || 'MDF 3mm',
+        machineName: st.machineName,
+        gcodeText: primaryLiveFeed?.simGcodeCompact || '',
+        totalLines: primaryLiveFeed?.jobLineTotal || 100,
+        currentLine: primaryLiveFeed?.jobLineCurrent || Math.round(st.progressPct || 0),
+        progressPct: st.progressPct || 0,
         estimatedSeconds: 0,
-        status: runningStation.machineStatus === 'Hold' ? 'paused' : 'running',
+        status: st.machineStatus === 'Hold' ? 'paused' : 'running',
         controlCommand: 'none',
-        createdAt: runningStation.createdAt,
-        updatedAt: runningStation.updatedAt,
+        createdAt: st.createdAt,
+        updatedAt: st.updatedAt,
       } as RemoteCutJob;
     }
 
     return null;
-  }, [heroJob, liveFeedSimJob, runningOrPausedJobs, liveFeeds, stations]);
+  }, [heroJob, liveFeedSimJob, runningOrPausedJobs, primaryLiveFeed, connectedMachine]);
 
   const simJob = useMemo(() => {
     if (effectiveLiveCutJob) return effectiveLiveCutJob;
@@ -524,7 +683,8 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       const found = recentJobs.find((j) => j.id === previewJobId);
       if (found) return found;
     }
-    return liveFeedSimJob ?? recentJobs[0] ?? null;
+    // Show ONLY the selected machine's real open project G-Code — never silently hijack with stale history!
+    return liveFeedSimJob ?? null;
   }, [effectiveLiveCutJob, previewJobId, recentJobs, liveFeedSimJob]);
 
   const simLiveMeta = useMemo(() => {
@@ -533,17 +693,19 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   }, [simJob?.gcodeText, primaryLiveCutMeta]);
 
   const simLiveTelemetry = useMemo(() => {
-    if (!simJob) return null;
-    const match =
-      liveFeeds.find((f) => f.stationId === simJob.targetStationId) ?? primaryLiveFeed;
-    if (!match) return null;
+    if (!primaryLiveFeed) return null;
+    if (simJob && simJob.targetStationId !== primaryLiveFeed.stationId) return null;
     return {
-      wposX: match.wposX,
-      wposY: match.wposY,
-      jobRunning: match.jobRunning,
-      liveSpindleS: match.liveSpindleS,
+      wposX: primaryLiveFeed.wposX,
+      wposY: primaryLiveFeed.wposY,
+      jobRunning: primaryLiveFeed.jobRunning,
+      liveSpindleS: primaryLiveFeed.liveSpindleS,
+      activeLineIndex: primaryLiveFeed.activeLineIndex,
+      activeLineText: primaryLiveFeed.activeLineText,
+      jobLineCurrent: primaryLiveFeed.jobLineCurrent,
+      jobLineTotal: primaryLiveFeed.jobLineTotal,
     };
-  }, [simJob, liveFeeds, primaryLiveFeed]);
+  }, [simJob, primaryLiveFeed]);
 
   // 1-second live timer while a cut is running so elapsed/remaining times tick smoothly on iPhone
   useEffect(() => {
@@ -554,9 +716,12 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   }, [effectiveLiveCutJob?.id, effectiveLiveCutJob?.status]);
 
   const hasAnyLiveWebcam =
-    liveFeeds.some((f) => f.cameraActive) || monitorSessions.length > 0;
+    Boolean(connectedMachine?.cameraActive) ||
+    liveFeeds.some((f) => f.cameraActive) ||
+    monitorSessions.length > 0;
 
-  const connectedStationsCount = stations.filter((s) => s.connected && isStationFresh(s.updatedAt)).length;
+  const connectedStationsCount = accountMachines.filter((m) => m.laserConnected).length;
+  const onlineMachinesCount = accountMachines.filter((m) => m.isFresh).length;
 
   const handleEnableAlerts = async () => {
     unlockAudioEngine();
@@ -756,16 +921,28 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
               className={`absolute -top-1 -right-1 w-3 h-3 rounded-full border-2 border-[#0d1320] ${
                 connectedStationsCount > 0
                   ? 'bg-emerald-400 shadow-[0_0_10px_#34d399]'
-                  : 'bg-slate-600'
+                  : onlineMachinesCount > 0
+                    ? 'bg-cyan-400 shadow-[0_0_8px_#22d3ee]'
+                    : 'bg-slate-600'
               }`}
             />
           </div>
           <div className="min-w-0">
             <div className="font-display font-bold text-sm leading-tight truncate">Cut And Grave</div>
             <div className="text-[11px] text-slate-400 truncate">
-              {connectedStationsCount > 0
-                ? `${connectedStationsCount} máquina(s) conectada(s)`
-                : 'Acompanhamento Laser iPhone'}
+              {connectedMachine
+                ? `${connectedMachine.stationName} · ${
+                    connectedMachine.isCutting
+                      ? 'Cortando agora'
+                      : connectedMachine.laserConnected
+                        ? 'Laser conectada'
+                        : connectedMachine.isFresh
+                          ? 'Online'
+                          : 'Offline'
+                  }`
+                : onlineMachinesCount > 0
+                  ? `${onlineMachinesCount} computador(es) online`
+                  : 'Acompanhamento Laser'}
             </div>
           </div>
         </div>
@@ -987,6 +1164,169 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
               {pushStatusHint && (
                 <div className="text-[11px] text-emerald-200/90 bg-slate-950/60 border border-emerald-500/25 rounded-xl px-2.5 py-1.5 leading-snug">
                   {pushStatusHint}
+                </div>
+              )}
+            </div>
+
+            {/* Explicit Machine Selector Card: Lists ALL PCs signed into this account & lets user connect to the exact laser PC */}
+            <div className="rounded-2xl bg-[#11192a] border border-slate-700/85 overflow-hidden shadow-lg">
+              <button
+                type="button"
+                onClick={() => setMachinePickerOpen((v) => !v)}
+                className="w-full px-3.5 py-3 flex items-center justify-between gap-2.5 text-left active:bg-slate-800/40"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+                      connectedMachine?.isCutting
+                        ? 'bg-orange-500/20 border-orange-400/50 text-orange-300'
+                        : connectedMachine?.laserConnected
+                          ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                          : connectedMachine?.isFresh
+                            ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                            : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    {connectedMachine?.isCutting ? (
+                      <Flame className="w-4 h-4 animate-pulse" />
+                    ) : connectedMachine?.laserConnected ? (
+                      <Usb className="w-4 h-4" />
+                    ) : (
+                      <Laptop className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                        {connectedMachine ? 'Máquina Conectada' : 'Escolher Máquina'}
+                      </span>
+                      {relayConnected && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-[9px] font-mono font-bold text-emerald-300">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                          AO VIVO
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-bold text-white truncate">
+                      {connectedMachine
+                        ? connectedMachine.stationName
+                        : accountMachines.length > 0
+                          ? 'Toque para selecionar um computador'
+                          : 'Nenhum computador online nesta conta'}
+                    </div>
+                    {connectedMachine && (
+                      <div className="text-[11px] text-slate-400 truncate">
+                        {connectedMachine.projectName
+                          ? `Projeto: ${connectedMachine.projectName}`
+                          : `${connectedMachine.machineName} · ${connectedMachine.laserPowerWatts}W`}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[10px] font-bold text-cyan-300">
+                    {accountMachines.length > 1 ? `Trocar (${accountMachines.length})` : 'Máquinas'}
+                  </span>
+                  <ChevronDown
+                    className={`w-4 h-4 text-slate-400 transition-transform ${
+                      machinePickerOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </div>
+              </button>
+
+              {(machinePickerOpen || !connectedMachine) && (
+                <div className="border-t border-slate-800/90 p-2.5 space-y-2 bg-[#0b111e]">
+                  {accountMachines.length === 0 ? (
+                    <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 text-[11px] text-slate-400 leading-relaxed">
+                      Abra o <strong className="text-slate-200">Cut And Grave</strong> no computador com o{' '}
+                      <strong className="text-emerald-300">mesmo login ({user.email || 'sua conta'})</strong>. Assim que ele abrir, aparecerá aqui para você escolher e conectar!
+                    </div>
+                  ) : (
+                    accountMachines.map((m) => {
+                      const isSelected = connectedMachine?.stationId === m.stationId;
+                      return (
+                        <div
+                          key={m.stationId}
+                          className={`rounded-xl border p-2.5 flex items-center justify-between gap-2.5 transition-colors ${
+                            isSelected
+                              ? 'bg-emerald-950/35 border-emerald-500/60'
+                              : m.isCutting
+                                ? 'bg-orange-950/25 border-orange-500/45'
+                                : m.laserConnected
+                                  ? 'bg-slate-900/90 border-emerald-500/30'
+                                  : 'bg-slate-900/65 border-slate-800'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  m.isCutting
+                                    ? 'bg-orange-400 shadow-[0_0_8px_#fb923c] animate-pulse'
+                                    : m.laserConnected
+                                      ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                                      : m.isFresh
+                                        ? 'bg-cyan-400'
+                                        : 'bg-slate-600'
+                                }`}
+                              />
+                              <span className="text-xs font-bold text-white truncate">
+                                {m.stationName}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {m.isCutting && (
+                                <span className="px-1.5 py-0.5 rounded bg-orange-500/20 border border-orange-400/50 text-[9px] font-bold text-orange-200 uppercase">
+                                  {m.isPaused ? 'Pausado' : `Gravando ${Math.round(m.progressPct)}%`}
+                                </span>
+                              )}
+                              {m.laserConnected ? (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/45 text-[9px] font-bold text-emerald-200 uppercase">
+                                  Laser Conectada
+                                </span>
+                              ) : m.isFresh ? (
+                                <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-[9px] font-bold text-cyan-200 uppercase">
+                                  Online · Sem Laser
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[9px] font-bold text-slate-400 uppercase">
+                                  Offline
+                                </span>
+                              )}
+                              {m.cameraActive && (
+                                <span className="px-1.5 py-0.5 rounded bg-red-500/20 border border-red-500/45 text-[9px] font-bold text-red-200 uppercase">
+                                  Webcam
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-300 truncate">
+                              {m.projectName ? (
+                                <>
+                                  Projeto: <strong className="text-white">{m.projectName}</strong>
+                                </>
+                              ) : (
+                                `${m.machineName} · ${m.laserPowerWatts}W`
+                              )}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleSelectMachine(m.stationId)}
+                            className={`px-3 py-2 rounded-xl text-[11px] font-bold shrink-0 flex items-center gap-1 active:scale-95 ${
+                              isSelected
+                                ? 'bg-emerald-500 text-slate-950'
+                                : 'bg-slate-800 border border-slate-700 text-slate-100 hover:border-emerald-400/50'
+                            }`}
+                          >
+                            <Link2 className="w-3.5 h-3.5" />
+                            {isSelected ? 'Conectado' : 'Conectar'}
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
                 </div>
               )}
             </div>
@@ -1235,16 +1575,87 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                       </>
                     )}
                   </div>
+                ) : connectedMachine ? (
+                  <div className="p-4 space-y-3 rounded-2xl bg-[#0b111d] border border-slate-800/90">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                            connectedMachine.laserConnected
+                              ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                              : connectedMachine.isFresh
+                                ? 'bg-cyan-400'
+                                : 'bg-slate-600'
+                          }`}
+                        />
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300 truncate">
+                          {connectedMachine.laserConnected
+                            ? 'Laser Conectada · Pronta para Cortar'
+                            : connectedMachine.isFresh
+                              ? 'Computador Online · Laser USB Desconectada'
+                              : 'Estação Offline'}
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                        {formatTimeShort(connectedMachine.updatedAt)}
+                      </span>
+                    </div>
+
+                    <div className="rounded-xl bg-slate-950/85 border border-slate-800 p-3 space-y-1">
+                      <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                        Projeto Aberto em {connectedMachine.stationName}
+                      </div>
+                      <div className="font-display font-bold text-sm text-white truncate">
+                        {connectedMachine.projectName || 'Sem projeto carregado ainda'}
+                      </div>
+                      <div className="text-[11px] text-slate-400 flex items-center gap-1.5 flex-wrap">
+                        <span>{connectedMachine.materialName || 'MDF 3mm'}</span>
+                        <span>·</span>
+                        <span>{connectedMachine.machineName}</span>
+                        {primaryLiveFeed && primaryLiveFeed.simGcodeCompact && (
+                          <>
+                            <span>·</span>
+                            <span className="text-emerald-300 font-mono">
+                              {primaryLiveFeed.jobLineTotal ||
+                                primaryLiveFeed.simGcodeCompact.split(/\r?\n/).length}{' '}
+                              linhas G-Code
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {layoutMode === 'swipe' && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setHeroView('sim')}
+                          className="py-2 px-3 rounded-xl bg-slate-900 border border-slate-700 text-xs font-bold text-cyan-200 flex items-center justify-center gap-1.5 active:scale-95"
+                        >
+                          <Activity className="w-3.5 h-3.5" />
+                          Ver G-Code
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setHeroView('webcam')}
+                          className="py-2 px-3 rounded-xl bg-slate-900 border border-slate-700 text-xs font-bold text-emerald-200 flex items-center justify-center gap-1.5 active:scale-95"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          Webcam 1 FPS
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <div className="py-6 px-4 text-center space-y-2 rounded-2xl bg-[#0b111d] border border-slate-800/80">
                     <div className="w-10 h-10 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto">
-                      <Gauge className="w-5 h-5 text-slate-500" />
+                      <Radio className="w-5 h-5 text-slate-500" />
                     </div>
                     <div className="font-display font-bold text-sm text-slate-200">
-                      Aguardando próximo corte
+                      Nenhuma máquina conectada
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      Inicie um corte na máquina para acompanhar porcentagem, peça atual e tempo restante ao vivo.
+                      Abra o Cut And Grave no computador com o mesmo login e selecione a máquina acima para carregar o projeto e o corte ao vivo.
                     </p>
                   </div>
                 )
@@ -1344,6 +1755,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                     sessions={monitorSessions}
                     liveFeeds={liveFeeds}
                     stations={stations}
+                    lockedStationId={connectedMachine?.stationId}
                     onRequestRemoteCamera={handleRequestRemoteCamera}
                   />
                 </div>
@@ -1544,65 +1956,99 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
               </section>
             )}
 
-            {/* Stations List with Green LED & quick delete for offline stations */}
+            {/* All Machines Signed Into This Account — Pick Any PC to Connect */}
             <section className="space-y-2">
               <h2 className="text-[11px] font-bold uppercase tracking-wider text-slate-400 px-1">
-                Estações Conectadas ({stations.length})
+                Máquinas na sua conta ({accountMachines.length})
               </h2>
-              {stations.length === 0 ? (
+              {accountMachines.length === 0 ? (
                 <div className="rounded-2xl bg-[#111827] border border-slate-800 p-4 text-xs text-slate-400">
-                  Nenhuma estação registrada ainda. No computador ligado à laser, abra a aba{' '}
-                  <strong className="text-slate-200">Máquina</strong> e ative{' '}
-                  <strong className="text-emerald-300">Modo Estação Remota</strong>.
+                  Nenhum computador encontrado com o login <strong className="text-slate-200">{user.email}</strong>. Abra o Cut And Grave no computador da laser para aparecer aqui automaticamente.
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {stations.map((st) => {
-                    const online = st.connected && isStationFresh(st.updatedAt);
+                  {accountMachines.map((m) => {
+                    const isSelected = connectedMachine?.stationId === m.stationId;
                     return (
                       <div
-                        key={st.id}
-                        className="rounded-2xl bg-[#111827] border border-slate-800 p-3.5 flex items-center justify-between gap-3"
+                        key={m.stationId}
+                        className={`rounded-2xl bg-[#111827] border p-3.5 flex items-center justify-between gap-2.5 ${
+                          isSelected
+                            ? 'border-emerald-500/60 bg-emerald-950/20'
+                            : m.isCutting
+                              ? 'border-orange-500/45'
+                              : 'border-slate-800'
+                        }`}
                       >
-                        <div className="flex items-center gap-3 min-w-0">
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
                           <span
                             className={`w-3.5 h-3.5 rounded-full shrink-0 ${
-                              online
-                                ? st.machineStatus === 'Alarm'
-                                  ? 'bg-red-500 shadow-[0_0_12px_#ef4444]'
-                                  : st.machineStatus === 'Hold'
-                                    ? 'bg-amber-400 shadow-[0_0_12px_#fbbf24]'
-                                    : 'bg-emerald-400 shadow-[0_0_12px_#34d399]'
-                                : 'bg-slate-600'
+                              m.isCutting
+                                ? 'bg-orange-400 shadow-[0_0_12px_#fb923c] animate-pulse'
+                                : m.laserConnected
+                                  ? m.machineStatus === 'Alarm'
+                                    ? 'bg-red-500 shadow-[0_0_12px_#ef4444]'
+                                    : m.machineStatus === 'Hold'
+                                      ? 'bg-amber-400 shadow-[0_0_12px_#fbbf24]'
+                                      : 'bg-emerald-400 shadow-[0_0_12px_#34d399]'
+                                  : m.isFresh
+                                    ? 'bg-cyan-400 shadow-[0_0_8px_#22d3ee]'
+                                    : 'bg-slate-600'
                             }`}
                           />
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <div className="font-semibold text-xs text-slate-100 truncate">
-                              {st.stationName}
+                              {m.stationName}
                             </div>
-                            <div className="text-[11px] text-slate-400 truncate">
-                              {st.machineName} · {st.laserPowerWatts}W
+                            <div className="text-[11px] text-slate-300 truncate">
+                              {m.projectName || `${m.machineName} · ${m.laserPowerWatts}W`}
+                            </div>
+                            <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                              {m.isCutting ? (
+                                <span className="text-[10px] font-mono font-bold text-orange-300">
+                                  {m.isPaused ? 'Pausado' : `Gravando ${Math.round(m.progressPct)}%`}
+                                </span>
+                              ) : m.laserConnected ? (
+                                <span className="text-[10px] font-mono font-bold text-emerald-400">
+                                  Laser Conectada ({m.machineStatus})
+                                </span>
+                              ) : m.isFresh ? (
+                                <span className="text-[10px] font-mono text-cyan-300">
+                                  Online · Sem laser USB
+                                </span>
+                              ) : (
+                                <span className="text-[10px] font-mono text-slate-500">
+                                  Offline · {formatTimeShort(m.updatedAt)}
+                                </span>
+                              )}
+                              {m.cameraActive && (
+                                <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-red-500/20 text-red-300">
+                                  CAM
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <div className="text-right">
-                            <div
-                              className={`text-[11px] font-mono font-bold ${
-                                online ? 'text-emerald-400' : 'text-slate-500'
-                              }`}
-                            >
-                              {online ? st.machineStatus : 'Offline'}
-                            </div>
-                            <div className="text-[10px] text-slate-500 font-mono">
-                              {formatTimeShort(st.updatedAt)}
-                            </div>
-                          </div>
-                          {!online && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleSelectMachine(m.stationId);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold active:scale-95 ${
+                              isSelected
+                                ? 'bg-emerald-500 text-slate-950'
+                                : 'bg-slate-800 border border-slate-700 text-slate-200'
+                            }`}
+                          >
+                            {isSelected ? 'Conectado' : 'Conectar'}
+                          </button>
+                          {!m.isFresh && (
                             <button
                               type="button"
-                              disabled={cmdBusyId === st.id}
-                              onClick={() => void handleDeleteStationFromMobile(st.id)}
+                              disabled={cmdBusyId === m.stationId}
+                              onClick={() => void handleDeleteStationFromMobile(m.stationId)}
                               className="p-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-400 hover:text-red-300 hover:border-red-500/40 active:scale-95 disabled:opacity-40"
                               title="Excluir estação offline"
                             >

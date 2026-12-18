@@ -312,6 +312,12 @@ import {
   ShortcutActionId,
   ShortcutMap,
 } from './engine/shortcuts';
+import {
+  buildClipboardPayload,
+  CadClipboardPayload,
+  materializeClipboardPaste,
+  multiplyPanelsForBatch,
+} from './engine/batchClipboardEngine';
 
 const MACHINE_SETUP_STORAGE_KEY = 'cutandgrave_machine_setup_confirmed_v1';
 const HOST_STATION_STORAGE_KEY = 'cutandgrave_host_station_enabled_v1';
@@ -610,6 +616,20 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   activeCutSessionRef.current = activeCutSession;
 
   const [completedSheetIndices, setCompletedSheetIndices] = useState<number[]>([]);
+
+  // Cross-Sheet Clipboard (Ctrl+C / Ctrl+X / Ctrl+V) & Machine Batch Repeat Queue (1x..50x)
+  const [cadClipboard, setCadClipboard] = useState<CadClipboardPayload | null>(null);
+  const [requestedBatchCopies, setRequestedBatchCopies] = useState<number>(1);
+  const [batchCutState, setBatchCutState] = useState<{
+    totalCopies: number;
+    completedCopies: number;
+    awaitingNextCopy: boolean;
+    sheetIndex: number;
+    lines: string[];
+    projectName: string;
+  } | null>(null);
+  const batchCutStateRef = useRef(batchCutState);
+  batchCutStateRef.current = batchCutState;
 
   // Modular Workspace & Dual-Monitor Layout State
   const [sidebarWidthPx, setSidebarWidthPx] = useState<number>(() => {
@@ -988,19 +1008,62 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           prev.includes(doneSheetIdx) ? prev : [...prev, doneSheetIdx]
         );
         playJobCompletedSound();
-        void sendCutPushNotification({
-          title: 'Corte Finalizado · Cut And Grave',
-          body: `"${doneProject}" (Chapa ${doneSheetIdx + 1}) concluído com segurança em ${doneMachine}!`,
-          tag: eventId,
-        });
-        void triggerServerWebPush({
-          title: 'Corte Finalizado · Cut And Grave',
-          body: `"${doneProject}" (Chapa ${doneSheetIdx + 1}) concluído com segurança em ${doneMachine}!`,
-          tag: eventId,
-          url: '/?mode=iphone',
-          type: 'completed',
-        });
-        notify(`Corte finalizado com segurança! (Chapa ${doneSheetIdx + 1})`);
+
+        const activeBatch = batchCutStateRef.current;
+        if (activeBatch && activeBatch.totalCopies > 1) {
+          const nextCompleted = activeBatch.completedCopies + 1;
+          if (nextCompleted < activeBatch.totalCopies) {
+            setBatchCutState({
+              ...activeBatch,
+              completedCopies: nextCompleted,
+              awaitingNextCopy: true,
+            });
+            const bodyMsg = `Cópia ${nextCompleted} de ${activeBatch.totalCopies} de "${doneProject}" concluída! Troque a chapa na mesa e inicie a Cópia ${nextCompleted + 1}.`;
+            void sendCutPushNotification({
+              title: `Lote ${nextCompleted}/${activeBatch.totalCopies} · Troque a Chapa`,
+              body: bodyMsg,
+              tag: eventId,
+            });
+            void triggerServerWebPush({
+              title: `Lote ${nextCompleted}/${activeBatch.totalCopies} · Troque a Chapa`,
+              body: bodyMsg,
+              tag: eventId,
+              url: '/?mode=iphone',
+              type: 'completed',
+            });
+            notify(bodyMsg);
+          } else {
+            setBatchCutState(null);
+            const bodyMsg = `Lote finalizado! Todas as ${activeBatch.totalCopies} cópias de "${doneProject}" (Chapa ${doneSheetIdx + 1}) foram concluídas em ${doneMachine}!`;
+            void sendCutPushNotification({
+              title: 'Lote Concluído · Cut And Grave',
+              body: bodyMsg,
+              tag: eventId,
+            });
+            void triggerServerWebPush({
+              title: 'Lote Concluído · Cut And Grave',
+              body: bodyMsg,
+              tag: eventId,
+              url: '/?mode=iphone',
+              type: 'completed',
+            });
+            notify(bodyMsg);
+          }
+        } else {
+          void sendCutPushNotification({
+            title: 'Corte Finalizado · Cut And Grave',
+            body: `"${doneProject}" (Chapa ${doneSheetIdx + 1}) concluído com segurança em ${doneMachine}!`,
+            tag: eventId,
+          });
+          void triggerServerWebPush({
+            title: 'Corte Finalizado · Cut And Grave',
+            body: `"${doneProject}" (Chapa ${doneSheetIdx + 1}) concluído com segurança em ${doneMachine}!`,
+            tag: eventId,
+            url: '/?mode=iphone',
+            type: 'completed',
+          });
+          notify(`Corte finalizado com segurança! (Chapa ${doneSheetIdx + 1})`);
+        }
         setActiveCutSession(null);
         window.setTimeout(() => {
           void pushHostLiveFeedRef.current({ forceGcode: true, forceFirestore: true });
@@ -1026,6 +1089,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           url: '/?mode=iphone',
           type: 'alarm',
         });
+        if (batchCutStateRef.current) {
+          setBatchCutState((prev) => (prev ? { ...prev, awaitingNextCopy: true } : null));
+        }
         setActiveCutSession(null);
         window.setTimeout(() => {
           void pushHostLiveFeedRef.current({ forceGcode: true, forceFirestore: true });
@@ -1068,12 +1134,40 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         notifiedCompletionIdsRef.current.add(key);
         if (job.status === 'completed') {
           playJobCompletedSound();
-          void sendCutPushNotification({
-            title: 'Corte Remoto Finalizado · Cut And Grave',
-            body: `"${job.projectName}" concluído na estação ${job.targetStationName}!`,
-            tag: key,
-          });
-          notify(`Corte finalizado em "${job.targetStationName}": ${job.projectName}!`);
+          const activeBatch = batchCutStateRef.current;
+          if (activeBatch && activeBatch.totalCopies > 1 && job.targetStationId === activeRemoteStationId) {
+            const nextCompleted = activeBatch.completedCopies + 1;
+            if (nextCompleted < activeBatch.totalCopies) {
+              setBatchCutState({
+                ...activeBatch,
+                completedCopies: nextCompleted,
+                awaitingNextCopy: true,
+              });
+              const msg = `Cópia ${nextCompleted}/${activeBatch.totalCopies} concluída em "${job.targetStationName}"! Troque a chapa e inicie a Cópia ${nextCompleted + 1}.`;
+              void sendCutPushNotification({
+                title: `Lote Remoto ${nextCompleted}/${activeBatch.totalCopies}`,
+                body: msg,
+                tag: key,
+              });
+              notify(msg);
+            } else {
+              setBatchCutState(null);
+              const msg = `Lote remoto concluído (${activeBatch.totalCopies} cópias) em "${job.targetStationName}"!`;
+              void sendCutPushNotification({
+                title: 'Lote Remoto Concluído · Cut And Grave',
+                body: msg,
+                tag: key,
+              });
+              notify(msg);
+            }
+          } else {
+            void sendCutPushNotification({
+              title: 'Corte Remoto Finalizado · Cut And Grave',
+              body: `"${job.projectName}" concluído na estação ${job.targetStationName}!`,
+              tag: key,
+            });
+            notify(`Corte finalizado em "${job.targetStationName}": ${job.projectName}!`);
+          }
         } else {
           playJobAlarmSound();
           void sendCutPushNotification({
@@ -1833,6 +1927,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         ).catch(() => {});
       }
       setActiveCutSession(null);
+      setBatchCutState(null);
       notify(`Corte cancelado em "${remoteLabel}" e removido da fila.`);
       return;
     }
@@ -1843,6 +1938,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       void deleteRemoteCutJob(activeRemote.id).catch(() => {});
     }
     setActiveCutSession(null);
+    setBatchCutState(null);
     await grblController.cancelJob('Corte cancelado pelo operador');
     if (user && (hostStationEnabled || machineState.connected)) {
       void upsertRemoteStation({
@@ -1870,6 +1966,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleMachineEmergencyStop = async () => {
+    setBatchCutState(null);
     if (isControllingRemote && activeRemoteStationId) {
       sendRemoteMachineAction({ type: 'emergency_stop' });
       const activeJob = findActiveRemoteJobForTarget();
@@ -3842,7 +3939,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     }
   };
 
-  const handleRequestStartCut = (linesToRun: string[]) => {
+  const handleRequestStartCut = (
+    linesToRun: string[],
+    opts?: { batchCopies?: number; resumeBatch?: boolean }
+  ) => {
     if (!preCutGate.canCut) {
       const firstBlocker = preCutGate.blockers[0];
       if (firstBlocker?.issueId) focusValidationIssueOnCanvas(firstBlocker.issueId);
@@ -3852,17 +3952,43 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       );
       return;
     }
+    const existingBatch = batchCutStateRef.current;
+    const totalCopies = opts?.resumeBatch && existingBatch
+      ? existingBatch.totalCopies
+      : Math.max(1, Math.min(50, Math.round(opts?.batchCopies ?? requestedBatchCopies)));
+    const completedBefore = opts?.resumeBatch && existingBatch ? existingBatch.completedCopies : 0;
+    const copyNumber = completedBefore + 1;
+    const copyLabelSuffix = totalCopies > 1 ? ` [Lote ${copyNumber}/${totalCopies}]` : '';
+    const batchTargetSheet = opts?.resumeBatch && existingBatch ? existingBatch.sheetIndex : activeSheetIndex;
+    const batchProjectName = opts?.resumeBatch && existingBatch ? existingBatch.projectName : projectName;
+
+    const activateBatchIfNeeded = () => {
+      if (totalCopies > 1) {
+        setBatchCutState({
+          totalCopies,
+          completedCopies: completedBefore,
+          awaitingNextCopy: false,
+          sheetIndex: batchTargetSheet,
+          lines: linesToRun,
+          projectName: batchProjectName,
+        });
+      } else {
+        setBatchCutState(null);
+      }
+    };
+
     if (isControllingRemote && activeRemoteStation) {
       if (!user) {
         setAccountOpen(true);
         notify('Faça login para enviar o corte à máquina remota.');
         return;
       }
+      activateBatchIfNeeded();
       void dispatchRemoteCutJob({
         targetStationId: activeRemoteStation.id,
         targetStationName: activeRemoteStation.stationName,
         senderInstanceLabel: instanceLabel,
-        projectName,
+        projectName: `${batchProjectName}${copyLabelSuffix}`,
         materialName: material.name,
         machineName: activeRemoteStation.machineName || machine.name,
         gcodeLines: linesToRun,
@@ -3883,7 +4009,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       void logUserActivity({
         category: 'machine',
         action: 'machine.remote_dispatch',
-        summary: `Corte remoto iniciado em "${activeRemoteStation.stationName}" · ${linesToRun.length} linhas`,
+        summary: `Corte remoto iniciado em "${activeRemoteStation.stationName}"${copyLabelSuffix} · ${linesToRun.length} linhas`,
         instanceId,
       });
       return;
@@ -3892,6 +4018,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       handleOpenMachineSetupModal(true);
       return;
     }
+    activateBatchIfNeeded();
     const lockedProgram =
       linesToRun === gcodeProgram.lines
         ? gcodeProgram
@@ -3901,18 +4028,21 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           );
     const runDirect = () => {
       setActiveCutSession({
-        sheetIndex: activeSheetIndex,
+        sheetIndex: batchTargetSheet,
         sheetCount,
         program: lockedProgram,
         startedAtMs: Date.now(),
         estimatedSeconds: lockedProgram.estimatedSeconds || costMetrics.estimatedSeconds || 60,
-        projectName,
+        projectName: `${batchProjectName}${copyLabelSuffix}`,
         materialName: material.name,
         machineName: machine.name,
       });
       void grblController.startJob(linesToRun, { machine, startFrom }).then((res) => {
         if (!res.ok && res.error) {
           setActiveCutSession(null);
+          if (totalCopies > 1) {
+            setBatchCutState((prev) => (prev ? { ...prev, awaitingNextCopy: true } : null));
+          }
           notify(res.error);
         }
       });
@@ -3923,7 +4053,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         targetStationId: instanceId,
         targetStationName: instanceLabel,
         senderInstanceLabel: `${instanceLabel} (Local)`,
-        projectName,
+        projectName: `${batchProjectName}${copyLabelSuffix}`,
         materialName: material.name,
         machineName: machine.name,
         gcodeLines: linesToRun,
@@ -3937,7 +4067,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     void logUserActivity({
       category: 'machine',
       action: 'machine.start_cut',
-      summary: `Corte iniciado em ${machine.name} (${machine.laserPowerWatts}W) · ${linesToRun.length} linhas`,
+      summary: `Corte iniciado em ${machine.name} (${machine.laserPowerWatts}W)${copyLabelSuffix} · ${linesToRun.length} linhas`,
       instanceId,
     });
   };
@@ -4403,29 +4533,261 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     notify('Alteração refeita.');
   };
 
+  const handleStartNextBatchCopy = () => {
+    const batch = batchCutStateRef.current;
+    if (!batch || !batch.awaitingNextCopy) return;
+    handleRequestStartCut(batch.lines, { resumeBatch: true });
+  };
+
+  const handleCancelBatchQueue = () => {
+    setBatchCutState(null);
+    notify('Fila de corte em lote encerrada.');
+  };
+
+  const handleCopySelected = () => {
+    const payload = buildClipboardPayload({
+      mode: 'copy',
+      sourceSheetIndex: activeSheetIndex,
+      allPanels: panels,
+      allTexts: textElements,
+      allArtworks: artworkElements,
+      selectedPanelIds: activeSelectedIds,
+      selectedTextId,
+      selectedArtworkId,
+    });
+    if (!payload) {
+      notify('Selecione uma ou mais peças, textos ou artes para copiar (Ctrl+C).');
+      return;
+    }
+    setCadClipboard(payload);
+    const totalCount = payload.panels.length + (payload.panels.length === 0 ? payload.texts.length + payload.artworks.length : 0);
+    notify(
+      `${totalCount} item(ns) copiado(s)! Use Ctrl+V (ou "Colar") nesta ou em outra chapa.`
+    );
+  };
+
+  const handleCutSelected = () => {
+    const payload = buildClipboardPayload({
+      mode: 'cut',
+      sourceSheetIndex: activeSheetIndex,
+      allPanels: panels,
+      allTexts: textElements,
+      allArtworks: artworkElements,
+      selectedPanelIds: activeSelectedIds,
+      selectedTextId,
+      selectedArtworkId,
+    });
+    if (!payload) {
+      notify('Selecione uma ou mais peças, textos ou artes para recortar (Ctrl+X).');
+      return;
+    }
+    pushHistory();
+    if (payload.panels.length > 0) {
+      const cutPanelIds = new Set(payload.panels.map((p) => p.id));
+      const cutTextIds = new Set(payload.texts.map((t) => t.id));
+      const cutArtIds = new Set(payload.artworks.map((a) => a.id));
+      setPanels((prev) => prev.filter((p) => !cutPanelIds.has(p.id)));
+      if (cutTextIds.size > 0) setTextElements((prev) => prev.filter((t) => !cutTextIds.has(t.id)));
+      if (cutArtIds.size > 0) setArtworkElements((prev) => prev.filter((a) => !cutArtIds.has(a.id)));
+      setSelectedPanelId(null);
+      setSelectedPanelIds([]);
+    } else if (payload.texts.length > 0) {
+      const cutTextIds = new Set(payload.texts.map((t) => t.id));
+      setTextElements((prev) => prev.filter((t) => !cutTextIds.has(t.id)));
+      setSelectedTextId(null);
+    } else if (payload.artworks.length > 0) {
+      const cutArtIds = new Set(payload.artworks.map((a) => a.id));
+      setArtworkElements((prev) => prev.filter((a) => !cutArtIds.has(a.id)));
+      setSelectedArtworkId(null);
+    }
+    setCadClipboard(payload);
+    const totalCount = payload.panels.length + (payload.panels.length === 0 ? payload.texts.length + payload.artworks.length : 0);
+    notify(
+      `${totalCount} item(ns) recortado(s)! Selecione a chapa de destino e pressione Ctrl+V (ou clique em "Colar aqui").`
+    );
+  };
+
+  const handlePasteClipboard = () => {
+    if (!cadClipboard) {
+      notify('Área de transferência vazia — selecione uma peça e pressione Ctrl+C ou Ctrl+X primeiro.');
+      return;
+    }
+    const { newPanels, newTexts, newArtworks, nextPasteCount } = materializeClipboardPaste({
+      clipboard: cadClipboard,
+      targetSheetIndex: activeSheetIndex,
+      sheetConfig,
+    });
+    if (newPanels.length === 0 && newTexts.length === 0 && newArtworks.length === 0) return;
+
+    pushHistory();
+    if (newPanels.length > 0) {
+      setPanels((prev) => [...prev, ...newPanels]);
+      setSelectedPanelId(newPanels[0].id);
+      setSelectedPanelIds(newPanels.map((p) => p.id));
+      setSelectedTextId(null);
+      setSelectedArtworkId(null);
+    }
+    if (newTexts.length > 0) {
+      setTextElements((prev) => [...prev, ...newTexts]);
+      if (newPanels.length === 0) {
+        setSelectedTextId(newTexts[0].id);
+        setSelectedPanelId(null);
+        setSelectedPanelIds([]);
+      }
+    }
+    if (newArtworks.length > 0) {
+      setArtworkElements((prev) => [...prev, ...newArtworks]);
+      if (newPanels.length === 0) {
+        setSelectedArtworkId(newArtworks[0].id);
+        setSelectedPanelId(null);
+        setSelectedPanelIds([]);
+      }
+    }
+
+    // After first paste of a 'cut' operation, promote clipboard to 'copy' mode so additional Ctrl+V pastes cleanly!
+    setCadClipboard((prev) =>
+      prev
+        ? {
+            ...prev,
+            mode: 'copy',
+            sourceSheetIndex: prev.mode === 'cut' ? activeSheetIndex : prev.sourceSheetIndex,
+            pasteCount: prev.mode === 'cut' ? 1 : nextPasteCount,
+          }
+        : null
+    );
+    const pastedCount = newPanels.length || newTexts.length || newArtworks.length;
+    notify(`${pastedCount} item(ns) colado(s) na Chapa ${activeSheetIndex + 1} (Ctrl+Z para desfazer).`);
+  };
+
+  const handleSelectAllOnActiveSheet = () => {
+    const sheetPanelIds = panels
+      .filter((p) => !p.hidden && (p.sheetIndex ?? 0) === activeSheetIndex)
+      .map((p) => p.id);
+    if (sheetPanelIds.length === 0) {
+      notify(`Nenhuma peça visível na Chapa ${activeSheetIndex + 1}.`);
+      return;
+    }
+    setSelectedPanelIds(sheetPanelIds);
+    setSelectedPanelId(sheetPanelIds[0]);
+    setSelectedTextId(null);
+    setSelectedArtworkId(null);
+    notify(`${sheetPanelIds.length} peça(s) selecionada(s) na Chapa ${activeSheetIndex + 1}.`);
+  };
+
+  const handleSendSelectedToSheet = (targetSheetIdx: number, mode: 'move' | 'copy') => {
+    const payload = buildClipboardPayload({
+      mode: mode === 'move' ? 'cut' : 'copy',
+      sourceSheetIndex: activeSheetIndex,
+      allPanels: panels,
+      allTexts: textElements,
+      allArtworks: artworkElements,
+      selectedPanelIds: activeSelectedIds,
+      selectedTextId,
+      selectedArtworkId,
+    });
+    if (!payload) {
+      notify('Selecione uma ou mais peças para enviar para outra chapa.');
+      return;
+    }
+    if (targetSheetIdx >= sheetCount) {
+      setMinSheetCount(targetSheetIdx + 1);
+    }
+    pushHistory();
+    const { newPanels, newTexts, newArtworks } = materializeClipboardPaste({
+      clipboard: payload,
+      targetSheetIndex: targetSheetIdx,
+      sheetConfig,
+    });
+
+    if (mode === 'move') {
+      const movedPanelIds = new Set(payload.panels.map((p) => p.id));
+      const movedTextIds = new Set(payload.texts.map((t) => t.id));
+      const movedArtIds = new Set(payload.artworks.map((a) => a.id));
+      setPanels((prev) => [...prev.filter((p) => !movedPanelIds.has(p.id)), ...newPanels]);
+      setTextElements((prev) => [...prev.filter((t) => !movedTextIds.has(t.id)), ...newTexts]);
+      setArtworkElements((prev) => [...prev.filter((a) => !movedArtIds.has(a.id)), ...newArtworks]);
+    } else {
+      setPanels((prev) => [...prev, ...newPanels]);
+      if (newTexts.length > 0) setTextElements((prev) => [...prev, ...newTexts]);
+      if (newArtworks.length > 0) setArtworkElements((prev) => [...prev, ...newArtworks]);
+    }
+
+    setActiveSheetIndex(targetSheetIdx);
+    if (newPanels.length > 0) {
+      setSelectedPanelId(newPanels[0].id);
+      setSelectedPanelIds(newPanels.map((p) => p.id));
+    } else if (newTexts.length > 0) {
+      setSelectedTextId(newTexts[0].id);
+    } else if (newArtworks.length > 0) {
+      setSelectedArtworkId(newArtworks[0].id);
+    }
+    const count = newPanels.length || newTexts.length || newArtworks.length;
+    notify(
+      `${count} item(ns) ${mode === 'move' ? 'movido(s)' : 'copiado(s)'} para a Chapa ${targetSheetIdx + 1}.`
+    );
+  };
+
+  const handleMultiplyBatch = (copiesCount: number, scope: 'all-project' | 'active-sheet') => {
+    const safeCopies = Math.max(2, Math.min(50, Math.round(copiesCount)));
+    const result = multiplyPanelsForBatch({
+      sourcePanels: panels,
+      sourceTexts: textElements,
+      sourceArtworks: artworkElements,
+      copiesCount: safeCopies,
+      scope,
+      activeSheetIndex,
+      sheetConfig,
+    });
+    if (result.addedCopies === 0) {
+      notify('Nenhuma peça disponível para multiplicar em lote.');
+      return;
+    }
+    pushHistory();
+    setPanels(result.panels);
+    setTextElements(result.texts);
+    setArtworkElements(result.artworks);
+    setMinSheetCount((prev) => Math.max(prev, result.sheetCount));
+    setSelectedPanelId(null);
+    setSelectedPanelIds([]);
+    notify(
+      `Lote ×${safeCopies} gerado: ${result.panels.length} peça(s) organizadas em ${result.sheetCount} chapa(s) (${result.utilizationPct}% aproveitamento). Pressione Ctrl+Z para desfazer.`
+    );
+  };
+
   const handleDuplicateSelected = () => {
     if (selectedTextId) {
       handleDuplicateText(selectedTextId);
       notify('Texto duplicado na chapa.');
       return;
     }
-    if (selectedPanelId) {
-      const src = panels.find((p) => p.id === selectedPanelId);
-      if (!src) return;
+    if (activeSelectedIds.length > 0) {
+      const payload = buildClipboardPayload({
+        mode: 'copy',
+        sourceSheetIndex: activeSheetIndex,
+        allPanels: panels,
+        allTexts: textElements,
+        allArtworks: artworkElements,
+        selectedPanelIds: activeSelectedIds,
+        selectedTextId: null,
+        selectedArtworkId: null,
+      });
+      if (!payload) return;
+      const { newPanels, newTexts, newArtworks } = materializeClipboardPaste({
+        clipboard: payload,
+        targetSheetIndex: activeSheetIndex,
+        sheetConfig,
+      });
       pushHistory();
-      const copyId = `${src.id}-copy-${Date.now().toString(36).slice(-4)}`;
-      const clone: CadPanel = {
-        ...src,
-        id: copyId,
-        label: `${src.label} (Cópia)`,
-        nestedX: Number((src.nestedX + 12).toFixed(1)),
-        nestedY: Number((src.nestedY + 12).toFixed(1)),
-        paths: src.paths.map((pt, idx) => ({ ...pt, id: `${copyId}-p${idx}` })),
-        transform3D: undefined,
-      };
-      setPanels((prev) => [...prev, clone]);
-      setSelectedPanelId(copyId);
-      notify(`Peça "${src.label}" duplicada na chapa.`);
+      setPanels((prev) => [...prev, ...newPanels]);
+      if (newTexts.length > 0) setTextElements((prev) => [...prev, ...newTexts]);
+      if (newArtworks.length > 0) setArtworkElements((prev) => [...prev, ...newArtworks]);
+      setSelectedPanelId(newPanels[0]?.id ?? null);
+      setSelectedPanelIds(newPanels.map((p) => p.id));
+      notify(
+        newPanels.length === 1
+          ? `Peça "${payload.panels[0].label}" duplicada na chapa.`
+          : `${newPanels.length} peças duplicadas na chapa.`
+      );
       return;
     }
     notify('Selecione uma peça ou texto no Canvas 2D para duplicar.');
@@ -4442,15 +4804,21 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       notify('Arte removida.');
       return;
     }
-    if (selectedPanelId) {
-      if (panels.length <= 1) {
-        notify('Não é possível remover a última peça do projeto.');
+    if (activeSelectedIds.length > 0) {
+      const removeSet = new Set(activeSelectedIds);
+      if (panels.length - removeSet.size < 1 && (!cadClipboard || cadClipboard.panels.length === 0)) {
+        notify('Não é possível remover a última peça do projeto (use Recortar Ctrl+X para mover para outra chapa).');
         return;
       }
       pushHistory();
-      setPanels((prev) => prev.filter((p) => p.id !== selectedPanelId));
+      setPanels((prev) => prev.filter((p) => !removeSet.has(p.id)));
       setSelectedPanelId(null);
-      notify('Peça removida (pressione Ctrl+Z para desfazer).');
+      setSelectedPanelIds([]);
+      notify(
+        removeSet.size === 1
+          ? 'Peça removida (pressione Ctrl+Z para desfazer).'
+          : `${removeSet.size} peças removidas (pressione Ctrl+Z para desfazer).`
+      );
       return;
     }
     notify('Selecione um elemento para excluir.');
@@ -4468,6 +4836,18 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         break;
       case 'redo':
         handleRedo();
+        break;
+      case 'copySelected':
+        handleCopySelected();
+        break;
+      case 'cutSelected':
+        handleCutSelected();
+        break;
+      case 'pasteClipboard':
+        handlePasteClipboard();
+        break;
+      case 'selectAllSheet':
+        handleSelectAllOnActiveSheet();
         break;
       case 'duplicate':
         handleDuplicateSelected();
@@ -5436,6 +5816,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   // ============================================================================
   const liveFeedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastPublishedLiveGcodeSigRef = useRef<string>('');
+  const [remoteRelayViewerCount, setRemoteRelayViewerCount] = useState<number>(0);
+  const remoteRelayViewerCountRef = useRef<number>(0);
   const liveFeedStateRef = useRef({
     instanceLabel,
     webcamActive,
@@ -5463,7 +5845,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     cameraDeviceId: cameraOverlay.deviceId,
   };
 
-  const captureCompactWebcamFrame = (highResForRelay = false): string | undefined => {
+  const captureCompactWebcamFrame = (): string | undefined => {
     const vid = webcamVideoRef.current;
     if (!vid || !liveFeedStateRef.current.webcamActive || vid.readyState < 2 || vid.videoWidth <= 0) {
       return undefined;
@@ -5471,7 +5853,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (!liveFeedCanvasRef.current) {
       liveFeedCanvasRef.current = document.createElement('canvas');
     }
-    const maxW = highResForRelay ? 720 : 440;
+    // Crisp 640px JPEG (~30-65 KB) ideal for 1 FPS mobile monitoring with minimal bandwidth & ZERO Firestore writes
+    const maxW = 640;
     const scale = Math.min(1, maxW / vid.videoWidth);
     const w = Math.max(160, Math.round(vid.videoWidth * scale));
     const h = Math.max(90, Math.round(vid.videoHeight * scale));
@@ -5483,16 +5866,37 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     const ctx = c.getContext('2d');
     if (!ctx) return undefined;
     ctx.drawImage(vid, 0, 0, w, h);
-    if (highResForRelay) {
-      const jpg = c.toDataURL('image/jpeg', 0.68);
-      return jpg.length <= 480000 ? jpg : c.toDataURL('image/jpeg', 0.45);
+    const jpg = c.toDataURL('image/jpeg', 0.58);
+    return jpg.length <= 160000 ? jpg : c.toDataURL('image/jpeg', 0.4);
+  };
+
+  const resolveActiveGcodeLineText = (
+    lines: string[],
+    rawActiveIndex: number,
+    activeText: string,
+    execLineCurrent: number
+  ): string => {
+    const trimmed = (activeText || '').trim();
+    if (trimmed) return trimmed;
+    if (rawActiveIndex >= 0 && rawActiveIndex < lines.length) {
+      const clean = lines[rawActiveIndex].split(';')[0].trim();
+      if (clean) return clean;
     }
-    const jpg = c.toDataURL('image/jpeg', 0.5);
-    return jpg.length <= 132000 ? jpg : c.toDataURL('image/jpeg', 0.34);
+    if (execLineCurrent > 0 && lines.length > 0) {
+      let seen = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const clean = lines[i].split(';')[0].replace(/\(.*?\)/g, '').trim();
+        if (!clean) continue;
+        seen += 1;
+        if (seen >= execLineCurrent) return clean;
+      }
+    }
+    return '';
   };
 
   const pushHostLiveFeedNow = async (opts?: {
     forceGcode?: boolean;
+    forceFrame?: boolean;
     clearCameraCommand?: boolean;
     forceFirestore?: boolean;
   }) => {
@@ -5534,13 +5938,26 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         ? Math.min(100, Math.round((s.machineState.jobLineCurrent / s.machineState.jobLineTotal) * 100))
         : 0;
 
-    // 1) PRIMARY: Push high-capacity real-time stream (full 1.1MB G-Code + 720p webcam + 1Hz progress) to Express SSE Relay (ZERO Firestore cost!)
+    const activeLineText = isCutting
+      ? resolveActiveGcodeLineText(
+          sourceLines,
+          s.machineState.activeLineIndex,
+          s.machineState.activeLineText,
+          s.machineState.jobLineCurrent
+        )
+      : '';
+
+    // 1) PRIMARY: Push real-time stream (full 1.1MB G-Code + exact active line + on-demand 1 FPS webcam) to Express SSE Relay (0 KB in Firestore!)
     let relayGcode: string | undefined;
     if (opts?.forceGcode || gcodeSig !== lastPublishedRelayGcodeSigRef.current) {
       relayGcode = compactGcodeForLiveFeed(sourceLines, freshMeta, MAX_RELAY_GCODE_CHARS);
       lastPublishedRelayGcodeSigRef.current = gcodeSig;
     }
-    const relayFrame = s.webcamActive ? captureCompactWebcamFrame(true) : undefined;
+
+    // Viewer-Aware Optimization: ONLY capture & upload webcam frames when >=1 remote device is watching (or explicitly requested)!
+    const shouldCaptureFrame =
+      s.webcamActive && (remoteRelayViewerCountRef.current > 0 || Boolean(opts?.forceFrame));
+    const relayFrame = shouldCaptureFrame ? captureCompactWebcamFrame() : undefined;
 
     const basePayload = {
       stationId: instanceId,
@@ -5558,6 +5975,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       jobPaused: s.machineState.jobPaused,
       jobLineCurrent: s.machineState.jobLineCurrent,
       jobLineTotal: s.machineState.jobLineTotal,
+      activeLineIndex: isCutting ? s.machineState.activeLineIndex : -1,
+      activeLineText,
       progressPct,
       projectName: liveProject || 'Projeto Laser',
       materialName: liveMaterial || 'MDF 3mm',
@@ -5568,29 +5987,34 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
     void pushStationLiveRelay({
       ...basePayload,
-      frameDataUrl: s.webcamActive ? relayFrame : null,
+      frameDataUrl: !s.webcamActive ? null : relayFrame,
       simGcodeCompact: relayGcode,
+    }).then((res) => {
+      if (typeof res.remoteViewerCount === 'number' && res.remoteViewerCount !== remoteRelayViewerCountRef.current) {
+        remoteRelayViewerCountRef.current = res.remoteViewerCount;
+        setRemoteRelayViewerCount(res.remoteViewerCount);
+      }
     });
 
-    // 2) SECONDARY CHECKPOINT: Only write to Firestore on explicit state transitions or every 15s max (cuts Firestore reads/writes by >95%!)
-    const nowMs = Date.now();
-    const shouldWriteFirestore =
-      Boolean(opts?.forceFirestore || opts?.clearCameraCommand) ||
-      nowMs - lastFirestoreLivePushAtRef.current >= 15_000;
+    // 2) SECONDARY METADATA CHECKPOINT: Write ONLY lightweight state metadata (<1 KB, NEVER webcam images!) on explicit state transitions
+    const shouldWriteFirestore = Boolean(opts?.forceFirestore || opts?.clearCameraCommand);
     if (!shouldWriteFirestore) return;
-    lastFirestoreLivePushAtRef.current = nowMs;
+    lastFirestoreLivePushAtRef.current = Date.now();
 
+    // Only write compact G-Code to Firestore on project/sheet change if host station is active (never write JPEG frames to Firestore!)
     let simGcodeCompact: string | undefined;
-    if (opts?.forceGcode || gcodeSig !== lastPublishedLiveGcodeSigRef.current) {
+    if (
+      (hostStationEnabled || s.machineState.connected) &&
+      (opts?.forceGcode || gcodeSig !== lastPublishedLiveGcodeSigRef.current)
+    ) {
       simGcodeCompact = compactGcodeForLiveFeed(sourceLines, freshMeta);
       lastPublishedLiveGcodeSigRef.current = gcodeSig;
     }
-    const firestoreFrame = s.webcamActive ? captureCompactWebcamFrame(false) : undefined;
 
     try {
       await upsertRemoteLiveFeed({
         ...basePayload,
-        frameDataUrl: s.webcamActive ? firestoreFrame : undefined,
+        frameDataUrl: null, // ZERO webcam image bytes stored in Firestore!
         simGcodeCompact,
       });
     } catch {
@@ -5613,57 +6037,87 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     return () => unsub();
   }, [user, subscribedLiveFeedStationId, instanceId]);
 
-  // Subscribe to Express High-Capacity Live Relay SSE for instant webcam frames, G-Code & camera commands (zero Firestore read cost)
+  // Subscribe to Express High-Capacity Live Relay SSE for instant webcam frames, G-Code, viewer counts & camera commands (zero Firestore read cost)
   useEffect(() => {
     if (!user) {
       setRelayLiveFeedForRemote(null);
+      remoteRelayViewerCountRef.current = 0;
+      setRemoteRelayViewerCount(0);
       return;
     }
-    const unsub = subscribeLiveRelayFeeds((feeds) => {
-      if (subscribedLiveFeedStationId && subscribedLiveFeedStationId !== instanceId) {
-        const match = feeds.find((f) => f.stationId === subscribedLiveFeedStationId) ?? null;
-        setRelayLiveFeedForRemote(match);
-      } else {
-        setRelayLiveFeedForRemote(null);
-      }
+    const unsub = subscribeLiveRelayFeeds(
+      (feeds) => {
+        if (subscribedLiveFeedStationId && subscribedLiveFeedStationId !== instanceId) {
+          const match = feeds.find((f) => f.stationId === subscribedLiveFeedStationId) ?? null;
+          setRelayLiveFeedForRemote(match);
+        } else {
+          setRelayLiveFeedForRemote(null);
+        }
 
-      // Host PC: handle instant remote camera commands arriving through Express SSE
-      const selfFeed = feeds.find((f) => f.stationId === instanceId);
-      if (selfFeed && selfFeed.cameraCommand !== 'none' && (hostStationEnabled || liveFeedStateRef.current.machineState.connected)) {
-        const cmd = selfFeed.cameraCommand;
-        if (cmd === 'start') {
-          notify('Solicitação remota: ligando webcam desta estação para transmissão ao vivo...');
-          void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
-            window.setTimeout(() => {
-              void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
-            }, 600);
-          });
-        } else if (cmd === 'stop') {
-          handleStopWebcam();
-          notify('Solicitação remota: webcam desta estação desligada.');
-          void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
-        } else if (cmd === 'snapshot') {
-          if (liveFeedStateRef.current.webcamActive) {
-            handleCaptureBedSnapshot();
-            void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
-          } else {
+        // Host PC: handle instant remote camera commands arriving through Express SSE
+        const selfFeed = feeds.find((f) => f.stationId === instanceId);
+        if (selfFeed && selfFeed.cameraCommand !== 'none') {
+          const cmd = selfFeed.cameraCommand;
+          if (cmd === 'start') {
+            notify('Solicitação remota: ligando webcam desta estação (1 FPS ao vivo)...');
             void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
               window.setTimeout(() => {
-                void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
-              }, 700);
+                void pushHostLiveFeedRef.current({
+                  clearCameraCommand: true,
+                  forceFrame: true,
+                  forceFirestore: true,
+                });
+              }, 600);
             });
+          } else if (cmd === 'stop') {
+            handleStopWebcam();
+            notify('Solicitação remota: webcam desta estação desligada.');
+            void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
+          } else if (cmd === 'snapshot') {
+            if (liveFeedStateRef.current.webcamActive) {
+              handleCaptureBedSnapshot();
+              void pushHostLiveFeedRef.current({
+                clearCameraCommand: true,
+                forceFrame: true,
+                forceFirestore: true,
+              });
+            } else {
+              void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
+                window.setTimeout(() => {
+                  void pushHostLiveFeedRef.current({
+                    clearCameraCommand: true,
+                    forceFrame: true,
+                    forceFirestore: true,
+                  });
+                }, 700);
+              });
+            }
           }
         }
+      },
+      {
+        role: 'desktop',
+        clientStationId: instanceId,
+        onViewerCountChange: (count) => {
+          const prev = remoteRelayViewerCountRef.current;
+          remoteRelayViewerCountRef.current = count;
+          setRemoteRelayViewerCount(count);
+          // Immediately push real project, G-Code & first webcam frame as soon as a mobile/remote viewer connects!
+          if (count > 0 && count > prev) {
+            void pushHostLiveFeedRef.current({ forceGcode: true, forceFrame: true });
+          }
+        },
       }
-    });
+    );
     return () => unsub();
-  }, [user, subscribedLiveFeedStationId, instanceId, hostStationEnabled]);
+  }, [user, subscribedLiveFeedStationId, instanceId]);
 
-  // ONLY a PC hosting a laser station or physically connected to a laser publishes live feeds (prevents unconnected PCs from hijacking cameras!)
+  // Every logged-in desktop PC publishes its real project & machine status to Express Relay so mobile can list & pick ANY PC with the same login!
+  const isPublishingDesktopStation = Boolean(
+    user && (!activeRemoteStationId || activeRemoteStationId === instanceId)
+  );
   const isActingAsLiveHost = Boolean(
-    user &&
-      (!activeRemoteStationId || activeRemoteStationId === instanceId) &&
-      (hostStationEnabled || machineState.connected)
+    isPublishingDesktopStation && (hostStationEnabled || machineState.connected)
   );
 
   // Auto-sync Web Push subscription on sign-in when browser permission is already granted
@@ -5676,15 +6130,19 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   // Host PC: listen for remote camera start/stop/snapshot commands from Remote PC or iPhone (Firestore fallback)
   useEffect(() => {
-    if (!isActingAsLiveHost) return;
+    if (!isPublishingDesktopStation) return;
     const unsub = subscribeRemoteLiveFeed(instanceId, (feed) => {
       if (!feed || feed.cameraCommand === 'none') return;
       const cmd = feed.cameraCommand;
       if (cmd === 'start') {
-        notify('Solicitação remota: ligando webcam desta estação para transmissão ao vivo...');
+        notify('Solicitação remota: ligando webcam desta estação (1 FPS ao vivo)...');
         void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
           window.setTimeout(() => {
-            void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
+            void pushHostLiveFeedRef.current({
+              clearCameraCommand: true,
+              forceFrame: true,
+              forceFirestore: true,
+            });
           }, 700);
         });
       } else if (cmd === 'stop') {
@@ -5694,27 +6152,40 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       } else if (cmd === 'snapshot') {
         if (liveFeedStateRef.current.webcamActive) {
           handleCaptureBedSnapshot();
-          void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
+          void pushHostLiveFeedRef.current({
+            clearCameraCommand: true,
+            forceFrame: true,
+            forceFirestore: true,
+          });
         } else {
           void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
             window.setTimeout(() => {
-              void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
+              void pushHostLiveFeedRef.current({
+                clearCameraCommand: true,
+                forceFrame: true,
+                forceFirestore: true,
+              });
             }, 800);
           });
         }
       }
     });
     return () => unsub();
-  }, [isActingAsLiveHost, instanceId]);
+  }, [isPublishingDesktopStation, instanceId]);
 
-  // Host PC: publish state transitions immediately (NO wpos.x/y/z in deps — prevents Firestore write explosion!)
+  // Desktop Station: publish real state transitions immediately (metadata-only Firestore checkpoint when hosting; 0 KB webcam images in DB!)
   useEffect(() => {
-    if (!isActingAsLiveHost) return;
+    if (!isPublishingDesktopStation) return;
     const t = window.setTimeout(() => {
-      void pushHostLiveFeedRef.current({ forceFirestore: true });
-    }, 320);
+      void pushHostLiveFeedRef.current({
+        forceGcode: true,
+        forceFrame: webcamActive && remoteRelayViewerCountRef.current > 0,
+        forceFirestore: isActingAsLiveHost,
+      });
+    }, 300);
     return () => window.clearTimeout(t);
   }, [
+    isPublishingDesktopStation,
     isActingAsLiveHost,
     instanceLabel,
     webcamActive,
@@ -5723,6 +6194,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     machineState.jobRunning,
     machineState.jobPaused,
     projectName,
+    material.name,
+    machine.name,
     gcodeProgram.lines.length,
     sheetConfig.widthMm,
     sheetConfig.heightMm,
@@ -5731,15 +6204,29 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     completedSheetIndices.length,
   ]);
 
-  // Host PC: smooth 1s real-time relay loop while webcam is on or laser job is actively running (Express SSE = 0 Firestore writes!)
+  // Desktop Station: exact 1 FPS (1,000 ms) live relay loop ONLY while cutting OR while webcam is ON with >=1 remote viewer watching (0 Firestore writes!)
   useEffect(() => {
-    if (!isActingAsLiveHost) return;
-    if (!webcamActive && !machineState.jobRunning && !machineState.jobPaused) return;
+    if (!isPublishingDesktopStation) return;
+    const activeCut = Boolean(machineState.jobRunning || machineState.jobPaused);
+    const activeWatchedWebcam = Boolean(webcamActive && remoteRelayViewerCount > 0);
+    if (!activeCut && !activeWatchedWebcam) {
+      // Gentle 25s presence keepalive on Express Relay (0 Firestore writes) so mobile sees this PC online
+      const keepalive = window.setInterval(() => {
+        void pushHostLiveFeedRef.current();
+      }, 25_000);
+      return () => window.clearInterval(keepalive);
+    }
     const timer = window.setInterval(() => {
       void pushHostLiveFeedRef.current();
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [isActingAsLiveHost, webcamActive, machineState.jobRunning, machineState.jobPaused]);
+  }, [
+    isPublishingDesktopStation,
+    webcamActive,
+    remoteRelayViewerCount,
+    machineState.jobRunning,
+    machineState.jobPaused,
+  ]);
 
   const markWorkspaceClean = () => {
     const fp = latestFingerprintRef.current;
@@ -7439,6 +7926,11 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onToggleFocus={() => void handleToggleFocus()}
               onRunFrame={(mode) => void handleRunFrame(mode)}
               onStopFrame={handleStopFrame}
+              requestedBatchCopies={requestedBatchCopies}
+              onChangeRequestedBatchCopies={setRequestedBatchCopies}
+              batchCutState={batchCutState}
+              onStartNextBatchCopy={handleStartNextBatchCopy}
+              onCancelBatchQueue={handleCancelBatchQueue}
             />
           )}
           {activeTab === 'camera' && (
@@ -7586,6 +8078,24 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           {viewportMode !== 'webcam' && !zenMode && (
             <ContextualTransformBar
               selectedPanels={activeSelectedPanels}
+              hasAnySelection={
+                activeSelectedPanels.length > 0 || Boolean(selectedTextId) || Boolean(selectedArtworkId)
+              }
+              clipboardCount={
+                cadClipboard
+                  ? cadClipboard.panels.length ||
+                    cadClipboard.texts.length ||
+                    cadClipboard.artworks.length
+                  : 0
+              }
+              clipboardMode={cadClipboard?.mode ?? null}
+              sheetCount={sheetCount}
+              activeSheetIndex={activeSheetIndex}
+              onCopySelected={handleCopySelected}
+              onCutSelected={handleCutSelected}
+              onPasteClipboard={handlePasteClipboard}
+              onSendSelectedToSheet={handleSendSelectedToSheet}
+              onMultiplyBatch={handleMultiplyBatch}
               onMirror={handleMirrorSelected}
               onAlign={handleAlignSelected}
               onDistribute={handleDistributeSelected}
@@ -7689,6 +8199,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     onToolModeChange={setActiveDrawTool}
                     onAddDrawnPanel={(p) => handleInsertStudioPanel(p)}
                     gcodeProgram={gcodeProgram}
+                    clipboardCount={
+                      cadClipboard
+                        ? cadClipboard.panels.length ||
+                          cadClipboard.texts.length ||
+                          cadClipboard.artworks.length
+                        : 0
+                    }
+                    clipboardMode={cadClipboard?.mode ?? null}
+                    onPasteClipboard={handlePasteClipboard}
                   />
                 </div>
               )}
