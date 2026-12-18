@@ -9,7 +9,9 @@ import {
   Layers,
   LayoutGrid,
   Loader2,
+  Lock,
   Monitor,
+  Move,
   PenTool,
   Plus,
   Route,
@@ -18,6 +20,7 @@ import {
   Sparkles,
   Trash2,
   Type,
+  Unlock,
   Upload,
 } from 'lucide-react';
 import {
@@ -163,6 +166,8 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
   const [vectorizingTextId, setVectorizingTextId] = useState<string | null>(null);
   const [convertingTextMode, setConvertingTextMode] = useState<'photo' | 'vector' | null>(null);
   const [textConvertError, setTextConvertError] = useState<string | null>(null);
+  const [artLockAspect, setArtLockAspect] = useState(true);
+  const [textLockAspect, setTextLockAspect] = useState(false);
   const lastVectorKeyByTextIdRef = useRef<Record<string, string>>({});
 
   const activePattern = useMemo(
@@ -1279,81 +1284,189 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
               )}
 
               {/* Position, Size & Rotation */}
-              <div className="grid grid-cols-2 gap-2 pt-1 border-t border-hairline">
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">Posição X (mm)</span>
-                  <input
-                    type="number"
-                    step={1}
-                    value={Math.round(selectedArtwork.x)}
-                    onChange={(e) =>
-                      onUpdateArtwork(selectedArtwork.id, { x: Number(e.target.value) || 0 })
-                    }
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
-                  />
+              <div className="space-y-2.5 pt-2 border-t border-hairline">
+                <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md bg-purple-500/10 border border-purple-400/30 text-[10px] text-purple-200">
+                  <span className="flex items-center gap-1.5 leading-snug">
+                    <Move className="w-3.5 h-3.5 shrink-0 text-purple-300" />
+                    No 2D: arraste a imagem manualmente ou clique 2× sobre ela para redimensionar.
+                  </span>
                 </div>
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">Posição Y (mm)</span>
+
+                {/* Live Image Size Slider + Quick Scale + Aspect Lock */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[10px] font-medium text-muted">
+                      Tamanho da Imagem ({selectedArtwork.widthMm.toFixed(0)} × {selectedArtwork.heightMm.toFixed(0)} mm)
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cx = selectedArtwork.x + selectedArtwork.widthMm / 2;
+                          const cy = selectedArtwork.y + selectedArtwork.heightMm / 2;
+                          const nextW = Number(Math.max(8, selectedArtwork.widthMm * 0.9).toFixed(1));
+                          const nextH = Number(Math.max(8, selectedArtwork.heightMm * 0.9).toFixed(1));
+                          onUpdateArtwork(selectedArtwork.id, {
+                            x: Number((cx - nextW / 2).toFixed(1)),
+                            y: Number((cy - nextH / 2).toFixed(1)),
+                            widthMm: nextW,
+                            heightMm: nextH,
+                          });
+                        }}
+                        className="px-1.5 py-0.5 rounded border border-hairline surface-panel hover:border-[var(--accent)] font-mono text-[10px]"
+                      >
+                        -10%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cx = selectedArtwork.x + selectedArtwork.widthMm / 2;
+                          const cy = selectedArtwork.y + selectedArtwork.heightMm / 2;
+                          const maxDim = Math.max(450, sheetConfig.widthMm);
+                          const nextW = Number(Math.min(maxDim, selectedArtwork.widthMm * 1.1).toFixed(1));
+                          const nextH = Number(Math.min(maxDim, selectedArtwork.heightMm * 1.1).toFixed(1));
+                          onUpdateArtwork(selectedArtwork.id, {
+                            x: Number((cx - nextW / 2).toFixed(1)),
+                            y: Number((cy - nextH / 2).toFixed(1)),
+                            widthMm: nextW,
+                            heightMm: nextH,
+                          });
+                        }}
+                        className="px-1.5 py-0.5 rounded border border-hairline surface-panel hover:border-[var(--accent)] font-mono text-[10px]"
+                      >
+                        +10%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setArtLockAspect((v) => !v)}
+                        title={artLockAspect ? 'Proporção travada (clique para editar L/A separados)' : 'Proporção livre (clique para travar)'}
+                        className={`p-1 rounded border transition-colors ${
+                          artLockAspect
+                            ? 'border-purple-400/60 bg-purple-500/20 text-purple-200'
+                            : 'border-hairline surface-panel text-muted'
+                        }`}
+                      >
+                        {artLockAspect ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                      </button>
+                    </div>
+                  </div>
                   <input
-                    type="number"
-                    step={1}
-                    value={Math.round(selectedArtwork.y)}
-                    onChange={(e) =>
-                      onUpdateArtwork(selectedArtwork.id, { y: Number(e.target.value) || 0 })
-                    }
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
-                  />
-                </div>
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">Largura (mm)</span>
-                  <input
-                    type="number"
+                    type="range"
                     min={8}
-                    max={380}
-                    value={Math.round(selectedArtwork.widthMm)}
+                    max={Math.max(360, Math.round(sheetConfig.widthMm - 4))}
+                    step={1}
+                    value={Math.min(Math.max(360, Math.round(sheetConfig.widthMm - 4)), Math.round(selectedArtwork.widthMm))}
                     onChange={(e) => {
-                      const nextW = Math.max(8, Number(e.target.value) || 40);
-                      const nextH = Number((nextW / Math.max(0.15, selectedArtwork.aspectRatio)).toFixed(1));
-                      onUpdateArtwork(selectedArtwork.id, { widthMm: nextW, heightMm: nextH });
-                    }}
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
-                  />
-                </div>
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">Altura (mm)</span>
-                  <input
-                    type="number"
-                    min={8}
-                    max={380}
-                    value={Math.round(selectedArtwork.heightMm)}
-                    onChange={(e) => {
-                      const nextH = Math.max(8, Number(e.target.value) || 40);
-                      const nextW = Number((nextH * Math.max(0.15, selectedArtwork.aspectRatio)).toFixed(1));
-                      onUpdateArtwork(selectedArtwork.id, { widthMm: nextW, heightMm: nextH });
-                    }}
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
-                  />
-                </div>
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">Rotação (°)</span>
-                  <input
-                    type="number"
-                    min={-180}
-                    max={180}
-                    step={5}
-                    value={selectedArtwork.rotationDeg}
-                    onChange={(e) =>
+                      const nextW = Math.max(8, Number(e.target.value));
+                      const ratio = Math.max(0.15, selectedArtwork.aspectRatio || selectedArtwork.widthMm / Math.max(1, selectedArtwork.heightMm));
+                      const nextH = artLockAspect
+                        ? Number(Math.max(8, nextW / ratio).toFixed(1))
+                        : selectedArtwork.heightMm;
+                      const cx = selectedArtwork.x + selectedArtwork.widthMm / 2;
+                      const cy = selectedArtwork.y + selectedArtwork.heightMm / 2;
                       onUpdateArtwork(selectedArtwork.id, {
-                        rotationDeg: Number(e.target.value) || 0,
-                      })
-                    }
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                        x: Number((cx - nextW / 2).toFixed(1)),
+                        y: Number((cy - nextH / 2).toFixed(1)),
+                        widthMm: nextW,
+                        heightMm: nextH,
+                      });
+                    }}
+                    className="w-full accent-purple-500 cursor-pointer"
                   />
                 </div>
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">Traços Gerados</span>
-                  <div className="px-2 py-1 rounded border border-hairline surface-panel font-mono text-muted">
-                    {selectedArtwork.normalizedPaths.length} vetores
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">Posição X (mm)</span>
+                    <input
+                      type="number"
+                      step={1}
+                      value={Number(selectedArtwork.x.toFixed(1))}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          onUpdateArtwork(selectedArtwork.id, { x: v, attachedPanelId: undefined });
+                        }
+                      }}
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">Posição Y (mm)</span>
+                    <input
+                      type="number"
+                      step={1}
+                      value={Number(selectedArtwork.y.toFixed(1))}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          onUpdateArtwork(selectedArtwork.id, { y: v, attachedPanelId: undefined });
+                        }
+                      }}
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">Largura (mm)</span>
+                    <input
+                      type="number"
+                      min={8}
+                      max={1200}
+                      step={1}
+                      value={Number(selectedArtwork.widthMm.toFixed(1))}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        if (!Number.isFinite(raw) || raw < 8) return;
+                        const nextW = Number(Math.min(1200, raw).toFixed(1));
+                        const nextH = artLockAspect
+                          ? Number(Math.max(8, nextW / Math.max(0.15, selectedArtwork.aspectRatio)).toFixed(1))
+                          : selectedArtwork.heightMm;
+                        onUpdateArtwork(selectedArtwork.id, { widthMm: nextW, heightMm: nextH });
+                      }}
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">Altura (mm)</span>
+                    <input
+                      type="number"
+                      min={8}
+                      max={1200}
+                      step={1}
+                      value={Number(selectedArtwork.heightMm.toFixed(1))}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        if (!Number.isFinite(raw) || raw < 8) return;
+                        const nextH = Number(Math.min(1200, raw).toFixed(1));
+                        const nextW = artLockAspect
+                          ? Number(Math.max(8, nextH * Math.max(0.15, selectedArtwork.aspectRatio)).toFixed(1))
+                          : selectedArtwork.widthMm;
+                        onUpdateArtwork(selectedArtwork.id, { widthMm: nextW, heightMm: nextH });
+                      }}
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">Rotação (°)</span>
+                    <input
+                      type="number"
+                      min={-180}
+                      max={180}
+                      step={5}
+                      value={selectedArtwork.rotationDeg}
+                      onChange={(e) =>
+                        onUpdateArtwork(selectedArtwork.id, {
+                          rotationDeg: Number(e.target.value) || 0,
+                        })
+                      }
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">Traços Gerados</span>
+                    <div className="px-2 py-1 rounded border border-hairline surface-panel font-mono text-muted">
+                      {selectedArtwork.normalizedPaths.length} vetores
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1991,92 +2104,197 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
               </div>
 
               {/* Exact Position, Size & Rotation */}
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">Posição X (mm)</span>
-                  <input
-                    type="number"
-                    step={1}
-                    value={Math.round(selectedText.x)}
-                    onChange={(e) => onUpdateText(selectedText.id, { x: Number(e.target.value) || 0 })}
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
-                  />
-                </div>
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">Posição Y (mm)</span>
-                  <input
-                    type="number"
-                    step={1}
-                    value={Math.round(selectedText.y)}
-                    onChange={(e) => onUpdateText(selectedText.id, { y: Number(e.target.value) || 0 })}
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
-                  />
-                </div>
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">
-                    Largura (mm · {(selectedText.widthMm / 10).toFixed(1)} cm)
+              <div className="space-y-2.5 pt-1 border-t border-hairline">
+                <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md bg-sky-500/10 border border-sky-400/30 text-[10px] text-sky-200">
+                  <span className="flex items-center gap-1.5 leading-snug">
+                    <Move className="w-3.5 h-3.5 shrink-0 text-sky-300" />
+                    No 2D: arraste o texto livremente ou clique 2× sobre ele para redimensionar.
                   </span>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[10px] font-medium text-muted">
+                      Tamanho do Texto ({selectedText.widthMm.toFixed(0)} × {selectedText.heightMm.toFixed(0)} mm)
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cx = selectedText.x + selectedText.widthMm / 2;
+                          const cy = selectedText.y + selectedText.heightMm / 2;
+                          const nextW = Number(Math.max(8, selectedText.widthMm * 0.9).toFixed(1));
+                          const nextH = Number(Math.max(4, selectedText.heightMm * 0.9).toFixed(1));
+                          onUpdateText(selectedText.id, {
+                            x: Number((cx - nextW / 2).toFixed(1)),
+                            y: Number((cy - nextH / 2).toFixed(1)),
+                            widthMm: nextW,
+                            heightMm: nextH,
+                          });
+                        }}
+                        className="px-1.5 py-0.5 rounded border border-hairline surface-panel hover:border-[var(--accent)] font-mono text-[10px]"
+                      >
+                        -10%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cx = selectedText.x + selectedText.widthMm / 2;
+                          const cy = selectedText.y + selectedText.heightMm / 2;
+                          const maxDim = Math.max(450, sheetConfig.widthMm);
+                          const nextW = Number(Math.min(maxDim, selectedText.widthMm * 1.1).toFixed(1));
+                          const nextH = Number(Math.min(maxDim, selectedText.heightMm * 1.1).toFixed(1));
+                          onUpdateText(selectedText.id, {
+                            x: Number((cx - nextW / 2).toFixed(1)),
+                            y: Number((cy - nextH / 2).toFixed(1)),
+                            widthMm: nextW,
+                            heightMm: nextH,
+                          });
+                        }}
+                        className="px-1.5 py-0.5 rounded border border-hairline surface-panel hover:border-[var(--accent)] font-mono text-[10px]"
+                      >
+                        +10%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTextLockAspect((v) => !v)}
+                        title={textLockAspect ? 'Proporção travada' : 'Proporção livre'}
+                        className={`p-1 rounded border transition-colors ${
+                          textLockAspect
+                            ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                            : 'border-hairline surface-panel text-muted'
+                        }`}
+                      >
+                        {textLockAspect ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                      </button>
+                    </div>
+                  </div>
                   <input
-                    type="number"
-                    min={5}
-                    max={380}
-                    value={Math.round(selectedText.widthMm)}
-                    onChange={(e) =>
+                    type="range"
+                    min={8}
+                    max={Math.max(360, Math.round(sheetConfig.widthMm - 4))}
+                    step={1}
+                    value={Math.min(Math.max(360, Math.round(sheetConfig.widthMm - 4)), Math.round(selectedText.widthMm))}
+                    onChange={(e) => {
+                      const nextW = Math.max(8, Number(e.target.value));
+                      const ratio = Math.max(0.2, selectedText.widthMm / Math.max(1, selectedText.heightMm));
+                      const nextH = Number(Math.max(4, nextW / ratio).toFixed(1));
+                      const cx = selectedText.x + selectedText.widthMm / 2;
+                      const cy = selectedText.y + selectedText.heightMm / 2;
                       onUpdateText(selectedText.id, {
-                        widthMm: Math.max(5, Number(e.target.value) || 20),
-                      })
-                    }
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                        x: Number((cx - nextW / 2).toFixed(1)),
+                        y: Number((cy - nextH / 2).toFixed(1)),
+                        widthMm: nextW,
+                        heightMm: nextH,
+                      });
+                    }}
+                    className="w-full accent-sky-500 cursor-pointer"
                   />
                 </div>
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">
-                    Altura (mm · {(selectedText.heightMm / 10).toFixed(1)} cm)
-                  </span>
-                  <input
-                    type="number"
-                    min={3}
-                    max={200}
-                    value={Math.round(selectedText.heightMm)}
-                    onChange={(e) =>
-                      onUpdateText(selectedText.id, {
-                        heightMm: Math.max(3, Number(e.target.value) || 8),
-                      })
-                    }
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
-                  />
-                </div>
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">Rotação (°)</span>
-                  <input
-                    type="number"
-                    min={-180}
-                    max={180}
-                    step={5}
-                    value={selectedText.rotationDeg}
-                    onChange={(e) =>
-                      onUpdateText(selectedText.id, { rotationDeg: Number(e.target.value) || 0 })
-                    }
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
-                  />
-                </div>
-                <div>
-                  <span className="block text-[10px] text-subtle mb-0.5">Chapa</span>
-                  <select
-                    value={selectedText.sheetIndex}
-                    onChange={(e) =>
-                      onUpdateText(selectedText.id, { sheetIndex: Number(e.target.value) })
-                    }
-                    className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono"
-                  >
-                    {Array.from({ length: Math.max(sheetCount, selectedText.sheetIndex + 1) }).map(
-                      (_, idx) => (
-                        <option key={idx} value={idx}>
-                          Chapa {idx + 1}
-                        </option>
-                      )
-                    )}
-                  </select>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">Posição X (mm)</span>
+                    <input
+                      type="number"
+                      step={1}
+                      value={Number(selectedText.x.toFixed(1))}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) onUpdateText(selectedText.id, { x: v, attachedPanelId: undefined });
+                      }}
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">Posição Y (mm)</span>
+                    <input
+                      type="number"
+                      step={1}
+                      value={Number(selectedText.y.toFixed(1))}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) onUpdateText(selectedText.id, { y: v, attachedPanelId: undefined });
+                      }}
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">
+                      Largura (mm · {(selectedText.widthMm / 10).toFixed(1)} cm)
+                    </span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={1200}
+                      step={1}
+                      value={Number(selectedText.widthMm.toFixed(1))}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        if (!Number.isFinite(raw) || raw < 5) return;
+                        const ratio = Math.max(0.2, selectedText.widthMm / Math.max(1, selectedText.heightMm));
+                        onUpdateText(selectedText.id, {
+                          widthMm: Number(Math.min(1200, raw).toFixed(1)),
+                          ...(textLockAspect ? { heightMm: Number(Math.max(4, raw / ratio).toFixed(1)) } : {}),
+                        });
+                      }}
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">
+                      Altura (mm · {(selectedText.heightMm / 10).toFixed(1)} cm)
+                    </span>
+                    <input
+                      type="number"
+                      min={3}
+                      max={600}
+                      step={1}
+                      value={Number(selectedText.heightMm.toFixed(1))}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        if (!Number.isFinite(raw) || raw < 3) return;
+                        const ratio = Math.max(0.2, selectedText.widthMm / Math.max(1, selectedText.heightMm));
+                        onUpdateText(selectedText.id, {
+                          heightMm: Number(Math.min(600, raw).toFixed(1)),
+                          ...(textLockAspect ? { widthMm: Number(Math.max(5, raw * ratio).toFixed(1)) } : {}),
+                        });
+                      }}
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">Rotação (°)</span>
+                    <input
+                      type="number"
+                      min={-180}
+                      max={180}
+                      step={5}
+                      value={selectedText.rotationDeg}
+                      onChange={(e) =>
+                        onUpdateText(selectedText.id, { rotationDeg: Number(e.target.value) || 0 })
+                      }
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-subtle mb-0.5">Chapa</span>
+                    <select
+                      value={selectedText.sheetIndex}
+                      onChange={(e) =>
+                        onUpdateText(selectedText.id, { sheetIndex: Number(e.target.value) })
+                      }
+                      className="w-full px-2 py-1 rounded border border-hairline surface-panel font-mono"
+                    >
+                      {Array.from({ length: Math.max(sheetCount, selectedText.sheetIndex + 1) }).map(
+                        (_, idx) => (
+                          <option key={idx} value={idx}>
+                            Chapa {idx + 1}
+                          </option>
+                        )
+                      )}
+                    </select>
+                  </div>
                 </div>
               </div>
 

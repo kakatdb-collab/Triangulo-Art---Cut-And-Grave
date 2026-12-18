@@ -1783,17 +1783,17 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     return counts;
   }, [panels, sheetCount]);
 
-  // Panels shown in 2D Canvas (base + patterns + artworks; text overlays rendered natively by Canvas2DViewport)
+  // Panels shown in 2D Canvas (base + patterns; text & image/artwork overlays rendered natively by Canvas2DViewport for direct drag & resize)
   const activeSheetPanelsFor2D = useMemo(() => {
-    const withPatternsAndArtwork = composeEffectivePanels(
+    const withPatternsOnly = composeEffectivePanels(
       panels,
       patternConfig,
       [],
       { includeStandaloneTexts: true },
-      artworkElements
+      []
     );
-    return filterPanelsBySheet(withPatternsAndArtwork, activeSheetIndex);
-  }, [panels, patternConfig, artworkElements, activeSheetIndex]);
+    return filterPanelsBySheet(withPatternsOnly, activeSheetIndex);
+  }, [panels, patternConfig, activeSheetIndex]);
 
   // Full panels (including texts & artworks) for active sheet G-Code & Machine execution
   const activeSheetPanelsForGCode = useMemo(
@@ -5368,6 +5368,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     panels={activeSheetPanelsFor2D}
                     allPanelsCountBySheet={allPanelsCountBySheet}
                     textElements={textElements}
+                    artworkElements={artworkElements}
                     layers={layers}
                     machine={machine}
                     sheetConfig={sheetConfig}
@@ -5384,15 +5385,21 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     selectedPanelId={selectedPanelId}
                     selectedPanelIds={activeSelectedIds}
                     selectedTextId={selectedTextId}
+                    selectedArtworkId={selectedArtworkId}
                     onSelectPanel={handleSelectPanelMulti}
                     onSelectText={(id) => {
                       setSelectedTextId(id);
+                      if (id && activeTab !== 'studio') setActiveTab('studio');
+                    }}
+                    onSelectArtwork={(id) => {
+                      setSelectedArtworkId(id);
                       if (id && activeTab !== 'studio') setActiveTab('studio');
                     }}
                     onMovePanel={handleMovePanel}
                     onMovePanelsMulti={handleMovePanelsMulti}
                     onResizePanel={handleResizePanel}
                     onUpdateText={handleUpdateText}
+                    onUpdateArtwork={handleUpdateArtwork}
                     cameraOverlay={{ ...cameraOverlay, enabled: false }}
                     cameraVideoElement={webcamVideoRef.current}
                     cameraUrlImageElement={cameraUrlImgRef.current}

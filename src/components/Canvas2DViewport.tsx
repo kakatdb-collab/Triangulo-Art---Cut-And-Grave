@@ -6,19 +6,23 @@ import {
   Hand,
   Lasso,
   LayoutGrid,
+  Lock,
   Magnet,
   Maximize2,
   MousePointer2,
+  Move,
   Plus,
   Redo2,
   Ruler,
   Trash2,
   Undo2,
+  Unlock,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import {
+  CadArtworkElement,
   CadPanel,
   CadTextElement,
   CameraOverlayConfig,
@@ -34,6 +38,7 @@ import {
   ValidationIssue,
 } from '../types/cad';
 import { buildTextElementPaths } from '../engine/vectorFont';
+import { buildArtworkElementPaths } from '../engine/artworkEngine';
 import { listOpenCutEndpoints, pointInPolygon } from '../engine/vectorRepair';
 import {
   buildCenterArcPoints,
@@ -63,12 +68,13 @@ export interface Canvas2DHandle {
   captureDataUrl: () => string | null;
 }
 
-type HandleCorner = 'nw' | 'ne' | 'sw' | 'se';
+type HandleCorner = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
 interface Canvas2DViewportProps {
   panels: CadPanel[];
   allPanelsCountBySheet: number[];
   textElements: CadTextElement[];
+  artworkElements?: CadArtworkElement[];
   layers: CutLayerConfig[];
   machine: MachineProfile;
   sheetConfig: SheetConfig;
@@ -86,12 +92,15 @@ interface Canvas2DViewportProps {
   selectedPanelId?: string | null;
   selectedPanelIds?: string[];
   selectedTextId?: string | null;
+  selectedArtworkId?: string | null;
   onSelectPanel?: (panelId: string | null, additive?: boolean) => void;
   onSelectText?: (textId: string | null) => void;
+  onSelectArtwork?: (artworkId: string | null) => void;
   onMovePanel?: (panelId: string, nextX: number, nextY: number) => void;
   onMovePanelsMulti?: (moves: Array<{ id: string; nextX: number; nextY: number }>) => void;
   onResizePanel?: (panelId: string, nextX: number, nextY: number, nextW: number, nextH: number) => void;
   onUpdateText?: (textId: string, patch: Partial<CadTextElement>) => void;
+  onUpdateArtwork?: (artworkId: string, patch: Partial<CadArtworkElement>) => void;
   cameraOverlay?: CameraOverlayConfig;
   cameraVideoElement?: HTMLVideoElement | null;
   cameraUrlImageElement?: HTMLImageElement | null;
@@ -121,6 +130,18 @@ type DragAction =
       origW: number;
       origH: number;
     }
+  | { kind: 'move-artwork'; id: string; startMm: Point2D; origX: number; origY: number }
+  | {
+      kind: 'resize-artwork';
+      id: string;
+      corner: HandleCorner;
+      startMm: Point2D;
+      origX: number;
+      origY: number;
+      origW: number;
+      origH: number;
+      aspectRatio: number;
+    }
   | { kind: 'move-panel'; id: string; startMm: Point2D; origX: number; origY: number }
   | {
       kind: 'move-panels-multi';
@@ -148,6 +169,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       panels,
       allPanelsCountBySheet,
       textElements,
+      artworkElements = [],
       layers,
       machine,
       sheetConfig,
@@ -165,12 +187,15 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       selectedPanelId,
       selectedPanelIds,
       selectedTextId,
+      selectedArtworkId,
       onSelectPanel,
       onSelectText,
+      onSelectArtwork,
       onMovePanel,
       onMovePanelsMulti,
       onResizePanel,
       onUpdateText,
+      onUpdateArtwork,
       cameraOverlay,
       cameraVideoElement,
       cameraUrlImageElement,
@@ -222,6 +247,12 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
     const [pinnedMeasurements, setPinnedMeasurements] = useState<CadMeasurement[]>([]);
     const [view, setView] = useState({ scale: 1.25, offsetX: 50, offsetY: 42 });
     const [cursorMm, setCursorMm] = useState<Point2D | null>(null);
+    const [manualResizeTarget, setManualResizeTarget] = useState<{
+      kind: 'artwork' | 'text' | 'panel';
+      id: string;
+    } | null>(null);
+    const [resizeLockAspect, setResizeLockAspect] = useState(true);
+    const [hoverCursor, setHoverCursor] = useState<string>('default');
     const dragRef = useRef<DragAction>({ kind: 'none' });
 
     const effectiveSelectedIds = useMemo(() => {
@@ -266,6 +297,11 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       };
       const onKeyDown = (ev: KeyboardEvent) => {
         if (ev.key === 'Escape') {
+          if (manualResizeTarget) {
+            setManualResizeTarget(null);
+            dragRef.current = { kind: 'none' };
+            return;
+          }
           if (toolMode === 'measure' && measureDraft) {
             setMeasureDraft(null);
             dragRef.current = { kind: 'none' };
@@ -297,7 +333,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
         window.removeEventListener('blur', onBlur);
       };
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [toolMode, draftPoints, drawRole, activeSheetIndex, measureDraft]);
+    }, [toolMode, draftPoints, drawRole, activeSheetIndex, measureDraft, manualResizeTarget]);
 
     useEffect(() => {
       const dataUrl = cameraOverlay?.snapshotDataUrl;
@@ -314,6 +350,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
     }, [cameraOverlay?.snapshotDataUrl]);
 
     const activeTexts = textElements.filter((t) => t.sheetIndex === activeSheetIndex && t.enabled);
+    const activeArtworks = artworkElements.filter((a) => a.sheetIndex === activeSheetIndex && a.enabled);
 
     const fitToContent = () => {
       const container = containerRef.current;
@@ -668,26 +705,75 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
         // Layer lookup
         const layerMap = new Map(layers.map((l) => [l.id, l]));
 
-        const drawHandles = (rx: number, ry: number, rw: number, rh: number, color: string) => {
+        const drawHandles = (
+          rx: number,
+          ry: number,
+          rw: number,
+          rh: number,
+          color: string,
+          emphasized = false,
+          sizeLabel?: string
+        ) => {
+          ctx.save();
           ctx.strokeStyle = color;
-          ctx.lineWidth = 1.2;
-          ctx.setLineDash([4, 3]);
+          ctx.lineWidth = emphasized ? 2.1 : 1.3;
+          ctx.setLineDash(emphasized ? [] : [4, 3]);
           ctx.strokeRect(rx, ry, rw, rh);
           ctx.setLineDash([]);
-          const size = 7;
+
+          const cornerSize = emphasized ? 9 : 7.5;
+          const edgeSize = emphasized ? 7.5 : 6;
           const corners = [
             [rx, ry],
             [rx + rw, ry],
             [rx, ry + rh],
             [rx + rw, ry + rh],
           ];
+          const midpoints = [
+            [rx + rw / 2, ry],
+            [rx + rw / 2, ry + rh],
+            [rx, ry + rh / 2],
+            [rx + rw, ry + rh / 2],
+          ];
+
           ctx.fillStyle = '#ffffff';
           ctx.strokeStyle = color;
-          ctx.lineWidth = 1.5;
+          ctx.lineWidth = emphasized ? 2 : 1.5;
+
           for (const [cx, cy] of corners) {
-            ctx.fillRect(cx - size / 2, cy - size / 2, size, size);
-            ctx.strokeRect(cx - size / 2, cy - size / 2, size, size);
+            ctx.fillRect(cx - cornerSize / 2, cy - cornerSize / 2, cornerSize, cornerSize);
+            ctx.strokeRect(cx - cornerSize / 2, cy - cornerSize / 2, cornerSize, cornerSize);
           }
+
+          if (rw > 22 && rh > 22) {
+            for (const [mx, my] of midpoints) {
+              ctx.beginPath();
+              ctx.arc(mx, my, edgeSize / 2, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+          }
+
+          if (sizeLabel) {
+            ctx.font = '600 10px "JetBrains Mono", monospace';
+            const padX = 6;
+            const tw = ctx.measureText(sizeLabel).width + padX * 2;
+            const th = 17;
+            const bx = rx + rw / 2 - tw / 2;
+            const by = ry - th - 6;
+            ctx.fillStyle = emphasized ? color : 'rgba(15, 23, 42, 0.9)';
+            ctx.beginPath();
+            ctx.roundRect(bx, by, tw, th, 4);
+            ctx.fill();
+            if (!emphasized) {
+              ctx.strokeStyle = color;
+              ctx.lineWidth = 1;
+              ctx.stroke();
+            }
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText(sizeLabel, bx + padX, by + 12);
+          }
+          ctx.restore();
         };
 
         // 3. Render Panels and Vector Paths on active sheet
@@ -760,7 +846,19 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           }
 
           if (isSelected && toolMode === 'edit' && effectiveSelectedIds.length === 1) {
-            drawHandles(px, py, pw, ph, panel.locked ? '#94a3b8' : accent);
+            const isManualResizing =
+              manualResizeTarget?.kind === 'panel' && manualResizeTarget.id === panel.id;
+            drawHandles(
+              px,
+              py,
+              pw,
+              ph,
+              panel.locked ? '#94a3b8' : isManualResizing ? '#f59e0b' : accent,
+              isManualResizing,
+              isManualResizing
+                ? `${panel.widthMm.toFixed(1)} × ${panel.heightMm.toFixed(1)} mm`
+                : undefined
+            );
           } else if (isSelected && toolMode === 'edit') {
             ctx.strokeStyle = '#38bdf8';
             ctx.lineWidth = 1.2;
@@ -786,6 +884,68 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
               (maxX - minX) * view.scale + 6,
               (maxY - minY) * view.scale + 6
             );
+            ctx.restore();
+          }
+        }
+
+        // 3c. Render Imported Image / Drawing Artworks natively (draggable & resizable in 2D!)
+        for (const art of activeArtworks) {
+          const aPaths = buildArtworkElementPaths(art);
+          const strokeColor =
+            art.role === 'cut' ? '#ef4444' : art.role === 'engrave' ? '#3b82f6' : '#10b981';
+
+          ctx.save();
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = art.role === 'cut' ? 1.5 : 1.1;
+          ctx.setLineDash(art.role === 'score' ? [3, 2] : []);
+
+          for (const ap of aPaths) {
+            if (ap.points.length < 2) continue;
+            ctx.beginPath();
+            const stride = lightweightMode && ap.points.length > 40 ? Math.ceil(ap.points.length / 30) : 1;
+            for (let i = 0; i < ap.points.length; i += stride) {
+              const sx = toScreenX(ap.points[i].x);
+              const sy = toScreenY(ap.points[i].y);
+              if (i === 0) ctx.moveTo(sx, sy);
+              else ctx.lineTo(sx, sy);
+            }
+            if (stride > 1) {
+              const last = ap.points[ap.points.length - 1];
+              ctx.lineTo(toScreenX(last.x), toScreenY(last.y));
+            }
+            if (ap.closed) ctx.closePath();
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+          ctx.restore();
+
+          const ax = toScreenX(art.x);
+          const ay = toScreenY(art.y);
+          const aw = art.widthMm * view.scale;
+          const ah = art.heightMm * view.scale;
+
+          if (selectedArtworkId === art.id && toolMode === 'edit') {
+            const isManualResizing =
+              manualResizeTarget?.kind === 'artwork' && manualResizeTarget.id === art.id;
+            ctx.fillStyle = isManualResizing
+              ? 'rgba(168, 85, 247, 0.12)'
+              : 'rgba(168, 85, 247, 0.06)';
+            ctx.fillRect(ax, ay, aw, ah);
+            drawHandles(
+              ax,
+              ay,
+              aw,
+              ah,
+              isManualResizing ? '#c084fc' : '#a855f7',
+              isManualResizing,
+              `${art.widthMm.toFixed(1)} × ${art.heightMm.toFixed(1)} mm`
+            );
+          } else if (toolMode === 'edit') {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(168, 85, 247, 0.28)';
+            ctx.lineWidth = 0.9;
+            ctx.setLineDash([3, 3]);
+            ctx.strokeRect(ax, ay, aw, ah);
             ctx.restore();
           }
         }
@@ -819,9 +979,21 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
             const ty = toScreenY(txt.y);
             const tw = txt.widthMm * view.scale;
             const th = txt.heightMm * view.scale;
-            ctx.fillStyle = 'rgba(59, 130, 246, 0.08)';
+            const isManualResizing =
+              manualResizeTarget?.kind === 'text' && manualResizeTarget.id === txt.id;
+            ctx.fillStyle = isManualResizing
+              ? 'rgba(59, 130, 246, 0.14)'
+              : 'rgba(59, 130, 246, 0.08)';
             ctx.fillRect(tx, ty, tw, th);
-            drawHandles(tx, ty, tw, th, '#3b82f6');
+            drawHandles(
+              tx,
+              ty,
+              tw,
+              th,
+              isManualResizing ? '#38bdf8' : '#3b82f6',
+              isManualResizing,
+              `${txt.widthMm.toFixed(1)} × ${txt.heightMm.toFixed(1)} mm`
+            );
           }
         }
 
@@ -1330,6 +1502,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
     }, [
       panels,
       activeTexts,
+      activeArtworks,
       layers,
       machine,
       sheetConfig,
@@ -1345,6 +1518,8 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       selectedIdSet,
       effectiveSelectedIds,
       selectedTextId,
+      selectedArtworkId,
+      manualResizeTarget,
       toolMode,
       openEndpoints,
       lassoPreviewPts,
@@ -1377,14 +1552,28 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       rx: number,
       ry: number,
       rw: number,
-      rh: number
+      rh: number,
+      emphasized = false
     ): HandleCorner | null => {
-      const tol = 8 / Math.max(0.4, view.scale);
+      const tol = (emphasized ? 11 : 8.5) / Math.max(0.4, view.scale);
       if (Math.hypot(mm.x - rx, mm.y - ry) <= tol) return 'nw';
       if (Math.hypot(mm.x - (rx + rw), mm.y - ry) <= tol) return 'ne';
       if (Math.hypot(mm.x - rx, mm.y - (ry + rh)) <= tol) return 'sw';
       if (Math.hypot(mm.x - (rx + rw), mm.y - (ry + rh)) <= tol) return 'se';
+      if (rw * view.scale > 22 && rh * view.scale > 22) {
+        if (Math.hypot(mm.x - (rx + rw / 2), mm.y - ry) <= tol) return 'n';
+        if (Math.hypot(mm.x - (rx + rw / 2), mm.y - (ry + rh)) <= tol) return 's';
+        if (Math.hypot(mm.x - rx, mm.y - (ry + rh / 2)) <= tol) return 'w';
+        if (Math.hypot(mm.x - (rx + rw), mm.y - (ry + rh / 2)) <= tol) return 'e';
+      }
       return null;
+    };
+
+    const cursorForHandle = (handle: HandleCorner): string => {
+      if (handle === 'nw' || handle === 'se') return 'nwse-resize';
+      if (handle === 'ne' || handle === 'sw') return 'nesw-resize';
+      if (handle === 'n' || handle === 's') return 'ns-resize';
+      return 'ew-resize';
     };
 
     const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1532,11 +1721,12 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       if (toolMode === 'edit' && mm && e.button === 0) {
         const additive = e.shiftKey || e.ctrlKey || e.metaKey;
 
-        // 1. Check resize handle of currently selected text
+        // 1. Check resize handle of currently selected Text
         if (selectedTextId) {
           const selTxt = activeTexts.find((t) => t.id === selectedTextId);
           if (selTxt) {
-            const corner = hitTestCorner(mm, selTxt.x, selTxt.y, selTxt.widthMm, selTxt.heightMm);
+            const isEmph = manualResizeTarget?.kind === 'text' && manualResizeTarget.id === selTxt.id;
+            const corner = hitTestCorner(mm, selTxt.x, selTxt.y, selTxt.widthMm, selTxt.heightMm, isEmph);
             if (corner) {
               onBeginTransform?.();
               dragRef.current = {
@@ -1554,6 +1744,30 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           }
         }
 
+        // 1b. Check resize handle of currently selected Artwork / Image
+        if (selectedArtworkId) {
+          const selArt = activeArtworks.find((a) => a.id === selectedArtworkId);
+          if (selArt) {
+            const isEmph = manualResizeTarget?.kind === 'artwork' && manualResizeTarget.id === selArt.id;
+            const corner = hitTestCorner(mm, selArt.x, selArt.y, selArt.widthMm, selArt.heightMm, isEmph);
+            if (corner) {
+              onBeginTransform?.();
+              dragRef.current = {
+                kind: 'resize-artwork',
+                id: selArt.id,
+                corner,
+                startMm: mm,
+                origX: selArt.x,
+                origY: selArt.y,
+                origW: selArt.widthMm,
+                origH: selArt.heightMm,
+                aspectRatio: Math.max(0.15, selArt.aspectRatio || selArt.widthMm / Math.max(1, selArt.heightMm)),
+              };
+              return;
+            }
+          }
+        }
+
         // 2. Check hit on any Text element (top priority over panels)
         for (let i = activeTexts.length - 1; i >= 0; i--) {
           const txt = activeTexts[i];
@@ -1564,7 +1778,11 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
             mm.y <= txt.y + txt.heightMm + 2
           ) {
             onSelectText?.(txt.id);
+            onSelectArtwork?.(null);
             onSelectPanel?.(null, false);
+            if (manualResizeTarget && (manualResizeTarget.kind !== 'text' || manualResizeTarget.id !== txt.id)) {
+              setManualResizeTarget(null);
+            }
             onBeginTransform?.();
             dragRef.current = {
               kind: 'move-text',
@@ -1577,16 +1795,45 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           }
         }
 
+        // 2b. Check hit on any Artwork / Image element (priority over underlying box panels so you can drag freely!)
+        for (let i = activeArtworks.length - 1; i >= 0; i--) {
+          const art = activeArtworks[i];
+          if (
+            mm.x >= art.x - 2 &&
+            mm.x <= art.x + art.widthMm + 2 &&
+            mm.y >= art.y - 2 &&
+            mm.y <= art.y + art.heightMm + 2
+          ) {
+            onSelectArtwork?.(art.id);
+            onSelectText?.(null);
+            onSelectPanel?.(null, false);
+            if (manualResizeTarget && (manualResizeTarget.kind !== 'artwork' || manualResizeTarget.id !== art.id)) {
+              setManualResizeTarget(null);
+            }
+            onBeginTransform?.();
+            dragRef.current = {
+              kind: 'move-artwork',
+              id: art.id,
+              startMm: mm,
+              origX: art.x,
+              origY: art.y,
+            };
+            return;
+          }
+        }
+
         // 3. Check resize handle of single selected unlocked panel
         if (effectiveSelectedIds.length === 1) {
           const selPanel = panels.find((p) => p.id === effectiveSelectedIds[0] && !p.hidden && !p.locked);
           if (selPanel) {
+            const isEmph = manualResizeTarget?.kind === 'panel' && manualResizeTarget.id === selPanel.id;
             const corner = hitTestCorner(
               mm,
               selPanel.nestedX,
               selPanel.nestedY,
               selPanel.widthMm,
-              selPanel.heightMm
+              selPanel.heightMm,
+              isEmph
             );
             if (corner) {
               onBeginTransform?.();
@@ -1616,6 +1863,10 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
             mm.y <= p.nestedY + p.heightMm
           ) {
             onSelectText?.(null);
+            onSelectArtwork?.(null);
+            if (manualResizeTarget && (manualResizeTarget.kind !== 'panel' || manualResizeTarget.id !== p.id)) {
+              setManualResizeTarget(null);
+            }
             // If clicking an already multi-selected panel without Shift, keep the whole selection to drag together
             const clickingExistingMulti = !additive && selectedIdSet.has(p.id) && effectiveSelectedIds.length > 1;
             if (!clickingExistingMulti) {
@@ -1659,10 +1910,12 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           }
         }
 
-        // Clicked empty canvas -> clear selection & pan
+        // Clicked empty canvas -> clear selection & exit manual resize mode & pan
         if (!additive) {
           onSelectPanel?.(null, false);
           onSelectText?.(null);
+          onSelectArtwork?.(null);
+          setManualResizeTarget(null);
         }
       }
 
@@ -1703,7 +1956,67 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       }
 
       const act = dragRef.current;
-      if (act.kind === 'none') return;
+      if (act.kind === 'none') {
+        if (toolMode === 'edit' && mm && !spacePanActive) {
+          let nextCursor = 'default';
+          if (selectedTextId) {
+            const selTxt = activeTexts.find((t) => t.id === selectedTextId);
+            if (selTxt) {
+              const h = hitTestCorner(
+                mm,
+                selTxt.x,
+                selTxt.y,
+                selTxt.widthMm,
+                selTxt.heightMm,
+                manualResizeTarget?.kind === 'text' && manualResizeTarget.id === selTxt.id
+              );
+              if (h) nextCursor = cursorForHandle(h);
+            }
+          }
+          if (nextCursor === 'default' && selectedArtworkId) {
+            const selArt = activeArtworks.find((a) => a.id === selectedArtworkId);
+            if (selArt) {
+              const h = hitTestCorner(
+                mm,
+                selArt.x,
+                selArt.y,
+                selArt.widthMm,
+                selArt.heightMm,
+                manualResizeTarget?.kind === 'artwork' && manualResizeTarget.id === selArt.id
+              );
+              if (h) nextCursor = cursorForHandle(h);
+            }
+          }
+          if (nextCursor === 'default' && effectiveSelectedIds.length === 1) {
+            const selPanel = panels.find((p) => p.id === effectiveSelectedIds[0] && !p.hidden && !p.locked);
+            if (selPanel) {
+              const h = hitTestCorner(
+                mm,
+                selPanel.nestedX,
+                selPanel.nestedY,
+                selPanel.widthMm,
+                selPanel.heightMm,
+                manualResizeTarget?.kind === 'panel' && manualResizeTarget.id === selPanel.id
+              );
+              if (h) nextCursor = cursorForHandle(h);
+            }
+          }
+          if (nextCursor === 'default') {
+            const overText = activeTexts.some(
+              (t) => mm.x >= t.x - 2 && mm.x <= t.x + t.widthMm + 2 && mm.y >= t.y - 2 && mm.y <= t.y + t.heightMm + 2
+            );
+            const overArt = activeArtworks.some(
+              (a) => mm.x >= a.x - 2 && mm.x <= a.x + a.widthMm + 2 && mm.y >= a.y - 2 && mm.y <= a.y + a.heightMm + 2
+            );
+            const overPanel = panels.some(
+              (p) => !p.hidden && !p.locked && mm.x >= p.nestedX && mm.x <= p.nestedX + p.widthMm && mm.y >= p.nestedY && mm.y <= p.nestedY + p.heightMm
+            );
+            if (overText || overArt || overPanel) nextCursor = 'move';
+          }
+          if (nextCursor !== hoverCursor) setHoverCursor(nextCursor);
+        }
+        return;
+      }
 
       if (act.kind === 'pan') {
         setView((prev) => ({
@@ -1755,31 +2068,82 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       const dx = mm.x - act.startMm.x;
       const dy = mm.y - act.startMm.y;
 
+      const computeResizedBox = (
+        origX: number,
+        origY: number,
+        origW: number,
+        origH: number,
+        corner: HandleCorner,
+        minW: number,
+        minH: number,
+        keepAspect: boolean
+      ) => {
+        let nx = origX;
+        let ny = origY;
+        let nw = origW;
+        let nh = origH;
+        const isCorner = corner.length === 2;
+        const aspect = Math.max(0.15, origW / Math.max(0.5, origH));
+
+        if (corner.includes('e')) nw = Math.max(minW, origW + dx);
+        if (corner.includes('s')) nh = Math.max(minH, origH + dy);
+        if (corner.includes('w')) {
+          nw = Math.max(minW, origW - dx);
+          nx = origX + (origW - nw);
+        }
+        if (corner.includes('n')) {
+          nh = Math.max(minH, origH - dy);
+          ny = origY + (origH - nh);
+        }
+
+        if (keepAspect && isCorner) {
+          const scaleW = nw / Math.max(1, origW);
+          const scaleH = nh / Math.max(1, origH);
+          const dominantScale = Math.abs(scaleW - 1) >= Math.abs(scaleH - 1) ? scaleW : scaleH;
+          nw = Math.max(minW, origW * dominantScale);
+          nh = Math.max(minH, nw / aspect);
+          if (corner.includes('w')) nx = origX + (origW - nw);
+          if (corner.includes('n')) ny = origY + (origH - nh);
+        }
+
+        return {
+          x: Number(nx.toFixed(1)),
+          y: Number(ny.toFixed(1)),
+          w: Number(nw.toFixed(1)),
+          h: Number(nh.toFixed(1)),
+        };
+      };
+
       if (act.kind === 'move-text' && onUpdateText) {
         onUpdateText(act.id, {
           x: Number((act.origX + dx).toFixed(1)),
           y: Number((act.origY + dy).toFixed(1)),
+          attachedPanelId: undefined,
         });
       } else if (act.kind === 'resize-text' && onUpdateText) {
-        let nx = act.origX;
-        let ny = act.origY;
-        let nw = act.origW;
-        let nh = act.origH;
-        if (act.corner.includes('e')) nw = Math.max(10, act.origW + dx);
-        if (act.corner.includes('s')) nh = Math.max(5, act.origH + dy);
-        if (act.corner.includes('w')) {
-          nw = Math.max(10, act.origW - dx);
-          nx = act.origX + (act.origW - nw);
-        }
-        if (act.corner.includes('n')) {
-          nh = Math.max(5, act.origH - dy);
-          ny = act.origY + (act.origH - nh);
-        }
+        const keepRatio = e.shiftKey ? !resizeLockAspect : false;
+        const box = computeResizedBox(act.origX, act.origY, act.origW, act.origH, act.corner, 8, 4, keepRatio);
         onUpdateText(act.id, {
-          x: Number(nx.toFixed(1)),
-          y: Number(ny.toFixed(1)),
-          widthMm: Number(nw.toFixed(1)),
-          heightMm: Number(nh.toFixed(1)),
+          x: box.x,
+          y: box.y,
+          widthMm: box.w,
+          heightMm: box.h,
+        });
+      } else if (act.kind === 'move-artwork' && onUpdateArtwork) {
+        onUpdateArtwork(act.id, {
+          x: Number((act.origX + dx).toFixed(1)),
+          y: Number((act.origY + dy).toFixed(1)),
+          attachedPanelId: undefined,
+        });
+      } else if (act.kind === 'resize-artwork' && onUpdateArtwork) {
+        // Keep aspect ratio on corner drags by default (toggleable or Shift to temporarily invert)
+        const lockNow = e.shiftKey ? !resizeLockAspect : resizeLockAspect;
+        const box = computeResizedBox(act.origX, act.origY, act.origW, act.origH, act.corner, 8, 8, lockNow);
+        onUpdateArtwork(act.id, {
+          x: box.x,
+          y: box.y,
+          widthMm: box.w,
+          heightMm: box.h,
         });
       } else if (act.kind === 'move-panels-multi' && onMovePanelsMulti) {
         onMovePanelsMulti(
@@ -1792,27 +2156,9 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       } else if (act.kind === 'move-panel' && onMovePanel) {
         onMovePanel(act.id, Number((act.origX + dx).toFixed(1)), Number((act.origY + dy).toFixed(1)));
       } else if (act.kind === 'resize-panel' && onResizePanel) {
-        let nx = act.origX;
-        let ny = act.origY;
-        let nw = act.origW;
-        let nh = act.origH;
-        if (act.corner.includes('e')) nw = Math.max(12, act.origW + dx);
-        if (act.corner.includes('s')) nh = Math.max(12, act.origH + dy);
-        if (act.corner.includes('w')) {
-          nw = Math.max(12, act.origW - dx);
-          nx = act.origX + (act.origW - nw);
-        }
-        if (act.corner.includes('n')) {
-          nh = Math.max(12, act.origH - dy);
-          ny = act.origY + (act.origH - nh);
-        }
-        onResizePanel(
-          act.id,
-          Number(nx.toFixed(1)),
-          Number(ny.toFixed(1)),
-          Number(nw.toFixed(1)),
-          Number(nh.toFixed(1))
-        );
+        const lockNow = e.shiftKey ? !resizeLockAspect : manualResizeTarget?.kind === 'panel' ? resizeLockAspect : false;
+        const box = computeResizedBox(act.origX, act.origY, act.origW, act.origH, act.corner, 10, 10, lockNow);
+        onResizePanel(act.id, box.x, box.y, box.w, box.h);
       }
     };
 
@@ -2017,19 +2363,74 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
         >
           <canvas
             ref={canvasRef}
-            className={`w-full h-full block ${
-              toolMode === 'pan' || spacePanActive
-                ? 'cursor-grab active:cursor-grabbing'
-                : toolMode !== 'edit'
-                ? 'cursor-crosshair'
-                : 'cursor-default'
-            }`}
+            style={{
+              cursor:
+                toolMode === 'pan' || spacePanActive
+                  ? 'grab'
+                  : toolMode !== 'edit'
+                  ? 'crosshair'
+                  : hoverCursor,
+            }}
+            className="w-full h-full block"
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
-            onDoubleClick={() => {
+            onDoubleClick={(e) => {
               if (toolMode === 'pen' && draftPoints.length >= 2) {
                 finishPenPath(false);
+                return;
+              }
+              const mm = screenToMm(e.clientX, e.clientY);
+              if (!mm) return;
+              // Double-click any Text, Artwork/Image, or Panel inside 2D -> Enter Manual Resize Mode!
+              for (let i = activeTexts.length - 1; i >= 0; i--) {
+                const txt = activeTexts[i];
+                if (
+                  mm.x >= txt.x - 3 &&
+                  mm.x <= txt.x + txt.widthMm + 3 &&
+                  mm.y >= txt.y - 3 &&
+                  mm.y <= txt.y + txt.heightMm + 3
+                ) {
+                  setToolMode('edit');
+                  onSelectText?.(txt.id);
+                  onSelectArtwork?.(null);
+                  onSelectPanel?.(null, false);
+                  setManualResizeTarget({ kind: 'text', id: txt.id });
+                  return;
+                }
+              }
+              for (let i = activeArtworks.length - 1; i >= 0; i--) {
+                const art = activeArtworks[i];
+                if (
+                  mm.x >= art.x - 3 &&
+                  mm.x <= art.x + art.widthMm + 3 &&
+                  mm.y >= art.y - 3 &&
+                  mm.y <= art.y + art.heightMm + 3
+                ) {
+                  setToolMode('edit');
+                  onSelectArtwork?.(art.id);
+                  onSelectText?.(null);
+                  onSelectPanel?.(null, false);
+                  setManualResizeTarget({ kind: 'artwork', id: art.id });
+                  return;
+                }
+              }
+              for (let i = panels.length - 1; i >= 0; i--) {
+                const p = panels[i];
+                if (p.hidden || p.locked) continue;
+                if (
+                  mm.x >= p.nestedX &&
+                  mm.x <= p.nestedX + p.widthMm &&
+                  mm.y >= p.nestedY &&
+                  mm.y <= p.nestedY + p.heightMm
+                ) {
+                  setToolMode('edit');
+                  onSelectPanel?.(p.id, false);
+                  onSelectText?.(null);
+                  onSelectArtwork?.(null);
+                  setManualResizeTarget({ kind: 'panel', id: p.id });
+                  return;
+                }
               }
             }}
             onPointerLeave={() => {
@@ -2037,8 +2438,157 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
                 dragRef.current = { kind: 'none' };
               }
               setCursorMm(null);
+              setHoverCursor('default');
             }}
           />
+
+          {/* Floating Quick Manual Resize Bar (activated by double-clicking any drawing/image/text in 2D) */}
+          {manualResizeTarget &&
+            (() => {
+              const targetArt =
+                manualResizeTarget.kind === 'artwork'
+                  ? activeArtworks.find((a) => a.id === manualResizeTarget.id)
+                  : undefined;
+              const targetTxt =
+                manualResizeTarget.kind === 'text'
+                  ? activeTexts.find((t) => t.id === manualResizeTarget.id)
+                  : undefined;
+              const targetPanel =
+                manualResizeTarget.kind === 'panel'
+                  ? panels.find((p) => p.id === manualResizeTarget.id && !p.hidden && !p.locked)
+                  : undefined;
+
+              const label = targetArt
+                ? targetArt.name
+                : targetTxt
+                ? targetTxt.text || 'Texto'
+                : targetPanel
+                ? targetPanel.label
+                : null;
+              if (!label) return null;
+
+              const curW = targetArt
+                ? targetArt.widthMm
+                : targetTxt
+                ? targetTxt.widthMm
+                : targetPanel!.widthMm;
+              const curH = targetArt
+                ? targetArt.heightMm
+                : targetTxt
+                ? targetTxt.heightMm
+                : targetPanel!.heightMm;
+              const curX = targetArt
+                ? targetArt.x
+                : targetTxt
+                ? targetTxt.x
+                : targetPanel!.nestedX;
+              const curY = targetArt
+                ? targetArt.y
+                : targetTxt
+                ? targetTxt.y
+                : targetPanel!.nestedY;
+              const aspect = Math.max(0.15, curW / Math.max(0.5, curH));
+
+              const applySize = (nextW: number, nextH: number) => {
+                const wClamped = Number(Math.max(5, Math.min(1200, nextW)).toFixed(1));
+                const hClamped = Number(Math.max(4, Math.min(1200, nextH)).toFixed(1));
+                const cx = curX + curW / 2;
+                const cy = curY + curH / 2;
+                const nx = Number((cx - wClamped / 2).toFixed(1));
+                const ny = Number((cy - hClamped / 2).toFixed(1));
+                onBeginTransform?.();
+                if (targetArt && onUpdateArtwork) {
+                  onUpdateArtwork(targetArt.id, { x: nx, y: ny, widthMm: wClamped, heightMm: hClamped });
+                } else if (targetTxt && onUpdateText) {
+                  onUpdateText(targetTxt.id, { x: nx, y: ny, widthMm: wClamped, heightMm: hClamped });
+                } else if (targetPanel && onResizePanel) {
+                  onResizePanel(targetPanel.id, nx, ny, wClamped, hClamped);
+                }
+              };
+
+              return (
+                <div className="absolute top-8 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg border border-purple-400/70 surface-panel shadow-2xl text-[11px]">
+                  <span className="flex items-center gap-1.5 font-semibold text-purple-300 max-w-[140px] truncate">
+                    <Move className="w-3.5 h-3.5 shrink-0" />
+                    {label}
+                  </span>
+
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] text-subtle">L:</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={1200}
+                      step={1}
+                      value={Number(curW.toFixed(1))}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (!Number.isFinite(val) || val < 5) return;
+                        applySize(val, resizeLockAspect ? val / aspect : curH);
+                      }}
+                      className="w-16 px-1.5 py-0.5 rounded border border-hairline surface-elevated font-mono tabular-nums text-[11px]"
+                    />
+                    <span className="text-[10px] text-subtle">× A:</span>
+                    <input
+                      type="number"
+                      min={4}
+                      max={1200}
+                      step={1}
+                      value={Number(curH.toFixed(1))}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (!Number.isFinite(val) || val < 4) return;
+                        applySize(resizeLockAspect ? val * aspect : curW, val);
+                      }}
+                      className="w-16 px-1.5 py-0.5 rounded border border-hairline surface-elevated font-mono tabular-nums text-[11px]"
+                    />
+                    <span className="text-[10px] text-subtle">mm</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setResizeLockAspect((v) => !v)}
+                    title={resizeLockAspect ? 'Proporção travada (clique para liberar)' : 'Proporção livre (clique para travar)'}
+                    className={`p-1 rounded border transition-colors ${
+                      resizeLockAspect
+                        ? 'border-purple-400/60 bg-purple-500/20 text-purple-200'
+                        : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {resizeLockAspect ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                  </button>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => applySize(curW * 0.9, curH * 0.9)}
+                      className="px-1.5 py-0.5 rounded border border-hairline surface-elevated hover:border-[var(--accent)] font-mono text-[10px]"
+                    >
+                      -10%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applySize(curW * 1.1, curH * 1.1)}
+                      className="px-1.5 py-0.5 rounded border border-hairline surface-elevated hover:border-[var(--accent)] font-mono text-[10px]"
+                    >
+                      +10%
+                    </button>
+                  </div>
+
+                  <span className="hidden md:inline text-[10px] text-subtle">
+                    Arraste as alças ou o desenho
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => setManualResizeTarget(null)}
+                    className="px-2 py-0.5 rounded bg-[var(--accent)] text-white font-medium text-[10px]"
+                  >
+                    Concluir
+                  </button>
+                </div>
+              );
+            })()}
 
           {toolMode === 'lasso' && (
             <div className="absolute bottom-3 left-10 z-20 flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--accent)] surface-panel text-[11px] shadow-lg">
