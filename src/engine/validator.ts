@@ -12,6 +12,7 @@ import {
   SheetConfig,
   ValidationIssue,
 } from '../types/cad';
+import { computeSafeSlotWidthMm } from './boxGenerator';
 import { chainOpenContours, tagInnerHoles } from './cadParsers';
 import { DEFAULT_SHEET_CONFIG, getTotalSheetCount, packPanelsIntoSheets } from './sheetEngine';
 import {
@@ -569,8 +570,10 @@ export function validatePanels(
         const minMargin = Math.min(pMinX, pMinY, panel.widthMm - pMaxX, panel.heightMm - pMaxY);
 
         if (maxDim > minDim * 1.8 && Math.abs(minDim - material.thicknessMm) < 1.1) {
-          const targetSlotW = Math.max(0.5, material.thicknessMm - material.kerfMm);
-          const diff = minDim - targetSlotW;
+          // GOLDEN RULE: mortise slots MUST NEVER be smaller than programmed material thickness,
+          // and must carry a light positive clearance (target = thickness + 0.10 mm).
+          const targetSlotW = computeSafeSlotWidthMm(material.thicknessMm, 0.10);
+          const clearanceOverMat = minDim - material.thicknessMm;
 
           if (isRectLike) {
             allSlots.push({
@@ -587,46 +590,46 @@ export function validatePanels(
             });
           }
 
-          if (diff < -0.22) {
+          if (clearanceOverMat < -0.005) {
             issues.push({
               id: `slot-tight-${panel.id}-${path.id}`,
               ruleCode: 'SLOT_KERF_MISMATCH',
               severity: 'critical',
-              title: 'Rasgo apertado demais (risco de quebra)',
-              message: `Rasgo de ${minDim.toFixed(2)} mm em "${panel.label}" está ${Math.abs(diff).toFixed(2)} mm menor que a espessura compensada (${targetSlotW.toFixed(2)} mm) — vai rachar o material na montagem.`,
+              title: 'Furo/rasgo menor que a espessura da madeira (bloqueado)',
+              message: `Rasgo de ${minDim.toFixed(2)} mm em "${panel.label}" está ${Math.abs(clearanceOverMat).toFixed(2)} mm abaixo da espessura programada (${material.thicknessMm.toFixed(2)} mm) — o encaixe ficará apertado ou vai quebrar a peça.`,
               suggestedFix: isRectLike
-                ? `Clique em Auto-Corrigir para calibrar o rasgo para ${targetSlotW.toFixed(2)} mm (kerf ${material.kerfMm.toFixed(2)} mm).`
-                : 'Ajuste a largura do rasgo para a espessura do material descontando o kerf.',
+                ? `Clique em Auto-Corrigir para abrir o rasgo para ${targetSlotW.toFixed(2)} mm (${material.thicknessMm.toFixed(2)} mm + folga leve de 0,10 mm).`
+                : `Aumente a largura do rasgo para no mínimo ${targetSlotW.toFixed(2)} mm.`,
               locationMm: { x: panel.nestedX + (pMinX + pMaxX) / 2, y: panel.nestedY + (pMinY + pMaxY) / 2 },
               panelId: panel.id,
               sheetIndex: pSheet,
               autoFixable: isRectLike,
             });
-          } else if (diff > 0.35) {
+          } else if (clearanceOverMat < 0.03) {
+            issues.push({
+              id: `slot-snug-${panel.id}-${path.id}`,
+              ruleCode: 'SLOT_KERF_MISMATCH',
+              severity: 'warning',
+              title: 'Furo/rasgo muito justo (sem folga leve)',
+              message: `Rasgo de ${minDim.toFixed(2)} mm em "${panel.label}" está praticamente sem folga para ${material.name} (${material.thicknessMm.toFixed(2)} mm).`,
+              suggestedFix: isRectLike
+                ? `Clique em Auto-Corrigir para aplicar folga leve padrão (${targetSlotW.toFixed(2)} mm).`
+                : `Adicione folga leve de +0,05 a +0,15 mm acima da espessura da madeira.`,
+              locationMm: { x: panel.nestedX + (pMinX + pMaxX) / 2, y: panel.nestedY + (pMinY + pMaxY) / 2 },
+              panelId: panel.id,
+              sheetIndex: pSheet,
+              autoFixable: isRectLike,
+            });
+          } else if (clearanceOverMat > 0.55) {
             issues.push({
               id: `slot-loose-crit-${panel.id}-${path.id}`,
               ruleCode: 'SLOT_KERF_MISMATCH',
               severity: 'critical',
               title: 'Rasgo folgado demais (encaixe não trava)',
-              message: `Rasgo de ${minDim.toFixed(2)} mm em "${panel.label}" para ${material.name} (${material.thicknessMm.toFixed(2)} mm) tem folga excessiva de +${diff.toFixed(2)} mm.`,
+              message: `Rasgo de ${minDim.toFixed(2)} mm em "${panel.label}" para ${material.name} (${material.thicknessMm.toFixed(2)} mm) tem folga excessiva de +${clearanceOverMat.toFixed(2)} mm.`,
               suggestedFix: isRectLike
-                ? `Clique em Auto-Corrigir para ajustar o rasgo para ${targetSlotW.toFixed(2)} mm com encaixe firme.`
-                : 'Reduza a largura do rasgo para travar na espessura do material.',
-              locationMm: { x: panel.nestedX + (pMinX + pMaxX) / 2, y: panel.nestedY + (pMinY + pMaxY) / 2 },
-              panelId: panel.id,
-              sheetIndex: pSheet,
-              autoFixable: isRectLike,
-            });
-          } else if (diff > 0.16) {
-            issues.push({
-              id: `slot-${panel.id}-${path.id}`,
-              ruleCode: 'SLOT_KERF_MISMATCH',
-              severity: 'warning',
-              title: 'Rasgo sem compensação de kerf (encaixe folgado)',
-              message: `Rasgo de ${minDim.toFixed(2)} mm em "${panel.label}" para material de ${material.thicknessMm.toFixed(2)} mm (kerf ${material.kerfMm.toFixed(2)} mm) ficará folgado em ~${diff.toFixed(2)} mm.`,
-              suggestedFix: isRectLike
-                ? `Clique em Auto-Corrigir para compensar o kerf (${targetSlotW.toFixed(2)} mm).`
-                : 'Ative a compensação de kerf no projeto.',
+                ? `Clique em Auto-Corrigir para ajustar o rasgo para ${targetSlotW.toFixed(2)} mm com folga leve controlada.`
+                : 'Reduza a largura do rasgo para a espessura da madeira + folga leve.',
               locationMm: { x: panel.nestedX + (pMinX + pMaxX) / 2, y: panel.nestedY + (pMinY + pMaxY) / 2 },
               panelId: panel.id,
               sheetIndex: pSheet,
@@ -960,9 +963,9 @@ export function autoFixPanels(
       };
     }
 
-    // 6. Auto-compensate rectangular kerf slots (SLOT_KERF_MISMATCH) while preserving 0.000 mm closure
+    // 6. Auto-calibrate rectangular mortise slots (NEVER < thickness, always light positive clearance +0.10 mm!)
     if (material && !isCalibrationOrTestPanel(tempPanel)) {
-      const targetSlotW = Math.max(0.5, material.thicknessMm - material.kerfMm);
+      const targetSlotW = computeSafeSlotWidthMm(material.thicknessMm, 0.10);
       tempPanel = {
         ...tempPanel,
         paths: tempPanel.paths.map((p) => {
@@ -973,8 +976,9 @@ export function autoFixPanels(
           const minDim = Math.min(b.width, b.height);
           const maxDim = Math.max(b.width, b.height);
           if (maxDim <= minDim * 1.8 || Math.abs(minDim - material.thicknessMm) >= 1.1) return p;
-          const diff = minDim - targetSlotW;
-          if (diff <= 0.16 && diff >= -0.22) return p;
+          const clearanceOverMat = minDim - material.thicknessMm;
+          // Only adjust if undersized/too tight (< +0.03 mm) or excessively loose (> +0.55 mm)
+          if (clearanceOverMat >= 0.03 && clearanceOverMat <= 0.55) return p;
 
           const scaleX = b.width < b.height ? targetSlotW / Math.max(0.1, b.width) : 1;
           const scaleY = b.height <= b.width ? targetSlotW / Math.max(0.1, b.height) : 1;

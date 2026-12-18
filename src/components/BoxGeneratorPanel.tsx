@@ -33,6 +33,9 @@ import {
   ParametricModelSpec,
 } from '../types/cad';
 import {
+  computeSafeSlotWidthMm,
+  computeSafeTabKerfExpandMm,
+  getClearanceOffset,
   getEffectiveClearanceOffset,
   resolveEffectiveFingerWidth,
 } from '../engine/boxGenerator';
@@ -342,22 +345,22 @@ function resolveFitStrength(spec: ParametricBoxSpec): number {
   if (typeof spec.fitStrength === 'number' && Number.isFinite(spec.fitStrength)) {
     return Math.max(-1, Math.min(1, spec.fitStrength));
   }
-  if (spec.fitMode === 'press') return 0.4;
+  if (spec.fitMode === 'press') return 0.75;
   if (spec.fitMode === 'slip') return -0.85;
-  return -0.15;
+  return 0;
 }
 
 function getFitLabel(strength: number): string {
-  if (strength <= -0.6) return 'Bem Folgado';
-  if (strength <= -0.2) return 'Folgado';
-  if (strength < 0.2) return 'Padrão';
-  if (strength < 0.65) return 'Firme';
-  return 'Mais Apertado';
+  if (strength <= -0.6) return 'Folgado (+0,20 mm)';
+  if (strength <= -0.2) return 'Leve+ (+0,15 mm)';
+  if (strength < 0.25) return 'Folga Leve (+0,10 mm)';
+  if (strength < 0.7) return 'Firme (+0,07 mm)';
+  return 'Justo Seguro (+0,05 mm)';
 }
 
 function fitModeFromStrength(strength: number): FitMode {
   if (strength <= -0.35) return 'slip';
-  if (strength >= 0.2) return 'press';
+  if (strength >= 0.45) return 'press';
   return 'glue';
 }
 
@@ -482,10 +485,11 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
   const effectiveFingerWidth = resolveEffectiveFingerWidth(spec, t);
 
   const clearance = getEffectiveClearanceOffset(spec);
-  const kerfAdj = spec.kerfCompensation ? material.kerfMm - clearance : 0;
+  const kerfAdj = computeSafeTabKerfExpandMm(material.kerfMm, clearance, spec.kerfCompensation);
+  const programmedSlotMm = computeSafeSlotWidthMm(t, clearance);
   const tabW = effectiveFingerWidth + kerfAdj;
-  const slotW = effectiveFingerWidth - kerfAdj;
-  const effectiveFit = (slotW + material.kerfMm) - (tabW - material.kerfMm);
+  const slotW = effectiveFingerWidth + clearance;
+  const effectiveFit = programmedSlotMm - t;
 
   const update = <K extends keyof ParametricBoxSpec>(key: K, value: ParametricBoxSpec[K]) => {
     onChangeSpec({ ...spec, [key]: value });
@@ -929,9 +933,9 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                 aria-label="Aperto do encaixe"
               />
               <div className="flex items-center justify-between text-[10px] text-subtle">
-                <span>Folgado (Cola)</span>
-                <span>Padrão</span>
-                <span>Mais Apertado</span>
+                <span>Folgado (+0,22)</span>
+                <span>Folga Leve (+0,10)</span>
+                <span>Firme (+0,05)</span>
               </div>
             </div>
 
@@ -1001,9 +1005,8 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                 <text x="114" y="12" fill="currentColor" fontSize="8.5" fontFamily="JetBrains Mono, monospace" opacity="0.85">
                   Kerf {material.kerfMm.toFixed(2)} mm · Spot {machine.spotSizeMm} mm
                 </text>
-                <text x="10" y="53" fill="currentColor" fontSize="8" fontFamily="JetBrains Mono, monospace" opacity="0.7">
-                  Macho: {tabW.toFixed(2)}mm · Rasgo: {slotW.toFixed(2)}mm · Folga final: {effectiveFit >= 0 ? '+' : ''}
-                  {effectiveFit.toFixed(2)}mm
+                <text x="10" y="53" fill="currentColor" fontSize="7.8" fontFamily="JetBrains Mono, monospace" opacity="0.8">
+                  Furo: {programmedSlotMm.toFixed(2)}mm (≥{t.toFixed(1)}mm · +{effectiveFit.toFixed(2)}mm) · Dente: {tabW.toFixed(2)}→{slotW.toFixed(2)}mm
                 </text>
               </svg>
             </div>
@@ -1378,20 +1381,25 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
             </div>
 
             <div>
-              <span className="block text-[10.5px] text-muted mb-1">Aperto dos Encaixes</span>
+              <div className="flex items-center justify-between text-[10.5px] text-muted mb-1">
+                <span>Folga dos Furos/Encaixes</span>
+                <span className="font-mono text-[10px] text-emerald-400">
+                  Furo {computeSafeSlotWidthMm(t, getClearanceOffset(traySpec.fitMode)).toFixed(2)} mm (≥ {t.toFixed(1)} mm)
+                </span>
+              </div>
               <div className="grid grid-cols-3 gap-1">
                 {(
                   [
-                    { id: 'press', label: 'Pressão' },
-                    { id: 'glue', label: 'Cola' },
-                    { id: 'slip', label: 'Folgado' },
+                    { id: 'press', label: 'Firme (+0,05)' },
+                    { id: 'glue', label: 'Leve (+0,10)' },
+                    { id: 'slip', label: 'Folgado (+0,20)' },
                   ] as Array<{ id: FitMode; label: string }>
                 ).map((mode) => (
                   <button
                     key={mode.id}
                     type="button"
                     onClick={() => updateTray({ fitMode: mode.id })}
-                    className={`py-1 px-2 rounded border text-[10.5px] font-medium transition-colors ${
+                    className={`py-1 px-1.5 rounded border text-[10px] font-medium transition-colors ${
                       traySpec.fitMode === mode.id
                         ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                         : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
@@ -1851,20 +1859,25 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
             </div>
 
             <div>
-              <span className="block text-[10.5px] text-muted mb-1">Aperto dos Encaixes</span>
+              <div className="flex items-center justify-between text-[10.5px] text-muted mb-1">
+                <span>Folga dos Furos/Encaixes</span>
+                <span className="font-mono text-[10px] text-emerald-400">
+                  Furo {computeSafeSlotWidthMm(t, getClearanceOffset(modelSpec.fitMode)).toFixed(2)} mm (≥ {t.toFixed(1)} mm)
+                </span>
+              </div>
               <div className="grid grid-cols-3 gap-1">
                 {(
                   [
-                    { id: 'press', label: 'Pressão' },
-                    { id: 'glue', label: 'Cola' },
-                    { id: 'slip', label: 'Folgado' },
+                    { id: 'press', label: 'Firme (+0,05)' },
+                    { id: 'glue', label: 'Leve (+0,10)' },
+                    { id: 'slip', label: 'Folgado (+0,20)' },
                   ] as Array<{ id: FitMode; label: string }>
                 ).map((mode) => (
                   <button
                     key={mode.id}
                     type="button"
                     onClick={() => updateModel({ fitMode: mode.id })}
-                    className={`py-1 px-2 rounded border text-[10.5px] font-medium transition-colors ${
+                    className={`py-1 px-1.5 rounded border text-[10px] font-medium transition-colors ${
                       modelSpec.fitMode === mode.id
                         ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                         : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'

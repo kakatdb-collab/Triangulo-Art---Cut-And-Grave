@@ -10,7 +10,12 @@ import {
   SheetConfig,
   VectorPath,
 } from '../types/cad';
-import { createTextVectorPaths, getClearanceOffset } from './boxGenerator';
+import {
+  computeSafeSlotWidthMm,
+  computeSafeTabKerfExpandMm,
+  createTextVectorPaths,
+  getClearanceOffset,
+} from './boxGenerator';
 import { DEFAULT_SHEET_CONFIG, packPanelsIntoSheets } from './sheetEngine';
 
 export interface ParametricModelMeta {
@@ -63,7 +68,7 @@ export const PARAMETRIC_MODELS_CATALOG: ParametricModelMeta[] = [
       coffeePodKind: 'nespresso',
       cableSlot: true,
       engraveText: 'STUDIO',
-      fitMode: 'press',
+      fitMode: 'glue',
       kerfCompensation: true,
       partSpacingMm: 5,
     },
@@ -91,7 +96,7 @@ export const PARAMETRIC_MODELS_CATALOG: ParametricModelMeta[] = [
       coffeePodKind: 'nespresso',
       cableSlot: false,
       engraveText: 'GAMER SETUP',
-      fitMode: 'press',
+      fitMode: 'glue',
       kerfCompensation: true,
       partSpacingMm: 5,
     },
@@ -119,7 +124,7 @@ export const PARAMETRIC_MODELS_CATALOG: ParametricModelMeta[] = [
       coffeePodKind: 'nespresso',
       cableSlot: false,
       engraveText: 'MEU ESCRITÓRIO',
-      fitMode: 'press',
+      fitMode: 'glue',
       kerfCompensation: true,
       partSpacingMm: 5,
     },
@@ -147,7 +152,7 @@ export const PARAMETRIC_MODELS_CATALOG: ParametricModelMeta[] = [
       coffeePodKind: 'nespresso',
       cableSlot: true,
       engraveText: '',
-      fitMode: 'press',
+      fitMode: 'glue',
       kerfCompensation: true,
       partSpacingMm: 5,
     },
@@ -175,7 +180,7 @@ export const PARAMETRIC_MODELS_CATALOG: ParametricModelMeta[] = [
       coffeePodKind: 'nespresso',
       cableSlot: false,
       engraveText: 'LAR DOCE LAR',
-      fitMode: 'press',
+      fitMode: 'glue',
       kerfCompensation: true,
       partSpacingMm: 5,
     },
@@ -203,7 +208,7 @@ export const PARAMETRIC_MODELS_CATALOG: ParametricModelMeta[] = [
       coffeePodKind: 'nespresso',
       cableSlot: false,
       engraveText: 'CANTINHO DO CAFÉ',
-      fitMode: 'press',
+      fitMode: 'glue',
       kerfCompensation: true,
       partSpacingMm: 5,
     },
@@ -531,9 +536,14 @@ function addCenteredEngraveText(
 function getJointCalibration(material: MaterialPreset, spec: ParametricModelSpec) {
   const t = Math.max(1.5, Math.min(12, material.thicknessMm));
   const clearance = getClearanceOffset(spec.fitMode);
-  const kerfAdj = spec.kerfCompensation ? material.kerfMm - clearance : 0;
-  const slotT = r3(Math.max(0.8, t - kerfAdj));
-  return { t, kerfAdj, slotT };
+  const kerfAdj = computeSafeTabKerfExpandMm(material.kerfMm, clearance, spec.kerfCompensation);
+  // HARD GUARANTEE: mortise slot thickness is NEVER below material thickness `t`!
+  const slotT = computeSafeSlotWidthMm(t, clearance);
+  const slotSpan = (iv: TabInterval) => ({
+    s: r3(iv.start - clearance * 0.5),
+    len: r3(Math.max(2.0, iv.end - iv.start + clearance)),
+  });
+  return { t, kerfAdj, slotT, clearance, slotSpan };
 }
 
 // ─── MODEL 1: Suporte de Celular & Tablet ─────────────────────────────────────
@@ -542,21 +552,23 @@ function buildPhoneStandPanels(
   spec: ParametricModelSpec,
   material: MaterialPreset
 ): CadPanel[] {
-  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const { t, kerfAdj, slotT, clearance } = getJointCalibration(material, spec);
   const W = Math.max(70, Math.min(220, spec.widthMm));
   const D = Math.max(75, Math.min(165, spec.depthMm));
   const H = Math.max(105, Math.min(240, spec.heightMm));
   const tabW = r3(Math.max(18, Math.min(30, D * 0.28)));
+  const slotTabW = r3(tabW + clearance);
   const halfK = kerfAdj / 2;
 
   const sideOffsetX = r3(Math.max(16, Math.min(W * 0.24, 34)));
   const leftSlotX = sideOffsetX;
   const rightSlotX = W - sideOffsetX - slotT;
-  const baseSideSlotY = r3((D - tabW) / 2);
+  const baseSideSlotY = r3((D - slotTabW) / 2);
   const rearSlotY = r3(D - Math.max(12, t * 3.5) - slotT);
   const rearTabX0 = r3((W - tabW) / 2);
+  const rearSlotX0 = r3((W - slotTabW) / 2);
 
-  // 1. Base Plana (W × D) with 2 side cradle slots + 1 rear brace slot (all exact tabW!)
+  // 1. Base Plana (W × D) with 2 side cradle slots + 1 rear brace slot (positive light clearance!)
   const basePaths: VectorPath[] = [
     {
       id: 'phone-base-outer',
@@ -566,9 +578,9 @@ function buildPhoneStandPanels(
       isHole: false,
       points: makeRoundedRectPoints(0, 0, W, D, 10),
     },
-    makeRectPath('phone-base-slot-l', leftSlotX, baseSideSlotY, slotT, tabW, true),
-    makeRectPath('phone-base-slot-r', rightSlotX, baseSideSlotY, slotT, tabW, true),
-    makeRectPath('phone-base-slot-back', rearTabX0, rearSlotY, tabW, slotT, true),
+    makeRectPath('phone-base-slot-l', leftSlotX, baseSideSlotY, slotT, slotTabW, true),
+    makeRectPath('phone-base-slot-r', rightSlotX, baseSideSlotY, slotT, slotTabW, true),
+    makeRectPath('phone-base-slot-back', rearSlotX0, rearSlotY, slotTabW, slotT, true),
   ];
 
   // 2 & 3. Lateral Apoio Esq. & Dir. (angled ergonomic phone cradle with bottom tabW × t)
@@ -710,16 +722,17 @@ function buildHeadphoneStandPanels(
   spec: ParametricModelSpec,
   material: MaterialPreset
 ): CadPanel[] {
-  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const { t, kerfAdj, slotT, clearance } = getJointCalibration(material, spec);
   const W = Math.max(105, Math.min(185, spec.widthMm));
   const D = Math.max(95, Math.min(165, spec.depthMm));
   const H = Math.max(185, Math.min(285, spec.heightMm));
   const cradleW = Math.max(44, Math.min(82, spec.frontHeightMm || 54));
   const stemW = Math.max(36, Math.min(54, W * 0.34));
   const tabW = r3(Math.max(16, Math.min(26, stemW * 0.56)));
+  const slotTabW = r3(tabW + clearance);
 
-  // 1. Base Pesada (W × D) with 1 main stem slot + 1 perpendicular brace slot (both length = tabW)
-  const mainSlotX = r3((W - tabW) / 2);
+  // 1. Base Pesada (W × D) with 1 main stem slot + 1 perpendicular brace slot (positive light clearance!)
+  const mainSlotX = r3((W - slotTabW) / 2);
   const mainSlotY = r3(D * 0.52 - slotT / 2);
   const braceSlotX = r3(W / 2 - slotT / 2);
   const braceSlotY = r3(mainSlotY + slotT + 10);
@@ -733,8 +746,8 @@ function buildHeadphoneStandPanels(
       isHole: false,
       points: makeRoundedRectPoints(0, 0, W, D, 14),
     },
-    makeRectPath('hs-base-slot-stem', mainSlotX, mainSlotY, tabW, slotT, true),
-    makeRectPath('hs-base-slot-brace', braceSlotX, braceSlotY, slotT, tabW, true),
+    makeRectPath('hs-base-slot-stem', mainSlotX, mainSlotY, slotTabW, slotT, true),
+    makeRectPath('hs-base-slot-brace', braceSlotX, braceSlotY, slotT, slotTabW, true),
   ];
   addCenteredEngraveText(basePaths, spec.engraveText, W / 2, D * 0.24, W - 26, 12, 'hs-txt');
 
@@ -799,9 +812,9 @@ function buildHeadphoneStandPanels(
     },
     makeRectPath(
       'hs-cradle-slot',
-      (cradleW - tabW) / 2,
+      (cradleW - slotTabW) / 2,
       (cradleD - slotT) / 2,
-      tabW,
+      slotTabW,
       slotT,
       true
     ),
@@ -884,7 +897,7 @@ function buildDeskOrganizerPanels(
   spec: ParametricModelSpec,
   material: MaterialPreset
 ): CadPanel[] {
-  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const { t, kerfAdj, slotT, slotSpan } = getJointCalibration(material, spec);
   const W = Math.max(120, Math.min(300, spec.widthMm));
   const D = Math.max(80, Math.min(180, spec.depthMm));
   const HBack = Math.max(85, Math.min(165, spec.heightMm));
@@ -991,8 +1004,9 @@ function buildDeskOrganizerPanels(
   ];
   divXs.forEach((dx, idx) => {
     divBaseTabs.forEach((iv, j) => {
+      const { s, len } = slotSpan(iv);
       cleanBasePaths.push(
-        makeRectPath(`desk-base-dslot-${idx}-${j}`, dx - inset - slotT / 2, iv.start, slotT, iv.end - iv.start, true)
+        makeRectPath(`desk-base-dslot-${idx}-${j}`, dx - inset - slotT / 2, s, slotT, len, true)
       );
     });
   });
@@ -1000,15 +1014,18 @@ function buildDeskOrganizerPanels(
   // Clean Back Wall (W × HBack)
   const cleanBackPaths: VectorPath[] = [makeRectPath('desk-back-outer', 0, 0, W, HBack, false)];
   fbTabs.forEach((iv, i) => {
-    cleanBackPaths.push(makeRectPath(`desk-back-bslot-${i}`, iv.start, HBack - baseLift - slotT, iv.end - iv.start, slotT, true));
+    const { s, len } = slotSpan(iv);
+    cleanBackPaths.push(makeRectPath(`desk-back-bslot-${i}`, s, HBack - baseLift - slotT, len, slotT, true));
   });
   backCornerTabs.forEach((iv, i) => {
-    cleanBackPaths.push(makeRectPath(`desk-back-lslot-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
-    cleanBackPaths.push(makeRectPath(`desk-back-rslot-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+    const { s, len } = slotSpan(iv);
+    cleanBackPaths.push(makeRectPath(`desk-back-lslot-${i}`, inset, s, slotT, len, true));
+    cleanBackPaths.push(makeRectPath(`desk-back-rslot-${i}`, W - inset - slotT, s, slotT, len, true));
   });
   divXs.forEach((dx, idx) => {
     divBackTabs.forEach((iv, j) => {
-      cleanBackPaths.push(makeRectPath(`desk-back-dslot-${idx}-${j}`, dx - slotT / 2, iv.start, slotT, iv.end - iv.start, true));
+      const { s, len } = slotSpan(iv);
+      cleanBackPaths.push(makeRectPath(`desk-back-dslot-${idx}-${j}`, dx - slotT / 2, s, slotT, len, true));
     });
   });
   addCenteredEngraveText(cleanBackPaths, spec.engraveText, W / 2, 16, W - 2 * inset - 24, 11, 'desk-txt');
@@ -1016,15 +1033,18 @@ function buildDeskOrganizerPanels(
   // Clean Front Wall (W × HFront)
   const cleanFrontPaths: VectorPath[] = [makeRectPath('desk-front-outer', 0, 0, W, HFront, false)];
   fbTabs.forEach((iv, i) => {
-    cleanFrontPaths.push(makeRectPath(`desk-front-bslot-${i}`, iv.start, HFront - baseLift - slotT, iv.end - iv.start, slotT, true));
+    const { s, len } = slotSpan(iv);
+    cleanFrontPaths.push(makeRectPath(`desk-front-bslot-${i}`, s, HFront - baseLift - slotT, len, slotT, true));
   });
   frontCornerTabs.forEach((iv, i) => {
-    cleanFrontPaths.push(makeRectPath(`desk-front-lslot-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
-    cleanFrontPaths.push(makeRectPath(`desk-front-rslot-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+    const { s, len } = slotSpan(iv);
+    cleanFrontPaths.push(makeRectPath(`desk-front-lslot-${i}`, inset, s, slotT, len, true));
+    cleanFrontPaths.push(makeRectPath(`desk-front-rslot-${i}`, W - inset - slotT, s, slotT, len, true));
   });
   divXs.forEach((dx, idx) => {
     divFrontTabs.forEach((iv, j) => {
-      cleanFrontPaths.push(makeRectPath(`desk-front-dslot-${idx}-${j}`, dx - slotT / 2, iv.start, slotT, iv.end - iv.start, true));
+      const { s, len } = slotSpan(iv);
+      cleanFrontPaths.push(makeRectPath(`desk-front-dslot-${idx}-${j}`, dx - slotT / 2, s, slotT, len, true));
     });
   });
 
@@ -1042,8 +1062,9 @@ function buildDeskOrganizerPanels(
       { id: `desk-side-${side}-outer`, layerId: 'layer-cut', role: 'cut', closed: true, isHole: false, points: outline },
     ];
     lrTabs.forEach((iv, i) => {
+      const { s, len } = slotSpan(iv);
       sPaths.push(
-        makeRectPath(`desk-side-${side}-bslot-${i}`, iv.start, HBack - baseLift - slotT, iv.end - iv.start, slotT, true)
+        makeRectPath(`desk-side-${side}-bslot-${i}`, s, HBack - baseLift - slotT, len, slotT, true)
       );
     });
     const x3D = isLeft ? -(W / 2 - inset - t / 2) : W / 2 - inset - t / 2;
@@ -1273,7 +1294,7 @@ function buildTableLampPanels(
   spec: ParametricModelSpec,
   material: MaterialPreset
 ): CadPanel[] {
-  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const { t, kerfAdj, slotT, slotSpan } = getJointCalibration(material, spec);
   const W = Math.max(88, Math.min(175, spec.widthMm));
   const H = Math.max(130, Math.min(265, spec.heightMm));
   const socketD = Math.max(24, Math.min(W * 0.52, spec.socketDiameterMm || 38));
@@ -1330,13 +1351,15 @@ function buildTableLampPanels(
     const isFront = side === 'front';
     const fPaths: VectorPath[] = [makeRectPath(`lamp-${side}-outer`, 0, 0, W, H, false)];
     capTabs.forEach((iv, i) => {
-      const sx = inset + iv.start;
-      fPaths.push(makeRectPath(`lamp-${side}-top-${i}`, sx, ringLift, iv.end - iv.start, slotT, true));
-      fPaths.push(makeRectPath(`lamp-${side}-bot-${i}`, sx, H - ringLift - slotT, iv.end - iv.start, slotT, true));
+      const { s, len } = slotSpan(iv);
+      const sx = inset + s;
+      fPaths.push(makeRectPath(`lamp-${side}-top-${i}`, sx, ringLift, len, slotT, true));
+      fPaths.push(makeRectPath(`lamp-${side}-bot-${i}`, sx, H - ringLift - slotT, len, slotT, true));
     });
     sideVertTabs.forEach((iv, i) => {
-      fPaths.push(makeRectPath(`lamp-${side}-l-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
-      fPaths.push(makeRectPath(`lamp-${side}-r-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+      const { s, len } = slotSpan(iv);
+      fPaths.push(makeRectPath(`lamp-${side}-l-${i}`, inset, s, slotT, len, true));
+      fPaths.push(makeRectPath(`lamp-${side}-r-${i}`, W - inset - slotT, s, slotT, len, true));
     });
     // Optional rear cable pass-through hole near bottom with generous wall bridge for all thicknesses
     if (!isFront && spec.cableSlot) {
@@ -1382,8 +1405,9 @@ function buildTableLampPanels(
       { id: `lamp-${side}-outer`, layerId: 'layer-cut', role: 'cut', closed: true, isHole: false, points: sOutline },
     ];
     capTabs.forEach((iv, i) => {
-      sPaths.push(makeRectPath(`lamp-${side}-top-${i}`, iv.start, ringLift, iv.end - iv.start, slotT, true));
-      sPaths.push(makeRectPath(`lamp-${side}-bot-${i}`, iv.start, H - ringLift - slotT, iv.end - iv.start, slotT, true));
+      const { s, len } = slotSpan(iv);
+      sPaths.push(makeRectPath(`lamp-${side}-top-${i}`, s, ringLift, len, slotT, true));
+      sPaths.push(makeRectPath(`lamp-${side}-bot-${i}`, s, H - ringLift - slotT, len, slotT, true));
     });
     addLampCutoutPattern(
       sPaths,
@@ -1453,7 +1477,7 @@ function buildKeyHolderPanels(
   spec: ParametricModelSpec,
   material: MaterialPreset
 ): CadPanel[] {
-  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const { t, kerfAdj, slotT, slotSpan } = getJointCalibration(material, spec);
   const W = Math.max(170, Math.min(310, spec.widthMm));
   const pocketD = Math.max(40, Math.min(76, spec.depthMm));
   const H = Math.max(135, Math.min(220, spec.heightMm));
@@ -1490,11 +1514,13 @@ function buildKeyHolderPanels(
     makeCircleHole('key-mount-r', W - 18, 18, 2.6, 20),
   ];
   shelfTabs.forEach((iv, i) => {
-    backPaths.push(makeRectPath(`key-back-shelf-${i}`, iv.start, shelfYOnBack, iv.end - iv.start, slotT, true));
+    const { s, len } = slotSpan(iv);
+    backPaths.push(makeRectPath(`key-back-shelf-${i}`, s, shelfYOnBack, len, slotT, true));
   });
   sideVertTabs.forEach((iv, i) => {
-    backPaths.push(makeRectPath(`key-back-l-${i}`, inset, pocketTopOnBack + iv.start, slotT, iv.end - iv.start, true));
-    backPaths.push(makeRectPath(`key-back-r-${i}`, W - inset - slotT, pocketTopOnBack + iv.start, slotT, iv.end - iv.start, true));
+    const { s, len } = slotSpan(iv);
+    backPaths.push(makeRectPath(`key-back-l-${i}`, inset, pocketTopOnBack + s, slotT, len, true));
+    backPaths.push(makeRectPath(`key-back-r-${i}`, W - inset - slotT, pocketTopOnBack + s, slotT, len, true));
   });
   addCenteredEngraveText(backPaths, spec.engraveText, W / 2, Math.max(30, pocketTopOnBack * 0.5), W - 56, 15, 'key-txt');
 
@@ -1525,11 +1551,13 @@ function buildKeyHolderPanels(
     },
   ];
   shelfTabs.forEach((iv, i) => {
-    frontPaths.push(makeRectPath(`key-front-shelf-${i}`, iv.start, pocketH - slotT, iv.end - iv.start, slotT, true));
+    const { s, len } = slotSpan(iv);
+    frontPaths.push(makeRectPath(`key-front-shelf-${i}`, s, pocketH - slotT, len, slotT, true));
   });
   sideVertTabs.forEach((iv, i) => {
-    frontPaths.push(makeRectPath(`key-front-l-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
-    frontPaths.push(makeRectPath(`key-front-r-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+    const { s, len } = slotSpan(iv);
+    frontPaths.push(makeRectPath(`key-front-l-${i}`, inset, s, slotT, len, true));
+    frontPaths.push(makeRectPath(`key-front-r-${i}`, W - inset - slotT, s, slotT, len, true));
   });
 
   // 3 & 4. Lateral Esq. & Dir.
@@ -1543,7 +1571,8 @@ function buildKeyHolderPanels(
       { id: `key-side-${side}-outer`, layerId: 'layer-cut', role: 'cut', closed: true, isHole: false, points: outline },
     ];
     sideBotTabs.forEach((iv, i) => {
-      sPaths.push(makeRectPath(`key-side-${side}-bot-${i}`, iv.start, pocketH - slotT - 4, iv.end - iv.start, slotT, true));
+      const { s, len } = slotSpan(iv);
+      sPaths.push(makeRectPath(`key-side-${side}-bot-${i}`, s, pocketH - slotT - 4, len, slotT, true));
     });
     const x3D = isLeft ? -(W / 2 - inset - t / 2) : W / 2 - inset - t / 2;
     return normalizePanelGeometry({
@@ -1579,8 +1608,9 @@ function buildKeyHolderPanels(
     },
   ];
   hookRailTabs.forEach((iv, i) => {
+    const { s, len } = slotSpan(iv);
     shelfPaths.push(
-      makeRectPath(`key-shelf-hookslot-${i}`, iv.start - inset, t + bodyD / 2 - slotT / 2, iv.end - iv.start, slotT, true)
+      makeRectPath(`key-shelf-hookslot-${i}`, s - inset, t + bodyD / 2 - slotT / 2, len, slotT, true)
     );
   });
 
@@ -1693,7 +1723,7 @@ function buildCoffeeDispenserPanels(
   spec: ParametricModelSpec,
   material: MaterialPreset
 ): CadPanel[] {
-  const { t, kerfAdj, slotT } = getJointCalibration(material, spec);
+  const { t, kerfAdj, slotT, slotSpan } = getJointCalibration(material, spec);
   const pod = COFFEE_POD_PRESETS[spec.coffeePodKind] ?? COFFEE_POD_PRESETS.nespresso;
   const cols = Math.max(1, Math.min(4, Math.round(spec.compartments || 3)));
   const H = Math.max(150, Math.min(265, spec.heightMm));
@@ -1739,8 +1769,9 @@ function buildCoffeeDispenserPanels(
   ];
   divXs.forEach((dx, idx) => {
     lrTabs.forEach((iv, j) => {
+      const { s, len } = slotSpan(iv);
       basePaths.push(
-        makeRectPath(`cof-base-div-${idx}-${j}`, dx - inset - slotT / 2, iv.start, slotT, iv.end - iv.start, true)
+        makeRectPath(`cof-base-div-${idx}-${j}`, dx - inset - slotT / 2, s, slotT, len, true)
       );
     });
   });
@@ -1748,30 +1779,36 @@ function buildCoffeeDispenserPanels(
   // 2. Parede Traseira
   const backPaths: VectorPath[] = [makeRectPath('cof-back-outer', 0, 0, W, H, false)];
   fbTabs.forEach((iv, i) => {
-    backPaths.push(makeRectPath(`cof-back-bot-${i}`, iv.start, H - baseLift - slotT, iv.end - iv.start, slotT, true));
+    const { s, len } = slotSpan(iv);
+    backPaths.push(makeRectPath(`cof-back-bot-${i}`, s, H - baseLift - slotT, len, slotT, true));
   });
   sideVertTabs.forEach((iv, i) => {
-    backPaths.push(makeRectPath(`cof-back-l-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
-    backPaths.push(makeRectPath(`cof-back-r-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+    const { s, len } = slotSpan(iv);
+    backPaths.push(makeRectPath(`cof-back-l-${i}`, inset, s, slotT, len, true));
+    backPaths.push(makeRectPath(`cof-back-r-${i}`, W - inset - slotT, s, slotT, len, true));
   });
   divXs.forEach((dx, idx) => {
     sideVertTabs.forEach((iv, j) => {
-      backPaths.push(makeRectPath(`cof-back-div-${idx}-${j}`, dx - slotT / 2, iv.start, slotT, iv.end - iv.start, true));
+      const { s, len } = slotSpan(iv);
+      backPaths.push(makeRectPath(`cof-back-div-${idx}-${j}`, dx - slotT / 2, s, slotT, len, true));
     });
   });
 
   // 3. Parede Frontal (com visor de nível + abertura de retirada em cada coluna!)
   const frontPaths: VectorPath[] = [makeRectPath('cof-front-outer', 0, 0, W, H, false)];
   fbTabs.forEach((iv, i) => {
-    frontPaths.push(makeRectPath(`cof-front-bot-${i}`, iv.start, H - baseLift - slotT, iv.end - iv.start, slotT, true));
+    const { s, len } = slotSpan(iv);
+    frontPaths.push(makeRectPath(`cof-front-bot-${i}`, s, H - baseLift - slotT, len, slotT, true));
   });
   sideVertTabs.forEach((iv, i) => {
-    frontPaths.push(makeRectPath(`cof-front-l-${i}`, inset, iv.start, slotT, iv.end - iv.start, true));
-    frontPaths.push(makeRectPath(`cof-front-r-${i}`, W - inset - slotT, iv.start, slotT, iv.end - iv.start, true));
+    const { s, len } = slotSpan(iv);
+    frontPaths.push(makeRectPath(`cof-front-l-${i}`, inset, s, slotT, len, true));
+    frontPaths.push(makeRectPath(`cof-front-r-${i}`, W - inset - slotT, s, slotT, len, true));
   });
   divXs.forEach((dx, idx) => {
     sideVertTabs.forEach((iv, j) => {
-      frontPaths.push(makeRectPath(`cof-front-div-${idx}-${j}`, dx - slotT / 2, iv.start, slotT, iv.end - iv.start, true));
+      const { s, len } = slotSpan(iv);
+      frontPaths.push(makeRectPath(`cof-front-div-${idx}-${j}`, dx - slotT / 2, s, slotT, len, true));
     });
   });
 
@@ -1824,7 +1861,8 @@ function buildCoffeeDispenserPanels(
       { id: `cof-side-${side}-outer`, layerId: 'layer-cut', role: 'cut', closed: true, isHole: false, points: sOutline },
     ];
     lrTabs.forEach((iv, i) => {
-      sPaths.push(makeRectPath(`cof-side-${side}-bot-${i}`, iv.start, H - baseLift - slotT, iv.end - iv.start, slotT, true));
+      const { s, len } = slotSpan(iv);
+      sPaths.push(makeRectPath(`cof-side-${side}-bot-${i}`, s, H - baseLift - slotT, len, slotT, true));
     });
     const x3D = isLeft ? -(W / 2 - inset - t / 2) : W / 2 - inset - t / 2;
     return normalizePanelGeometry({

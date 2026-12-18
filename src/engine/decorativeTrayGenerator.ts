@@ -9,7 +9,11 @@ import {
   VectorPath,
 } from '../types/cad';
 import { ensureFontFamilyLoaded } from '../data/laserFonts';
-import { getClearanceOffset } from './boxGenerator';
+import {
+  computeSafeSlotWidthMm,
+  computeSafeTabKerfExpandMm,
+  getClearanceOffset,
+} from './boxGenerator';
 import { DEFAULT_SHEET_CONFIG, packPanelsIntoSheets } from './sheetEngine';
 
 export interface DecorativeTrayTextPreset {
@@ -228,7 +232,7 @@ export const DEFAULT_DECORATIVE_TRAY_SPEC: DecorativeTraySpec = {
   strokeBoostMm: 0.35,
   includeSideHandles: true,
   handleWidthPct: 0.42,
-  fitMode: 'press',
+  fitMode: 'glue',
   kerfCompensation: true,
   partSpacingMm: 5,
 };
@@ -1368,10 +1372,10 @@ export async function generateDecorativeTrayPanels(
   const extraH = clamp(spec.frontTextExtraHeightMm ?? 16, 0, 45);
   const frontH = H + extraH;
 
-  // Kerf & fit compensation matching the main parametric box engine
+  // Positive light-clearance calibration: slots NEVER drop below programmed material thickness `t`!
   const baseClearance = getClearanceOffset(spec.fitMode);
-  const kerfAdj = spec.kerfCompensation ? material.kerfMm - baseClearance : 0;
-  const slotThickness = Math.max(1.1, t - kerfAdj);
+  const kerfAdj = computeSafeTabKerfExpandMm(material.kerfMm, baseClearance, spec.kerfCompensation);
+  const slotThickness = computeSafeSlotWidthMm(t, baseClearance);
 
   // Structural framing dimensions (exact commercial MDF decorative tray architecture!)
   const baseLift = Math.max(3.8, t * 1.45);
@@ -1417,10 +1421,10 @@ export async function generateDecorativeTrayPanels(
     },
   ];
 
-  // Helper: convert tab interval into kerf-compensated mortise slot bounds
+  // Helper: convert tab interval into positive-clearance mortise slot bounds (NEVER < nominal tab length)
   const slotBounds = (tab: Interval1D) => {
-    const s = tab.start + kerfAdj * 0.5;
-    const len = Math.max(2.0, tab.end - tab.start - kerfAdj);
+    const s = tab.start - baseClearance * 0.5;
+    const len = Math.max(2.0, tab.end - tab.start + baseClearance);
     return { s, len };
   };
 

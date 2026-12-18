@@ -6,6 +6,10 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
+import { getApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import * as webpush from 'web-push';
+import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,6 +18,54 @@ const PORT = 3000;
 const app = express();
 
 app.use(express.json({ limit: '10mb' }));
+
+// Initialize Firebase Admin SDK strictly for cryptographic ID token verification (zero IAM keys needed)
+const adminApp =
+  getApps().length > 0
+    ? getApps()[0]
+    : initializeAdminApp({ projectId: firebaseConfig.projectId });
+const adminAuth = getAdminAuth(adminApp);
+
+// Configure Web Push (VAPID) keys: use env secrets when configured, or generate ephemeral in-memory pair
+const vapidKeys =
+  process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY
+    ? {
+        publicKey: process.env.VAPID_PUBLIC_KEY.trim(),
+        privateKey: process.env.VAPID_PRIVATE_KEY.trim(),
+      }
+    : webpush.generateVAPIDKeys();
+const vapidSubject = (process.env.VAPID_SUBJECT || 'mailto:alerts@cutandgrave.app').trim();
+try {
+  webpush.setVapidDetails(vapidSubject, vapidKeys.publicKey, vapidKeys.privateKey);
+} catch (err) {
+  console.warn('[WebPush] Failed to configure VAPID details:', err instanceof Error ? err.message : err);
+}
+
+interface AuthedRequest extends express.Request {
+  uid?: string;
+}
+
+async function requireFirebaseAuth(
+  req: AuthedRequest,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const authHeader = req.header('authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Token de autenticação obrigatório.' });
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token || token.length > 4096) {
+    return res.status(401).json({ error: 'Token de autenticação inválido.' });
+  }
+  try {
+    const decoded = await adminAuth.verifyIdToken(token);
+    req.uid = decoded.uid;
+    return next();
+  } catch {
+    return res.status(401).json({ error: 'Sessão expirada ou token inválido.' });
+  }
+}
 
 function getAiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -525,8 +577,513 @@ app.delete('/api/monitor/:sessionId', (req, res) => {
   return res.json({ ok: true });
 });
 
+// ============================================================================
+// High-Capacity User-Scoped Real-Time Station Relay (/api/live/*)
+// Offloads high-frequency webcam frames (up to 550KB), full G-Code (up to 1.2MB),
+// and 1Hz cutting telemetry from Firestore — cutting Firestore quota usage by >95%
+// ============================================================================
+
+interface UserLiveFeedRecord {
+  stationId: string;
+  ownerId: string;
+  stationName: string;
+  cameraActive: boolean;
+  frameDataUrl?: string;
+  cameraCommand: 'none' | 'start' | 'stop' | 'snapshot';
+  machineConnected: boolean;
+  machineStatus: 'Idle' | 'Run' | 'Hold' | 'Home' | 'Alarm' | 'Check' | 'Offline';
+  laserPowerWatts: number;
+  wposX: number;
+  wposY: number;
+  wposZ: number;
+  liveSpindleS: number;
+  jobRunning: boolean;
+  jobPaused: boolean;
+  jobLineCurrent: number;
+  jobLineTotal: number;
+  progressPct: number;
+  projectName: string;
+  materialName: string;
+  machineName: string;
+  sheetWidthMm: number;
+  sheetHeightMm: number;
+  simGcodeCompact?: string;
+  createdAt: string;
+  updatedAt: string;
+  lastActivityMs: number;
+}
+
+interface SseTicketRecord {
+  uid: string;
+  expiresAtMs: number;
+}
+
+const VALID_STATION_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const VALID_MACHINE_STATUSES = new Set(['Idle', 'Run', 'Hold', 'Home', 'Alarm', 'Check', 'Offline']);
+const VALID_CAM_COMMANDS = new Set(['none', 'start', 'stop', 'snapshot']);
+const MAX_RELAY_FRAME_BYTES = 550_000;
+const MAX_RELAY_GCODE_BYTES = 1_200_000;
+const MAX_STATIONS_PER_USER = 20;
+const RELAY_STATION_TTL_MS = 30 * 60 * 1000;
+const SSE_TICKET_TTL_MS = 60 * 1000;
+
+const userLiveFeeds = new Map<string, Map<string, UserLiveFeedRecord>>();
+const userLiveSseListeners = new Map<string, Set<express.Response>>();
+const liveSseTickets = new Map<string, SseTicketRecord>();
+
+function serializeUserFeeds(uid: string): Array<Omit<UserLiveFeedRecord, 'lastActivityMs'>> {
+  const map = userLiveFeeds.get(uid);
+  if (!map) return [];
+  const out: Array<Omit<UserLiveFeedRecord, 'lastActivityMs'>> = [];
+  for (const rec of map.values()) {
+    const { lastActivityMs: _ignored, ...clean } = rec;
+    out.push(clean);
+  }
+  out.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  return out;
+}
+
+function broadcastUserLiveFeeds(uid: string) {
+  const listeners = userLiveSseListeners.get(uid);
+  if (!listeners || listeners.size === 0) return;
+  const payload = JSON.stringify({ feeds: serializeUserFeeds(uid) });
+  const chunk = `event: feeds\ndata: ${payload}\n\n`;
+  for (const res of listeners) {
+    try {
+      res.write(chunk);
+    } catch {
+      listeners.delete(res);
+    }
+  }
+}
+
+function clampFinite(val: unknown, min: number, max: number, fallback: number, decimals = 2): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.max(min, Math.min(max, n));
+  const f = Math.pow(10, decimals);
+  return Math.round(clamped * f) / f;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [ticket, info] of liveSseTickets.entries()) {
+    if (now > info.expiresAtMs) liveSseTickets.delete(ticket);
+  }
+  for (const [uid, map] of userLiveFeeds.entries()) {
+    let changed = false;
+    for (const [stationId, rec] of map.entries()) {
+      if (now - rec.lastActivityMs > RELAY_STATION_TTL_MS) {
+        map.delete(stationId);
+        changed = true;
+      }
+    }
+    if (map.size === 0) {
+      userLiveFeeds.delete(uid);
+    }
+    if (changed) {
+      broadcastUserLiveFeeds(uid);
+    }
+  }
+}, 60_000).unref();
+
+app.post('/api/live/ticket', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  const ticket = crypto.randomBytes(24).toString('hex');
+  liveSseTickets.set(ticket, { uid, expiresAtMs: Date.now() + SSE_TICKET_TTL_MS });
+  return res.json({ ticket });
+});
+
+app.get('/api/live/stations', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  return res.json({ feeds: serializeUserFeeds(uid) });
+});
+
+app.get('/api/live/stream', (req, res) => {
+  const ticket = String(req.query.ticket ?? '');
+  if (!/^[a-f0-9]{48}$/.test(ticket)) {
+    return res.status(401).json({ error: 'Ticket de stream inválido.' });
+  }
+  const info = liveSseTickets.get(ticket);
+  if (!info || Date.now() > info.expiresAtMs) {
+    liveSseTickets.delete(ticket);
+    return res.status(401).json({ error: 'Ticket de stream expirado.' });
+  }
+  liveSseTickets.delete(ticket);
+  const uid = info.uid;
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let listeners = userLiveSseListeners.get(uid);
+  if (!listeners) {
+    listeners = new Set();
+    userLiveSseListeners.set(uid, listeners);
+  }
+  listeners.add(res);
+
+  const initialPayload = JSON.stringify({ feeds: serializeUserFeeds(uid) });
+  res.write(`event: feeds\ndata: ${initialPayload}\n\n`);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      clearInterval(keepAlive);
+      listeners?.delete(res);
+    }
+  }, 20_000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    listeners?.delete(res);
+    if (listeners && listeners.size === 0) {
+      userLiveSseListeners.delete(uid);
+    }
+  });
+});
+
+app.post('/api/live/station/:stationId', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  const stationId = String(req.params.stationId ?? '');
+  if (!VALID_STATION_ID_REGEX.test(stationId)) {
+    return res.status(400).json({ error: 'ID de estação inválido.' });
+  }
+
+  const body = req.body ?? {};
+  let userMap = userLiveFeeds.get(uid);
+  if (!userMap) {
+    userMap = new Map();
+    userLiveFeeds.set(uid, userMap);
+  }
+
+  const existing = userMap.get(stationId);
+  if (!existing && userMap.size >= MAX_STATIONS_PER_USER) {
+    // Evict oldest station for this user
+    let oldestId: string | null = null;
+    let oldestMs = Infinity;
+    for (const [id, rec] of userMap.entries()) {
+      if (rec.lastActivityMs < oldestMs) {
+        oldestMs = rec.lastActivityMs;
+        oldestId = id;
+      }
+    }
+    if (oldestId) userMap.delete(oldestId);
+  }
+
+  let frameDataUrl = existing?.frameDataUrl;
+  if (body.frameDataUrl === null) {
+    frameDataUrl = undefined;
+  } else if (typeof body.frameDataUrl === 'string' && body.frameDataUrl.length > 0) {
+    if (body.frameDataUrl.length <= MAX_RELAY_FRAME_BYTES && VALID_FRAME_REGEX.test(body.frameDataUrl)) {
+      frameDataUrl = body.frameDataUrl;
+    }
+  }
+
+  let simGcodeCompact = existing?.simGcodeCompact;
+  if (typeof body.simGcodeCompact === 'string' && body.simGcodeCompact.length <= MAX_RELAY_GCODE_BYTES) {
+    simGcodeCompact = body.simGcodeCompact;
+  }
+
+  const rawStatus = typeof body.machineStatus === 'string' ? body.machineStatus : '';
+  const machineStatus = (
+    VALID_MACHINE_STATUSES.has(rawStatus) ? rawStatus : existing?.machineStatus ?? 'Offline'
+  ) as UserLiveFeedRecord['machineStatus'];
+
+  const nowIso = new Date().toISOString();
+  const nextRecord: UserLiveFeedRecord = {
+    stationId,
+    ownerId: uid,
+    stationName: sanitizeLabel(body.stationName, existing?.stationName ?? 'Estação Laser', 80),
+    cameraActive:
+      typeof body.cameraActive === 'boolean' ? body.cameraActive : existing?.cameraActive ?? false,
+    frameDataUrl,
+    cameraCommand: body.clearCameraCommand ? 'none' : existing?.cameraCommand ?? 'none',
+    machineConnected:
+      typeof body.machineConnected === 'boolean'
+        ? body.machineConnected
+        : existing?.machineConnected ?? false,
+    machineStatus,
+    laserPowerWatts: clampFinite(body.laserPowerWatts, 0, 1000, existing?.laserPowerWatts ?? 20, 1),
+    wposX: clampFinite(body.wposX, -10000, 10000, existing?.wposX ?? 0, 2),
+    wposY: clampFinite(body.wposY, -10000, 10000, existing?.wposY ?? 0, 2),
+    wposZ: clampFinite(body.wposZ, -1000, 1000, existing?.wposZ ?? 0, 2),
+    liveSpindleS: clampFinite(body.liveSpindleS, 0, 100000, existing?.liveSpindleS ?? 0, 0),
+    jobRunning: typeof body.jobRunning === 'boolean' ? body.jobRunning : existing?.jobRunning ?? false,
+    jobPaused: typeof body.jobPaused === 'boolean' ? body.jobPaused : existing?.jobPaused ?? false,
+    jobLineCurrent: clampFinite(body.jobLineCurrent, 0, 500000, existing?.jobLineCurrent ?? 0, 0),
+    jobLineTotal: clampFinite(body.jobLineTotal, 0, 500000, existing?.jobLineTotal ?? 0, 0),
+    progressPct: clampFinite(body.progressPct, 0, 100, existing?.progressPct ?? 0, 1),
+    projectName: sanitizeLabel(body.projectName, existing?.projectName ?? 'Projeto Laser', 120),
+    materialName: sanitizeLabel(body.materialName, existing?.materialName ?? 'MDF 3mm', 80),
+    machineName: sanitizeLabel(body.machineName, existing?.machineName ?? 'Laser GRBL', 100),
+    sheetWidthMm: clampFinite(body.sheetWidthMm, 10, 5000, existing?.sheetWidthMm ?? 400, 1),
+    sheetHeightMm: clampFinite(body.sheetHeightMm, 10, 5000, existing?.sheetHeightMm ?? 400, 1),
+    simGcodeCompact,
+    createdAt: existing?.createdAt ?? nowIso,
+    updatedAt: nowIso,
+    lastActivityMs: Date.now(),
+  };
+
+  userMap.set(stationId, nextRecord);
+  broadcastUserLiveFeeds(uid);
+  return res.json({ ok: true });
+});
+
+app.post('/api/live/station/:stationId/command', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  const stationId = String(req.params.stationId ?? '');
+  if (!VALID_STATION_ID_REGEX.test(stationId)) {
+    return res.status(400).json({ error: 'ID de estação inválido.' });
+  }
+  const cmd = String(req.body?.cameraCommand ?? '');
+  if (!VALID_CAM_COMMANDS.has(cmd)) {
+    return res.status(400).json({ error: 'Comando de câmera inválido.' });
+  }
+  let userMap = userLiveFeeds.get(uid);
+  if (!userMap) {
+    userMap = new Map();
+    userLiveFeeds.set(uid, userMap);
+  }
+  const nowIso = new Date().toISOString();
+  const existing = userMap.get(stationId);
+  const next: UserLiveFeedRecord = existing
+    ? {
+        ...existing,
+        cameraCommand: cmd as UserLiveFeedRecord['cameraCommand'],
+        updatedAt: nowIso,
+        lastActivityMs: Date.now(),
+      }
+    : {
+        stationId,
+        ownerId: uid,
+        stationName: 'Estação Laser',
+        cameraActive: false,
+        cameraCommand: cmd as UserLiveFeedRecord['cameraCommand'],
+        machineConnected: false,
+        machineStatus: 'Offline',
+        laserPowerWatts: 20,
+        wposX: 0,
+        wposY: 0,
+        wposZ: 0,
+        liveSpindleS: 0,
+        jobRunning: false,
+        jobPaused: false,
+        jobLineCurrent: 0,
+        jobLineTotal: 0,
+        progressPct: 0,
+        projectName: 'Projeto Laser',
+        materialName: 'MDF 3mm',
+        machineName: 'Laser GRBL',
+        sheetWidthMm: 400,
+        sheetHeightMm: 400,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastActivityMs: Date.now(),
+      };
+  userMap.set(stationId, next);
+  broadcastUserLiveFeeds(uid);
+  return res.json({ ok: true });
+});
+
+app.delete('/api/live/station/:stationId', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  const stationId = String(req.params.stationId ?? '');
+  if (!VALID_STATION_ID_REGEX.test(stationId)) {
+    return res.status(400).json({ error: 'ID de estação inválido.' });
+  }
+  const userMap = userLiveFeeds.get(uid);
+  if (userMap && userMap.delete(stationId)) {
+    broadcastUserLiveFeeds(uid);
+  }
+  return res.json({ ok: true });
+});
+
+// ============================================================================
+// True Lock-Screen Web Push Notifications (/api/push/* via VAPID + APNs/FCM)
+// ============================================================================
+
+interface StoredPushSub {
+  subscription: {
+    endpoint: string;
+    keys: {
+      p256dh: string;
+      auth: string;
+    };
+  };
+  deviceLabel: string;
+  updatedAt: string;
+}
+
+const ALLOWED_PUSH_HOST_PATTERNS: RegExp[] = [
+  /^[a-z0-9.-]+\.push\.apple\.com$/i,
+  /^fcm\.googleapis\.com$/i,
+  /^android\.googleapis\.com$/i,
+  /^[a-z0-9.-]+\.notify\.windows\.com$/i,
+  /^updates\.push\.services\.mozilla\.com$/i,
+  /^[a-z0-9.-]+\.push\.services\.mozilla\.com$/i,
+  /^[a-z0-9.-]+\.push\.samsungosp\.com$/i,
+];
+
+const VALID_B64URL_KEY = /^[A-Za-z0-9\-_=]{16,256}$/;
+const MAX_PUSH_SUBS_PER_USER = 12;
+const userPushSubscriptions = new Map<string, Map<string, StoredPushSub>>();
+
+function isAllowedPushEndpoint(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string' || rawUrl.length < 20 || rawUrl.length > 2048) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port && parsed.port !== '443') return false;
+    const host = parsed.hostname.toLowerCase();
+    return ALLOWED_PUSH_HOST_PATTERNS.some((re) => re.test(host));
+  } catch {
+    return false;
+  }
+}
+
+async function dispatchWebPushToUser(
+  uid: string,
+  payload: { title: string; body: string; tag: string; url: string; type: string }
+): Promise<{ sent: number; total: number }> {
+  const map = userPushSubscriptions.get(uid);
+  if (!map || map.size === 0) return { sent: 0, total: 0 };
+
+  const jsonPayload = JSON.stringify(payload);
+  let sent = 0;
+  const entries = Array.from(map.entries());
+
+  await Promise.all(
+    entries.map(async ([endpoint, record]) => {
+      try {
+        await webpush.sendNotification(record.subscription, jsonPayload, {
+          TTL: 3600,
+          urgency: payload.type === 'alarm' ? 'high' : 'normal',
+        });
+        sent += 1;
+      } catch (err: unknown) {
+        const statusCode =
+          typeof err === 'object' && err !== null && 'statusCode' in err
+            ? Number((err as { statusCode?: number }).statusCode)
+            : 0;
+        if (statusCode === 404 || statusCode === 410) {
+          map.delete(endpoint);
+        }
+      }
+    })
+  );
+
+  return { sent, total: entries.length };
+}
+
+app.get('/api/push/public-key', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  const count = userPushSubscriptions.get(uid)?.size ?? 0;
+  return res.json({
+    publicKey: vapidKeys.publicKey,
+    subscribedCount: count,
+  });
+});
+
+app.post('/api/push/subscribe', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  const sub = req.body?.subscription;
+  const endpoint = typeof sub?.endpoint === 'string' ? sub.endpoint : '';
+  const p256dh = typeof sub?.keys?.p256dh === 'string' ? sub.keys.p256dh : '';
+  const authKey = typeof sub?.keys?.auth === 'string' ? sub.keys.auth : '';
+
+  if (!isAllowedPushEndpoint(endpoint)) {
+    return res.status(400).json({ error: 'Endpoint de notificação Push inválido ou não suportado.' });
+  }
+  if (!VALID_B64URL_KEY.test(p256dh) || !VALID_B64URL_KEY.test(authKey)) {
+    return res.status(400).json({ error: 'Chaves de criptografia Web Push inválidas.' });
+  }
+
+  let map = userPushSubscriptions.get(uid);
+  if (!map) {
+    map = new Map();
+    userPushSubscriptions.set(uid, map);
+  }
+  if (!map.has(endpoint) && map.size >= MAX_PUSH_SUBS_PER_USER) {
+    const firstKey = map.keys().next().value;
+    if (firstKey) map.delete(firstKey);
+  }
+
+  map.set(endpoint, {
+    subscription: {
+      endpoint,
+      keys: { p256dh, auth: authKey },
+    },
+    deviceLabel: sanitizeLabel(req.body?.deviceLabel, 'Dispositivo Cut And Grave', 60),
+    updatedAt: new Date().toISOString(),
+  });
+
+  return res.json({ ok: true, subscribedCount: map.size });
+});
+
+app.post('/api/push/unsubscribe', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint : '';
+  const map = userPushSubscriptions.get(uid);
+  if (map && endpoint) {
+    map.delete(endpoint);
+  }
+  return res.json({ ok: true, subscribedCount: map?.size ?? 0 });
+});
+
+app.post('/api/push/notify', requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  const body = req.body ?? {};
+  const title = sanitizeLabel(body.title, 'Corte Finalizado · Cut And Grave', 100);
+  const msg = sanitizeLabel(body.body, 'Seu corte laser foi concluído com segurança.', 260);
+  const tag = sanitizeLabel(body.tag, `cag-${Date.now()}`, 80);
+  const type =
+    body.type === 'alarm' || body.type === 'cancelled' || body.type === 'test'
+      ? body.type
+      : 'completed';
+  const rawUrl = typeof body.url === 'string' && body.url.startsWith('/') ? body.url.slice(0, 120) : '/?mode=iphone';
+
+  const result = await dispatchWebPushToUser(uid, {
+    title,
+    body: msg,
+    tag,
+    url: rawUrl,
+    type,
+  });
+  return res.json({ ok: true, ...result });
+});
+
+app.post('/api/push/test', requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  const result = await dispatchWebPushToUser(uid, {
+    title: 'Push Ativo · Cut And Grave',
+    body: 'Teste concluído! Você será avisado mesmo com a tela do celular bloqueada ao finalizar cada corte.',
+    tag: `cag-test-${Date.now()}`,
+    url: '/?mode=iphone',
+    type: 'test',
+  });
+  if (result.total === 0) {
+    return res.status(400).json({
+      ok: false,
+      sent: 0,
+      total: 0,
+      error: 'Nenhum dispositivo registrado para Push. Toque em "Ativar Push" primeiro.',
+    });
+  }
+  return res.json({ ok: true, ...result });
+});
+
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', app: 'Cut And Grave', activeStreams: liveMonitorSessions.size });
+  res.json({
+    status: 'ok',
+    app: 'Cut And Grave',
+    activeStreams: liveMonitorSessions.size,
+    activeRelayUsers: userLiveFeeds.size,
+  });
 });
 
 async function startServer() {

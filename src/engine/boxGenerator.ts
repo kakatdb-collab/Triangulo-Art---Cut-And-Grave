@@ -13,18 +13,50 @@ import {
 import { DEFAULT_SHEET_CONFIG, packPanelsIntoSheets } from './sheetEngine';
 
 export function getClearanceOffset(fitMode: FitMode): number {
-  if (fitMode === 'press') return -0.02;
-  if (fitMode === 'slip') return 0.06;
-  return 0.01; // glue
+  // Always positive light clearance — slots NEVER drop below programmed material thickness
+  if (fitMode === 'press') return 0.05; // Firme com micro-folga (+0.05 mm -> 3.05 mm em MDF 3mm)
+  if (fitMode === 'slip') return 0.20; // Folgado / deslizante (+0.20 mm -> 3.20 mm em MDF 3mm)
+  return 0.10; // glue / Padrão · Folga Leve (+0.10 mm -> 3.10 mm em MDF 3mm)
 }
 
 export function getEffectiveClearanceOffset(spec: ParametricBoxSpec): number {
   if (typeof spec.fitStrength === 'number' && Number.isFinite(spec.fitStrength)) {
-    // -1.0 (Folgado) => +0.07mm clearance; 0 (Padrão) => 0.00mm; +1.0 (Mais Apertado) => -0.05mm interference
+    // -1.0 (Bem Folgado) => +0.22mm; 0 (Padrão · Folga Leve) => +0.10mm; +1.0 (Mais Firme) => +0.05mm
+    // NEVER negative, NEVER shrinks any hole/slot below material thickness!
     const s = Math.max(-1, Math.min(1, spec.fitStrength));
-    return s >= 0 ? -s * 0.05 : -s * 0.07;
+    return Number((s >= 0 ? 0.10 - s * 0.05 : 0.10 - s * 0.12).toFixed(3));
   }
   return getClearanceOffset(spec.fitMode);
+}
+
+/**
+ * Single-source-of-truth mortise slot / half-lap notch width calculator.
+ * HARD GUARANTEE: NEVER returns a value smaller than `materialThicknessMm`,
+ * and always preserves at least +0.05 mm of positive light clearance.
+ */
+export function computeSafeSlotWidthMm(
+  materialThicknessMm: number,
+  clearanceMm: number
+): number {
+  const t = Math.max(1.0, Number.isFinite(materialThicknessMm) ? materialThicknessMm : 3.0);
+  const safeClearance = Math.max(0.05, Number.isFinite(clearanceMm) ? clearanceMm : 0.10);
+  return Number((t + safeClearance).toFixed(3));
+}
+
+/**
+ * Gentle male-tab kerf expansion that never over-tightens against positive-clearance slots.
+ */
+export function computeSafeTabKerfExpandMm(
+  materialKerfMm: number,
+  clearanceMm: number,
+  kerfCompensation: boolean
+): number {
+  if (!kerfCompensation) return 0;
+  const k = Math.max(0, Math.min(0.4, Number.isFinite(materialKerfMm) ? materialKerfMm : 0.14));
+  const c = Math.max(0.05, Number.isFinite(clearanceMm) ? clearanceMm : 0.10);
+  // Apply gentle half-kerf on male tabs (capped <= 0.08 mm) and taper off for slip fits
+  const raw = Math.min(k * 0.5, 0.08) - Math.max(0, c - 0.10) * 0.5;
+  return Number(Math.max(0, raw).toFixed(3));
 }
 
 export function computeAutoFingerWidth(
@@ -250,9 +282,10 @@ function buildFingerEdge(
       const isTooth = i % 2 === 0;
       const tStart = i * segLen;
       const tEnd = (i + 1) * segLen;
-      const halfComp = -kerfAdj * 0.5;
-      const adjStart = i === 0 ? 0 : tStart - (isTooth ? halfComp : -halfComp);
-      const adjEnd = i === count - 1 ? len : tEnd + (isTooth ? halfComp : -halfComp);
+      // Positive clearance: widen female recesses (+recessClear) & slim adjacent teeth symmetrically
+      const halfRecessClear = Math.max(0.025, Math.abs(kerfAdj) * 0.5);
+      const adjStart = i === 0 ? 0 : isTooth ? tStart + halfRecessClear : tStart - halfRecessClear;
+      const adjEnd = i === count - 1 ? len : isTooth ? tEnd - halfRecessClear : tEnd + halfRecessClear;
       const depth = isTooth ? 0 : -thickness;
 
       if (isTooth && canCutTSlot && i === midIdx) {
@@ -1003,7 +1036,7 @@ export function generateParametricBoxPanels(
   const fw = resolveEffectiveFingerWidth({ ...spec, widthMm: W, depthMm: D, heightMm: H }, t);
 
   const clearance = getEffectiveClearanceOffset(spec);
-  const kerfAdj = spec.kerfCompensation ? material.kerfMm - clearance : 0;
+  const kerfAdj = computeSafeTabKerfExpandMm(material.kerfMm, clearance, spec.kerfCompensation);
 
   // Exact wall heights for 100% flush laser-cut mechanical assembly
   const frontHeight = hasSlidingLid ? Math.max(10, H - 2 * t) : H;
@@ -1017,7 +1050,8 @@ export function generateParametricBoxPanels(
   const divX = Math.max(0, Math.min(8, Math.floor(spec.dividersX || 0)));
   const divY = Math.max(0, Math.min(8, Math.floor(spec.dividersY || 0)));
   const enableDividerJoints = spec.dividerJoints !== false;
-  const slotThickness = Math.max(0.5, t - kerfAdj);
+  // HARD GUARANTEE: mortise slots & half-lap notches are NEVER < material thickness `t`!
+  const slotThickness = computeSafeSlotWidthMm(t, clearance);
 
   // Precompute divider geometry & tab intervals so floor, walls, and dividers match 100.000%
   const dividerClearTop = hasSlidingLid
@@ -1096,12 +1130,12 @@ export function generateParametricBoxPanels(
     bottomPaths.push(makeCircleHolePath('bottom-m3-right', W - t / 2, D / 2, m3HoleR));
   }
 
-  // Exact mortise through-slots in Bottom panel matching every bottom finger tab of Divisórias X & Y!
+  // Exact mortise through-slots in Bottom panel matching every bottom finger tab of Divisórias X & Y (with positive light clearance!)
   for (let i = 1; i <= divX; i++) {
     const sx = (W / (divX + 1)) * i - slotThickness / 2;
     divXBottomTabs.forEach((tab, idx) => {
-      const slotY = t + tab.start + kerfAdj * 0.5;
-      const slotLen = Math.max(2.0, tab.end - tab.start - kerfAdj);
+      const slotY = t + tab.start - clearance * 0.5;
+      const slotLen = Math.max(2.0, tab.end - tab.start + clearance);
       bottomPaths.push(
         makeRectPath(`bottom-slot-x-${i}-${idx}`, sx, slotY, slotThickness, slotLen, 'cut', true)
       );
@@ -1110,8 +1144,8 @@ export function generateParametricBoxPanels(
   for (let j = 1; j <= divY; j++) {
     const sy = (D / (divY + 1)) * j - slotThickness / 2;
     divYBottomTabs.forEach((tab, idx) => {
-      const slotX = t + tab.start + kerfAdj * 0.5;
-      const slotLen = Math.max(2.0, tab.end - tab.start - kerfAdj);
+      const slotX = t + tab.start - clearance * 0.5;
+      const slotLen = Math.max(2.0, tab.end - tab.start + clearance);
       bottomPaths.push(
         makeRectPath(`bottom-slot-y-${j}-${idx}`, slotX, sy, slotLen, slotThickness, 'cut', true)
       );
@@ -1172,13 +1206,13 @@ export function generateParametricBoxPanels(
     frontPaths.push(makeCircleHolePath('front-m3-right', W - t / 2, frontHeight / 2, m3HoleR));
   }
 
-  // Exact vertical mortise slots in Front wall for every Divisória X!
+  // Exact vertical mortise slots in Front wall for every Divisória X (with positive light clearance!)
   const frontDivTopY = frontHeight - t - innerH;
   for (let i = 1; i <= divX; i++) {
     const slotX = (W / (divX + 1)) * i - slotThickness / 2;
     divVertTabs.forEach((tab, idx) => {
-      const slotY = frontDivTopY + tab.start + kerfAdj * 0.5;
-      const slotLen = Math.max(2.0, tab.end - tab.start - kerfAdj);
+      const slotY = frontDivTopY + tab.start - clearance * 0.5;
+      const slotLen = Math.max(2.0, tab.end - tab.start + clearance);
       frontPaths.push(
         makeRectPath(`front-div-slot-${i}-${idx}`, slotX, slotY, slotThickness, slotLen, 'cut', true)
       );
@@ -1238,8 +1272,8 @@ export function generateParametricBoxPanels(
   for (let i = 1; i <= divX; i++) {
     const slotX = W - (W / (divX + 1)) * i - slotThickness / 2;
     divVertTabs.forEach((tab, idx) => {
-      const slotY = backDivTopY + tab.start + kerfAdj * 0.5;
-      const slotLen = Math.max(2.0, tab.end - tab.start - kerfAdj);
+      const slotY = backDivTopY + tab.start - clearance * 0.5;
+      const slotLen = Math.max(2.0, tab.end - tab.start + clearance);
       backPaths.push(
         makeRectPath(`back-div-slot-${i}-${idx}`, slotX, slotY, slotThickness, slotLen, 'cut', true)
       );
@@ -1272,8 +1306,8 @@ export function generateParametricBoxPanels(
     const slots: VectorPath[] = [];
     const slotY = 2 * t + (t - slotThickness) * 0.5;
     for (let i = 1; i < railSegCount; i += 2) {
-      const slotX = t + i * railSegLen + kerfAdj * 0.5;
-      const slotW = Math.max(2.5, railSegLen - kerfAdj);
+      const slotX = t + i * railSegLen - clearance * 0.5;
+      const slotW = Math.max(2.5, railSegLen + clearance);
       slots.push(makeRectPath(`${sideTag}-rail-slot-${i}`, slotX, slotY, slotW, slotThickness, 'cut', true));
     }
     return slots;
@@ -1293,8 +1327,8 @@ export function generateParametricBoxPanels(
       const centerX = sideTag === 'left' ? posAlongD + offsetX : D - posAlongD + offsetX;
       const slotX = centerX - slotThickness / 2;
       divVertTabs.forEach((tab, idx) => {
-        const slotY = divTopY + tab.start + kerfAdj * 0.5;
-        const slotLen = Math.max(2.0, tab.end - tab.start - kerfAdj);
+        const slotY = divTopY + tab.start - clearance * 0.5;
+        const slotLen = Math.max(2.0, tab.end - tab.start + clearance);
         slots.push(
           makeRectPath(`${sideTag}-div-slot-${j}-${idx}`, slotX, slotY, slotThickness, slotLen, 'cut', true)
         );

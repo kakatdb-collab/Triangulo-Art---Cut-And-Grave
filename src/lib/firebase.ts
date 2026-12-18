@@ -1607,7 +1607,11 @@ export function parseLiveCutMetaFromGcode(gcodeText?: string | null): LiveCutMet
   }
 }
 
-export function compactGcodeForLiveFeed(lines: string[], meta?: LiveCutMeta): string {
+export function compactGcodeForLiveFeed(
+  lines: string[],
+  meta?: LiveCutMeta,
+  maxChars: number = MAX_LIVE_FEED_GCODE_CHARS
+): string {
   const metaHeader = meta ? `; @META:${JSON.stringify(meta)}` : '';
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -1622,10 +1626,10 @@ export function compactGcodeForLiveFeed(lines: string[], meta?: LiveCutMeta): st
   }
 
   if (kept.length === 0) {
-    return metaHeader.slice(0, MAX_LIVE_FEED_GCODE_CHARS);
+    return metaHeader.slice(0, maxChars);
   }
 
-  const budget = MAX_LIVE_FEED_GCODE_CHARS - (metaHeader ? metaHeader.length + 1 : 0);
+  const budget = maxChars - (metaHeader ? metaHeader.length + 1 : 0);
   const joined = kept.join('\n');
   if (joined.length <= budget) {
     return metaHeader ? `${metaHeader}\n${joined}` : joined;
@@ -1685,6 +1689,9 @@ function mapRemoteLiveFeedDoc(
     updatedAt: toIsoDate(data.updatedAt),
   };
 }
+
+// Cache known existing live feed docs to eliminate redundant Firestore getDoc() reads
+const knownLiveFeedDocIds = new Set<string>();
 
 export async function upsertRemoteLiveFeed(input: {
   stationId: string;
@@ -1760,8 +1767,21 @@ export async function upsertRemoteLiveFeed(input: {
 
   try {
     const ref = doc(db, 'remoteLiveFeeds', safeId);
+    if (knownLiveFeedDocIds.has(safeId)) {
+      if (input.clearCameraCommand) {
+        baseFields.cameraCommand = 'none';
+      }
+      try {
+        await updateDoc(ref, baseFields);
+        return;
+      } catch {
+        knownLiveFeedDocIds.delete(safeId);
+      }
+    }
+
     const snap = await getDoc(ref);
     if (snap.exists()) {
+      knownLiveFeedDocIds.add(safeId);
       if (input.clearCameraCommand) {
         baseFields.cameraCommand = 'none';
       }
@@ -1778,6 +1798,7 @@ export async function upsertRemoteLiveFeed(input: {
         delete createPayload.frameDataUrl;
       }
       await setDoc(ref, createPayload);
+      knownLiveFeedDocIds.add(safeId);
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);

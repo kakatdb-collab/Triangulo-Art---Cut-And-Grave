@@ -11,8 +11,11 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
+        strategies: 'injectManifest',
+        srcDir: 'src',
+        filename: 'sw.ts',
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png'],
+        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
         devOptions: {
           enabled: true,
           type: 'module',
@@ -50,11 +53,9 @@ export default defineConfig(() => {
             },
           ],
         },
-        workbox: {
+        injectManifest: {
           globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
           maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
-          navigateFallback: 'index.html',
-          navigateFallbackDenylist: [/^\/api\//],
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like

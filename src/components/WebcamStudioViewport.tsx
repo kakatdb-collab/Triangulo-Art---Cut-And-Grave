@@ -13,10 +13,13 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   Frame,
+  Hand,
   LayoutGrid,
   Lock,
   Maximize2,
   Move,
+  PanelRightClose,
+  PanelRightOpen,
   Radio,
   RotateCcw,
   RotateCw,
@@ -250,6 +253,11 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
   const [nudgeStepMm, setNudgeStepMm] = useState<1 | 5>(5);
   const [draggingHandle, setDraggingHandle] = useState<ActivePinHandle | null>(null);
   const [draggingProject, setDraggingProject] = useState(false);
+  const [draggingPan, setDraggingPan] = useState(false);
+  const [panToolActive, setPanToolActive] = useState(false);
+  const [showControlsPanel, setShowControlsPanel] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1320 : true
+  );
   const [remoteImgTick, setRemoteImgTick] = useState(0);
 
   // ALWAYS show the camera physically connected to the laser machine when bound to a remote laser station
@@ -290,6 +298,8 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
     initialQuad?: WebcamSheetQuad;
     startNormX?: number;
     startNormY?: number;
+    initialPanX?: number;
+    initialPanY?: number;
   } | null>(null);
 
   // Load remote live webcam frame into HTMLImageElement whenever Firestore pushes a fresh frame
@@ -668,8 +678,8 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
           })
         : false;
 
-      // Compute aspect-fit video rect inside canvas
-      const pad = 20;
+      // Compute aspect-fit video rect inside canvas (tight 8px margin so the entire camera frame fits cleanly)
+      const pad = 8;
       const availW = Math.max(60, cw - pad * 2);
       const availH = Math.max(60, ch - pad * 2);
       const aspect =
@@ -1163,6 +1173,23 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
     if (!pt) return;
     const vr = videoRectRef.current;
 
+    // 0) Pan camera image directly when Pan tool is active, middle button pressed, or Shift held
+    if (panToolActive || e.button === 1 || e.shiftKey) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDraggingPan(true);
+      dragPointerStartRef.current = {
+        lastNormX: pt.normX,
+        lastNormY: pt.normY,
+        cursorCanvasX: pt.cx,
+        cursorCanvasY: pt.cy,
+        startNormX: pt.normX,
+        startNormY: pt.normY,
+        initialPanX: panX,
+        initialPanY: panY,
+      };
+      return;
+    }
+
     // 1) Hit-test active quad's 4 Corner Pins first, then 4 Side Midpoint Pins (if unlocked)
     if (!calibration.lockCorners) {
       const activeQuad =
@@ -1239,13 +1266,42 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
           cursorCanvasX: pt.cx,
           cursorCanvasY: pt.cy,
         };
+        return;
       }
+    }
+
+    // 3) If zoomed in and dragging empty area outside sheet, smoothly pan camera view
+    if (zoom > 1.02) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDraggingPan(true);
+      dragPointerStartRef.current = {
+        lastNormX: pt.normX,
+        lastNormY: pt.normY,
+        cursorCanvasX: pt.cx,
+        cursorCanvasY: pt.cy,
+        startNormX: pt.normX,
+        startNormY: pt.normY,
+        initialPanX: panX,
+        initialPanY: panY,
+      };
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pt = getPointerCoords(e);
     if (!pt) return;
+
+    if (draggingPan && dragPointerStartRef.current) {
+      const dx = pt.normX - (dragPointerStartRef.current.startNormX ?? pt.normX);
+      const dy = pt.normY - (dragPointerStartRef.current.startNormY ?? pt.normY);
+      const nextPanX = Math.max(-0.5, Math.min(0.5, (dragPointerStartRef.current.initialPanX ?? 0) + dx));
+      const nextPanY = Math.max(-0.5, Math.min(0.5, (dragPointerStartRef.current.initialPanY ?? 0) + dy));
+      onChangeCalibration({
+        panX: Number(nextPanX.toFixed(3)),
+        panY: Number(nextPanY.toFixed(3)),
+      });
+      return;
+    }
 
     if (draggingHandle) {
       const start = dragPointerStartRef.current;
@@ -1313,7 +1369,7 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (draggingHandle || draggingProject) {
+    if (draggingHandle || draggingProject || draggingPan) {
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
@@ -1322,7 +1378,15 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
     }
     setDraggingHandle(null);
     setDraggingProject(false);
+    setDraggingPan(false);
     dragPointerStartRef.current = null;
+  };
+
+  const handleCanvasWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.1 : -0.1;
+    const nextZoom = Math.max(0.5, Math.min(3.0, Number((zoom + delta).toFixed(2))));
+    onChangeCalibration({ zoom: nextZoom });
   };
 
   const handlePrimaryCameraToggle = () => {
@@ -1339,11 +1403,11 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col lg:flex-row min-h-0 bg-[#070b12] text-[var(--text-primary)] overflow-hidden">
+    <div className="flex-1 flex flex-col lg:flex-row min-h-0 h-full bg-[#070b12] text-[var(--text-primary)] overflow-y-auto lg:overflow-hidden">
       {/* LEFT / CENTER: Dedicated Full-Screen Webcam & Sheet Calibration Stage */}
-      <div className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+      <div className="flex-1 flex flex-col min-w-0 min-h-[380px] lg:min-h-0 relative">
         {/* Top Stage Bar */}
-        <div className="h-11 px-3 border-b border-[var(--border-subtle)] bg-[var(--bg-panel)] flex items-center justify-between gap-2 shrink-0">
+        <div className="min-h-11 py-1.5 px-3 border-b border-[var(--border-subtle)] bg-[var(--bg-panel)] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             {isRemoteMode ? (
               <Radio className="w-4 h-4 text-cyan-400 shrink-0 animate-pulse" />
@@ -1363,7 +1427,7 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
                     : 'bg-amber-500/15 text-amber-200 border-amber-500/40'
                 }`}
               >
-                {remoteLiveFeed?.cameraActive ? 'AO VIVO · LASER' : 'CÂMERA DA LASER EM ESPERA'}
+                {remoteLiveFeed?.cameraActive ? 'AO VIVO · LASER' : 'EM ESPERA'}
               </span>
             ) : (
               <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
@@ -1372,7 +1436,51 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+            {/* Quick Zoom, Pan & Fit-to-Screen controls directly on stage */}
+            <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeCalibration({ zoom: Math.max(0.5, Number((zoom - 0.15).toFixed(2))) })
+                }
+                className="p-1 rounded text-[var(--text-secondary)] hover:text-white"
+                title="Diminuir zoom (ou use a roda do mouse)"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleResetOptics}
+                className="px-1.5 text-[10px] font-mono text-cyan-300 hover:text-white"
+                title="Ajustar imagem inteira à tela (100%)"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeCalibration({ zoom: Math.min(3.0, Number((zoom + 0.15).toFixed(2))) })
+                }
+                className="p-1 rounded text-[var(--text-secondary)] hover:text-white"
+                title="Aumentar zoom (ou use a roda do mouse)"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setPanToolActive((v) => !v)}
+                className={`ml-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold flex items-center gap-1 transition-colors ${
+                  panToolActive
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-[var(--text-secondary)] hover:text-white'
+                }`}
+                title="Arrastar / Enquadrar imagem da câmera (ou segure Shift)"
+              >
+                <Hand className="w-3 h-3" />
+                <span className="hidden xl:inline">Mover</span>
+              </button>
+            </div>
 
             <button
               type="button"
@@ -1386,14 +1494,32 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
               {(isRemoteMode ? remoteLiveFeed?.cameraActive : webcamActive) ? (
                 <>
                   <VideoOff className="w-3.5 h-3.5" />
-                  {isRemoteMode ? 'Parar Remota' : 'Parar Câmera'}
+                  {isRemoteMode ? 'Parar Remota' : 'Parar'}
                 </>
               ) : (
                 <>
                   <Video className="w-3.5 h-3.5" />
-                  {isRemoteMode ? 'Ligar Webcam Remota' : 'Ligar Webcam'}
+                  {isRemoteMode ? 'Ligar Remota' : 'Ligar Webcam'}
                 </>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowControlsPanel((v) => !v)}
+              className={`px-2 py-1 rounded-md text-[11px] font-medium border flex items-center gap-1 transition-colors ${
+                showControlsPanel
+                  ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-white'
+              }`}
+              title={showControlsPanel ? 'Ocultar painel de ajustes para ver a webcam em tela cheia' : 'Abrir painel de calibração e ajustes ópticos'}
+            >
+              {showControlsPanel ? (
+                <PanelRightClose className="w-3.5 h-3.5" />
+              ) : (
+                <PanelRightOpen className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">{showControlsPanel ? 'Tela Cheia' : 'Ajustes'}</span>
             </button>
 
             <button
@@ -1402,25 +1528,30 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
               className="px-2.5 py-1 rounded-md text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-1"
             >
               <LayoutGrid className="w-3.5 h-3.5" />
-              Voltar ao CAD
+              CAD
             </button>
           </div>
         </div>
 
         {/* Canvas Container */}
-        <div ref={containerRef} className="flex-1 relative min-h-[320px] select-none overflow-hidden">
+        <div ref={containerRef} className="flex-1 relative min-h-[260px] lg:min-h-0 select-none overflow-hidden">
           <canvas
             ref={canvasRef}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
+            onWheel={handleCanvasWheel}
             className={`w-full h-full block touch-none ${
-              draggingHandle
+              draggingPan
                 ? 'cursor-grabbing'
-                : draggingProject
-                  ? 'cursor-move'
-                  : 'cursor-crosshair'
+                : panToolActive
+                  ? 'cursor-grab'
+                  : draggingHandle
+                    ? 'cursor-grabbing'
+                    : draggingProject
+                      ? 'cursor-move'
+                      : 'cursor-crosshair'
             }`}
           />
 
@@ -1577,8 +1708,9 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
         </div>
       </div>
 
-      {/* RIGHT SIDEBAR: Calibration, Optical Controls, Project Positioning & Laser Alignment */}
-      <aside className="w-full lg:w-80 xl:w-[340px] border-t lg:border-t-0 lg:border-l border-[var(--border-subtle)] bg-[var(--bg-panel)] flex flex-col min-h-0 overflow-y-auto shrink-0">
+      {/* RIGHT SIDEBAR: Calibration, Optical Controls, Project Positioning & Laser Alignment (Collapsible!) */}
+      {showControlsPanel && (
+      <aside className="w-full lg:w-72 xl:w-80 border-t lg:border-t-0 lg:border-l border-[var(--border-subtle)] bg-[var(--bg-panel)] flex flex-col min-h-0 overflow-y-auto shrink-0">
         <div className="p-3.5 space-y-3.5">
           {/* Section 1: Optical Camera Adjustments (Mirror, Zoom, Rotation) */}
           <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 space-y-2.5">
@@ -2112,6 +2244,7 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
           </section>
         </div>
       </aside>
+      )}
     </div>
   );
 };

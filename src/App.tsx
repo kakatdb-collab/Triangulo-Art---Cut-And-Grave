@@ -194,6 +194,16 @@ import {
   saveThemePreference,
 } from './lib/localStore';
 import {
+  deleteStationFromRelay,
+  MAX_RELAY_GCODE_CHARS,
+  mergeLiveFeeds,
+  pushStationLiveRelay,
+  sendRelayCameraCommand,
+  subscribeDeviceToWebPush,
+  subscribeLiveRelayFeeds,
+  triggerServerWebPush,
+} from './lib/liveRelay';
+import {
   acknowledgeRemoteWorkspaceAction,
   cancelAndRemoveRemoteCutJob,
   clearDriveAccessToken,
@@ -377,6 +387,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [viewportMode, setViewportMode] = useState<ViewportMode>('split');
   const [lightweightMode, setLightweightMode] = useState(false);
   const [showLayersBar, setShowLayersBar] = useState(true);
+  const [layersBarManualTab, setLayersBarManualTab] = useState<WorkspaceTab | null>(null);
+  const lastFirestoreLivePushAtRef = useRef<number>(0);
+  const lastPublishedRelayGcodeSigRef = useRef<string>('');
+  const [relayLiveFeedForRemote, setRelayLiveFeedForRemote] = useState<RemoteLiveFeedDoc | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [quoteOpen, setQuoteOpen] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
@@ -668,14 +682,23 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     ? activeRemoteStationId
     : laserCameraStation?.id ?? null;
 
+  const effectiveRemoteLiveFeed = useMemo<RemoteLiveFeedDoc | null>(() => {
+    if (!remoteLiveFeed && !relayLiveFeedForRemote) return null;
+    const merged = mergeLiveFeeds(
+      remoteLiveFeed ? [remoteLiveFeed] : [],
+      relayLiveFeedForRemote ? [relayLiveFeedForRemote] : []
+    );
+    return merged[0] ?? null;
+  }, [remoteLiveFeed, relayLiveFeedForRemote]);
+
   const remoteLiveCutMeta = useMemo(
-    () => parseLiveCutMetaFromGcode(remoteLiveFeed?.simGcodeCompact),
-    [remoteLiveFeed?.simGcodeCompact]
+    () => parseLiveCutMetaFromGcode(effectiveRemoteLiveFeed?.simGcodeCompact),
+    [effectiveRemoteLiveFeed?.simGcodeCompact]
   );
 
   const effectiveMachineState: GrblMachineState = useMemo(() => {
     if (!isControllingRemote) return machineState;
-    const feed = remoteLiveFeed;
+    const feed = effectiveRemoteLiveFeed;
     const st = activeRemoteStation;
     const connected = Boolean(feed ? feed.machineConnected : st?.connected);
     const status: GrblMachineState['status'] =
@@ -719,7 +742,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           ? `Executando em ${st?.stationName ?? 'PC Remoto'}: ${feed?.projectName || st?.activeProjectName}`
           : '',
     };
-  }, [isControllingRemote, machineState, remoteLiveFeed, activeRemoteStation, machine]);
+  }, [isControllingRemote, machineState, effectiveRemoteLiveFeed, activeRemoteStation, machine]);
 
   // Live Bidirectional Remote Workspace Sync, Unsaved-Changes Guard & 10-Min Crash Recovery Autosave
   const [remoteSyncLastAt, setRemoteSyncLastAt] = useState<string | null>(null);
@@ -970,10 +993,17 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           body: `"${doneProject}" (Chapa ${doneSheetIdx + 1}) concluído com segurança em ${doneMachine}!`,
           tag: eventId,
         });
+        void triggerServerWebPush({
+          title: 'Corte Finalizado · Cut And Grave',
+          body: `"${doneProject}" (Chapa ${doneSheetIdx + 1}) concluído com segurança em ${doneMachine}!`,
+          tag: eventId,
+          url: '/?mode=iphone',
+          type: 'completed',
+        });
         notify(`Corte finalizado com segurança! (Chapa ${doneSheetIdx + 1})`);
         setActiveCutSession(null);
         window.setTimeout(() => {
-          void pushHostLiveFeedRef.current({ forceGcode: true });
+          void pushHostLiveFeedRef.current({ forceGcode: true, forceFirestore: true });
         }, 120);
       } else if (machineState.status === 'Alarm') {
         const eventId = `alarm_${Date.now()}_${doneSheetIdx}`;
@@ -989,9 +1019,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           body: `Alarme GRBL detectado durante "${doneProject}" (Chapa ${doneSheetIdx + 1}). Verifique a máquina.`,
           tag: eventId,
         });
+        void triggerServerWebPush({
+          title: 'Alarme na Máquina Laser',
+          body: `Alarme GRBL detectado durante "${doneProject}" (Chapa ${doneSheetIdx + 1}). Verifique a máquina.`,
+          tag: eventId,
+          url: '/?mode=iphone',
+          type: 'alarm',
+        });
         setActiveCutSession(null);
         window.setTimeout(() => {
-          void pushHostLiveFeedRef.current({ forceGcode: true });
+          void pushHostLiveFeedRef.current({ forceGcode: true, forceFirestore: true });
         }, 120);
       } else {
         setActiveCutSession(null);
@@ -1057,8 +1094,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     notifiedCompletionIdsRef.current.add(evId);
 
     const sheetIdx = remoteLiveCutMeta.completedSheetIndex ?? remoteLiveCutMeta.sheetIndex ?? 0;
-    const proj = remoteLiveCutMeta.completedProjectName || remoteLiveFeed?.projectName || 'Projeto Laser';
-    const stationTitle = activeRemoteStation?.stationName || remoteLiveFeed?.stationName || 'Estação Laser';
+    const proj = remoteLiveCutMeta.completedProjectName || effectiveRemoteLiveFeed?.projectName || 'Projeto Laser';
+    const stationTitle = activeRemoteStation?.stationName || effectiveRemoteLiveFeed?.stationName || 'Estação Laser';
 
     if (remoteLiveCutMeta.completedOutcome === 'completed') {
       setCompletedSheetIndices((prev) => (prev.includes(sheetIdx) ? prev : [...prev, sheetIdx]));
@@ -1085,8 +1122,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     remoteLiveCutMeta?.completedProjectName,
     remoteLiveCutMeta?.completedSheetIndex,
     remoteLiveCutMeta?.sheetIndex,
-    remoteLiveFeed?.projectName,
-    remoteLiveFeed?.stationName,
+    effectiveRemoteLiveFeed?.projectName,
+    effectiveRemoteLiveFeed?.stationName,
     activeRemoteStation?.stationName,
   ]);
 
@@ -2588,17 +2625,17 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     };
   };
 
-  // Remote Controller PC: decode exact live cutting G-Code program from remoteLiveFeed (ALWAYS locks onto the exact sheet being cut!)
+  // Remote Controller PC: decode exact live cutting G-Code program from effectiveRemoteLiveFeed (ALWAYS locks onto the exact sheet being cut!)
   const remoteLiveProgram = useMemo(() => {
-    if (!isControllingRemote || !remoteLiveFeed?.simGcodeCompact) return null;
-    const rawLines = remoteLiveFeed.simGcodeCompact.split(/\r?\n/);
+    if (!isControllingRemote || !effectiveRemoteLiveFeed?.simGcodeCompact) return null;
+    const rawLines = effectiveRemoteLiveFeed.simGcodeCompact.split(/\r?\n/);
     return buildProgramFromGcodeLines(
       rawLines,
       remoteLiveCutMeta?.estimatedSeconds ?? gcodeProgram.estimatedSeconds
     );
   }, [
     isControllingRemote,
-    remoteLiveFeed?.simGcodeCompact,
+    effectiveRemoteLiveFeed?.simGcodeCompact,
     remoteLiveCutMeta?.estimatedSeconds,
     gcodeProgram.estimatedSeconds,
     machine.sMax,
@@ -3734,6 +3771,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       lastSyncedFingerprintRef.current = '';
     }
     await deleteRemoteCutStation(stationId);
+    void deleteStationFromRelay(stationId);
     notify(`Estação "${target?.stationName || 'remota'}" removida da lista.`);
   };
 
@@ -3754,7 +3792,14 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       lastSyncedRevisionRef.current = 0;
       lastSyncedFingerprintRef.current = '';
     }
-    await Promise.all(offline.map((s) => deleteRemoteCutStation(s.id).catch(() => {})));
+    await Promise.all(
+      offline.map((s) =>
+        Promise.all([
+          deleteRemoteCutStation(s.id).catch(() => {}),
+          deleteStationFromRelay(s.id).catch(() => {}),
+        ])
+      )
+    );
     notify(`${offline.length} estação(ões) offline removida(s) da lista.`);
   };
 
@@ -3776,7 +3821,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     const res = await requestPushNotificationPermission();
     setPushPerm(res);
     if (res === 'granted') {
-      notify('Notificações Push ativadas! Você será avisado assim que o corte finalizar.');
+      const webPushRes = await subscribeDeviceToWebPush(instanceLabel);
+      if (webPushRes.ok) {
+        notify('Notificações Push (inclusive tela bloqueada) ativadas com sucesso!');
+      } else {
+        notify(
+          webPushRes.reason ||
+            'Notificações Push ativadas! Você será avisado assim que o corte finalizar.'
+        );
+      }
       void sendCutPushNotification({
         title: 'Alertas Ativados · Cut And Grave',
         body: 'Você receberá uma notificação Push e sinal sonoro quando cada corte terminar.',
@@ -5410,7 +5463,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     cameraDeviceId: cameraOverlay.deviceId,
   };
 
-  const captureCompactWebcamFrame = (): string | undefined => {
+  const captureCompactWebcamFrame = (highResForRelay = false): string | undefined => {
     const vid = webcamVideoRef.current;
     if (!vid || !liveFeedStateRef.current.webcamActive || vid.readyState < 2 || vid.videoWidth <= 0) {
       return undefined;
@@ -5418,7 +5471,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (!liveFeedCanvasRef.current) {
       liveFeedCanvasRef.current = document.createElement('canvas');
     }
-    const maxW = 480;
+    const maxW = highResForRelay ? 720 : 440;
     const scale = Math.min(1, maxW / vid.videoWidth);
     const w = Math.max(160, Math.round(vid.videoWidth * scale));
     const h = Math.max(90, Math.round(vid.videoHeight * scale));
@@ -5430,11 +5483,19 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     const ctx = c.getContext('2d');
     if (!ctx) return undefined;
     ctx.drawImage(vid, 0, 0, w, h);
-    const jpg = c.toDataURL('image/jpeg', 0.54);
-    return jpg.length <= 138000 ? jpg : c.toDataURL('image/jpeg', 0.36);
+    if (highResForRelay) {
+      const jpg = c.toDataURL('image/jpeg', 0.68);
+      return jpg.length <= 480000 ? jpg : c.toDataURL('image/jpeg', 0.45);
+    }
+    const jpg = c.toDataURL('image/jpeg', 0.5);
+    return jpg.length <= 132000 ? jpg : c.toDataURL('image/jpeg', 0.34);
   };
 
-  const pushHostLiveFeedNow = async (opts?: { forceGcode?: boolean; clearCameraCommand?: boolean }) => {
+  const pushHostLiveFeedNow = async (opts?: {
+    forceGcode?: boolean;
+    clearCameraCommand?: boolean;
+    forceFirestore?: boolean;
+  }) => {
     const s = liveFeedStateRef.current;
     const isCutting = Boolean(s.machineState.jobRunning || s.machineState.jobPaused);
     // CRITICAL: While cutting, ALWAYS stream the immutable activeCutSession's exact sheet G-Code (never the wrong sheet!)
@@ -5468,52 +5529,79 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       sourceLines[sourceLines.length - 1] ?? '',
     ].join('|');
 
-    let simGcodeCompact: string | undefined;
-    if (opts?.forceGcode || gcodeSig !== lastPublishedLiveGcodeSigRef.current) {
-      simGcodeCompact = compactGcodeForLiveFeed(sourceLines, freshMeta);
-      lastPublishedLiveGcodeSigRef.current = gcodeSig;
-    }
-    const frameDataUrl = s.webcamActive ? captureCompactWebcamFrame() : undefined;
     const progressPct =
       s.machineState.jobLineTotal > 0
         ? Math.min(100, Math.round((s.machineState.jobLineCurrent / s.machineState.jobLineTotal) * 100))
         : 0;
 
+    // 1) PRIMARY: Push high-capacity real-time stream (full 1.1MB G-Code + 720p webcam + 1Hz progress) to Express SSE Relay (ZERO Firestore cost!)
+    let relayGcode: string | undefined;
+    if (opts?.forceGcode || gcodeSig !== lastPublishedRelayGcodeSigRef.current) {
+      relayGcode = compactGcodeForLiveFeed(sourceLines, freshMeta, MAX_RELAY_GCODE_CHARS);
+      lastPublishedRelayGcodeSigRef.current = gcodeSig;
+    }
+    const relayFrame = s.webcamActive ? captureCompactWebcamFrame(true) : undefined;
+
+    const basePayload = {
+      stationId: instanceId,
+      stationName: s.instanceLabel,
+      cameraActive: s.webcamActive,
+      clearCameraCommand: opts?.clearCameraCommand,
+      machineConnected: s.machineState.connected,
+      machineStatus: s.machineState.status,
+      laserPowerWatts: s.machine.laserPowerWatts,
+      wposX: s.machineState.wpos.x,
+      wposY: s.machineState.wpos.y,
+      wposZ: s.machineState.wpos.z,
+      liveSpindleS: s.machineState.liveSpindleS,
+      jobRunning: s.machineState.jobRunning,
+      jobPaused: s.machineState.jobPaused,
+      jobLineCurrent: s.machineState.jobLineCurrent,
+      jobLineTotal: s.machineState.jobLineTotal,
+      progressPct,
+      projectName: liveProject || 'Projeto Laser',
+      materialName: liveMaterial || 'MDF 3mm',
+      machineName: liveMachine || 'Laser GRBL',
+      sheetWidthMm: s.sheetConfig.widthMm,
+      sheetHeightMm: s.sheetConfig.heightMm,
+    };
+
+    void pushStationLiveRelay({
+      ...basePayload,
+      frameDataUrl: s.webcamActive ? relayFrame : null,
+      simGcodeCompact: relayGcode,
+    });
+
+    // 2) SECONDARY CHECKPOINT: Only write to Firestore on explicit state transitions or every 15s max (cuts Firestore reads/writes by >95%!)
+    const nowMs = Date.now();
+    const shouldWriteFirestore =
+      Boolean(opts?.forceFirestore || opts?.clearCameraCommand) ||
+      nowMs - lastFirestoreLivePushAtRef.current >= 15_000;
+    if (!shouldWriteFirestore) return;
+    lastFirestoreLivePushAtRef.current = nowMs;
+
+    let simGcodeCompact: string | undefined;
+    if (opts?.forceGcode || gcodeSig !== lastPublishedLiveGcodeSigRef.current) {
+      simGcodeCompact = compactGcodeForLiveFeed(sourceLines, freshMeta);
+      lastPublishedLiveGcodeSigRef.current = gcodeSig;
+    }
+    const firestoreFrame = s.webcamActive ? captureCompactWebcamFrame(false) : undefined;
+
     try {
       await upsertRemoteLiveFeed({
-        stationId: instanceId,
-        stationName: s.instanceLabel,
-        cameraActive: s.webcamActive,
-        frameDataUrl: s.webcamActive ? frameDataUrl : undefined,
-        clearCameraCommand: opts?.clearCameraCommand,
-        machineConnected: s.machineState.connected,
-        machineStatus: s.machineState.status,
-        laserPowerWatts: s.machine.laserPowerWatts,
-        wposX: s.machineState.wpos.x,
-        wposY: s.machineState.wpos.y,
-        wposZ: s.machineState.wpos.z,
-        liveSpindleS: s.machineState.liveSpindleS,
-        jobRunning: s.machineState.jobRunning,
-        jobPaused: s.machineState.jobPaused,
-        jobLineCurrent: s.machineState.jobLineCurrent,
-        jobLineTotal: s.machineState.jobLineTotal,
-        progressPct,
-        projectName: liveProject || 'Projeto Laser',
-        materialName: liveMaterial || 'MDF 3mm',
-        machineName: liveMachine || 'Laser GRBL',
-        sheetWidthMm: s.sheetConfig.widthMm,
-        sheetHeightMm: s.sheetConfig.heightMm,
+        ...basePayload,
+        frameDataUrl: s.webcamActive ? firestoreFrame : undefined,
         simGcodeCompact,
       });
     } catch {
-      // ignore transient offline errors
+      // ignore transient offline or quota errors (Express live relay already delivered the update)
     }
   };
 
   const pushHostLiveFeedRef = useRef(pushHostLiveFeedNow);
   pushHostLiveFeedRef.current = pushHostLiveFeedNow;
 
-  // Remote Controller PC (or any PC not connected to a laser): subscribe to the laser-connected Host PC's live feed
+  // Remote Controller PC (or any PC not connected to a laser): subscribe to the laser-connected Host PC's live feed (Firestore + Express Live Relay merged)
   useEffect(() => {
     if (!user || !subscribedLiveFeedStationId || subscribedLiveFeedStationId === instanceId) {
       setRemoteLiveFeed(null);
@@ -5525,6 +5613,52 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     return () => unsub();
   }, [user, subscribedLiveFeedStationId, instanceId]);
 
+  // Subscribe to Express High-Capacity Live Relay SSE for instant webcam frames, G-Code & camera commands (zero Firestore read cost)
+  useEffect(() => {
+    if (!user) {
+      setRelayLiveFeedForRemote(null);
+      return;
+    }
+    const unsub = subscribeLiveRelayFeeds((feeds) => {
+      if (subscribedLiveFeedStationId && subscribedLiveFeedStationId !== instanceId) {
+        const match = feeds.find((f) => f.stationId === subscribedLiveFeedStationId) ?? null;
+        setRelayLiveFeedForRemote(match);
+      } else {
+        setRelayLiveFeedForRemote(null);
+      }
+
+      // Host PC: handle instant remote camera commands arriving through Express SSE
+      const selfFeed = feeds.find((f) => f.stationId === instanceId);
+      if (selfFeed && selfFeed.cameraCommand !== 'none' && (hostStationEnabled || liveFeedStateRef.current.machineState.connected)) {
+        const cmd = selfFeed.cameraCommand;
+        if (cmd === 'start') {
+          notify('Solicitação remota: ligando webcam desta estação para transmissão ao vivo...');
+          void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
+            window.setTimeout(() => {
+              void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
+            }, 600);
+          });
+        } else if (cmd === 'stop') {
+          handleStopWebcam();
+          notify('Solicitação remota: webcam desta estação desligada.');
+          void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
+        } else if (cmd === 'snapshot') {
+          if (liveFeedStateRef.current.webcamActive) {
+            handleCaptureBedSnapshot();
+            void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
+          } else {
+            void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
+              window.setTimeout(() => {
+                void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
+              }, 700);
+            });
+          }
+        }
+      }
+    });
+    return () => unsub();
+  }, [user, subscribedLiveFeedStationId, instanceId, hostStationEnabled]);
+
   // ONLY a PC hosting a laser station or physically connected to a laser publishes live feeds (prevents unconnected PCs from hijacking cameras!)
   const isActingAsLiveHost = Boolean(
     user &&
@@ -5532,7 +5666,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       (hostStationEnabled || machineState.connected)
   );
 
-  // Host PC: listen for remote camera start/stop/snapshot commands from Remote PC or iPhone
+  // Auto-sync Web Push subscription on sign-in when browser permission is already granted
+  useEffect(() => {
+    if (!user) return;
+    if (getPushNotificationPermission() === 'granted') {
+      void subscribeDeviceToWebPush(instanceLabel);
+    }
+  }, [user, instanceLabel]);
+
+  // Host PC: listen for remote camera start/stop/snapshot commands from Remote PC or iPhone (Firestore fallback)
   useEffect(() => {
     if (!isActingAsLiveHost) return;
     const unsub = subscribeRemoteLiveFeed(instanceId, (feed) => {
@@ -5542,21 +5684,21 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         notify('Solicitação remota: ligando webcam desta estação para transmissão ao vivo...');
         void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
           window.setTimeout(() => {
-            void pushHostLiveFeedRef.current({ clearCameraCommand: true });
+            void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
           }, 700);
         });
       } else if (cmd === 'stop') {
         handleStopWebcam();
         notify('Solicitação remota: webcam desta estação desligada.');
-        void pushHostLiveFeedRef.current({ clearCameraCommand: true });
+        void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
       } else if (cmd === 'snapshot') {
         if (liveFeedStateRef.current.webcamActive) {
           handleCaptureBedSnapshot();
-          void pushHostLiveFeedRef.current({ clearCameraCommand: true });
+          void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
         } else {
           void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
             window.setTimeout(() => {
-              void pushHostLiveFeedRef.current({ clearCameraCommand: true });
+              void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
             }, 800);
           });
         }
@@ -5565,12 +5707,12 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     return () => unsub();
   }, [isActingAsLiveHost, instanceId]);
 
-  // Host PC: publish initial/project-change live feed immediately (so iPhone & Remote PC always see current G-Code + camera state)
+  // Host PC: publish state transitions immediately (NO wpos.x/y/z in deps — prevents Firestore write explosion!)
   useEffect(() => {
     if (!isActingAsLiveHost) return;
     const t = window.setTimeout(() => {
-      void pushHostLiveFeedRef.current();
-    }, 380);
+      void pushHostLiveFeedRef.current({ forceFirestore: true });
+    }, 320);
     return () => window.clearTimeout(t);
   }, [
     isActingAsLiveHost,
@@ -5580,10 +5722,6 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     machineState.status,
     machineState.jobRunning,
     machineState.jobPaused,
-    machineState.wpos.x,
-    machineState.wpos.y,
-    machineState.wpos.z,
-    machineState.liveSpindleS,
     projectName,
     gcodeProgram.lines.length,
     sheetConfig.widthMm,
@@ -5593,13 +5731,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     completedSheetIndices.length,
   ]);
 
-  // Host PC: periodic 1.2s live streaming loop while webcam is on or laser job is actively running
+  // Host PC: smooth 1s real-time relay loop while webcam is on or laser job is actively running (Express SSE = 0 Firestore writes!)
   useEffect(() => {
     if (!isActingAsLiveHost) return;
     if (!webcamActive && !machineState.jobRunning && !machineState.jobPaused) return;
     const timer = window.setInterval(() => {
       void pushHostLiveFeedRef.current();
-    }, 1200);
+    }, 1000);
     return () => window.clearInterval(timer);
   }, [isActingAsLiveHost, webcamActive, machineState.jobRunning, machineState.jobPaused]);
 
@@ -6086,7 +6224,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       machineState: effectiveMachineState,
       remoteStationName: isControllingRemote ? activeRemoteStation?.stationName ?? null : null,
       cameraFrameDataUrl:
-        remoteLiveFeed?.frameDataUrl || cameraOverlay.snapshotDataUrl || null,
+        effectiveRemoteLiveFeed?.frameDataUrl || cameraOverlay.snapshotDataUrl || null,
       cameraSourceLabel: laserCameraStation
         ? `Câmera da Laser · ${laserCameraStation.stationName}`
         : webcamActive
@@ -6127,7 +6265,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     localLiveCutMeta,
     effectiveMachineState,
     activeRemoteStation?.stationName,
-    remoteLiveFeed?.frameDataUrl,
+    effectiveRemoteLiveFeed?.frameDataUrl,
     cameraOverlay.snapshotDataUrl,
     laserCameraStation,
     webcamActive,
@@ -6971,19 +7109,28 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowLayersBar((v) => !v)}
-            className={`h-7 px-2 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
-              showLayersBar
-                ? 'border-[var(--accent)]/60 text-[var(--text-primary)] bg-[var(--accent-soft)]'
-                : 'border-hairline surface-panel text-muted hover:text-[var(--text-primary)]'
-            }`}
-            title="Mostrar/ocultar tabela Cortes & Camadas (Alt+C)"
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Camadas</span>
-          </button>
+          {viewportMode !== 'webcam' && activeTab !== 'camera' && (
+            <button
+              type="button"
+              onClick={() => {
+                if (activeTab === 'machine') {
+                  setShowLayersBar((v) => !v);
+                } else {
+                  setLayersBarManualTab((cur) => (cur === activeTab ? null : activeTab));
+                  setShowLayersBar(true);
+                }
+              }}
+              className={`h-7 px-2 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                showLayersBar && (activeTab === 'machine' || layersBarManualTab === activeTab)
+                  ? 'border-[var(--accent)]/60 text-[var(--text-primary)] bg-[var(--accent-soft)]'
+                  : 'border-hairline surface-panel text-muted hover:text-[var(--text-primary)]'
+              }`}
+              title="Mostrar/ocultar tabela Cortes & Camadas (aparece automaticamente na aba Máquina)"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Camadas</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -7315,7 +7462,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               }
               webcamActive={
                 laserCameraStation
-                  ? Boolean(remoteLiveFeed?.cameraActive)
+                  ? Boolean(effectiveRemoteLiveFeed?.cameraActive)
                   : webcamActive
               }
               webcamError={webcamError}
@@ -7324,6 +7471,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onStartWebcam={(devId) => {
                 if (laserCameraStation) {
                   setViewportMode('webcam');
+                  void sendRelayCameraCommand(laserCameraStation.id, 'start');
                   void sendRemoteCameraCommand(laserCameraStation.id, 'start', {
                     stationName: laserCameraStation.stationName,
                     machineName: laserCameraStation.machineName,
@@ -7337,6 +7485,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               }}
               onStopWebcam={() => {
                 if (laserCameraStation) {
+                  void sendRelayCameraCommand(laserCameraStation.id, 'stop');
                   void sendRemoteCameraCommand(laserCameraStation.id, 'stop');
                   notify(`Desligando câmera da máquina laser em "${laserCameraStation.stationName}"...`);
                   return;
@@ -7345,6 +7494,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               }}
               onCaptureBedSnapshot={() => {
                 if (laserCameraStation) {
+                  void sendRelayCameraCommand(laserCameraStation.id, 'snapshot');
                   void sendRemoteCameraCommand(laserCameraStation.id, 'snapshot');
                   notify(`Capturando quadro da máquina laser em "${laserCameraStation.stationName}"...`);
                   return;
@@ -7635,9 +7785,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                       notify('Foto da mesa carregada — clique em Auto-Detectar Chapa ou ajuste os pinos.');
                     }}
                     activeRemoteStation={laserCameraStation}
-                    remoteLiveFeed={remoteLiveFeed}
+                    remoteLiveFeed={effectiveRemoteLiveFeed}
                     onRequestRemoteCamera={(cmd: RemoteCameraCommand) => {
                       if (!laserCameraStation) return;
+                      void sendRelayCameraCommand(laserCameraStation.id, cmd);
                       void sendRemoteCameraCommand(laserCameraStation.id, cmd, {
                         stationName: laserCameraStation.stationName,
                         machineName: laserCameraStation.machineName,
@@ -7702,7 +7853,12 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             )}
           </div>
 
-          {showLayersBar && !zenMode && !floatingModules.includes('layers') && (
+          {showLayersBar &&
+            !zenMode &&
+            !floatingModules.includes('layers') &&
+            viewportMode !== 'webcam' &&
+            activeTab !== 'camera' &&
+            (activeTab === 'machine' || layersBarManualTab === activeTab) && (
             <CutsLayersBar
               layers={layers}
               machine={machine}
@@ -8126,9 +8282,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             )}
             {modId === 'camera' && (
               <div className="h-full w-full flex flex-col items-center justify-center p-3 bg-black/95">
-                {remoteLiveFeed?.frameDataUrl || cameraOverlay.snapshotDataUrl ? (
+                {effectiveRemoteLiveFeed?.frameDataUrl || cameraOverlay.snapshotDataUrl ? (
                   <img
-                    src={remoteLiveFeed?.frameDataUrl || cameraOverlay.snapshotDataUrl || ''}
+                    src={effectiveRemoteLiveFeed?.frameDataUrl || cameraOverlay.snapshotDataUrl || ''}
                     alt="Câmera da máquina laser"
                     className="max-w-full max-h-full object-contain rounded"
                   />

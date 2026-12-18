@@ -911,13 +911,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     toggleExplode: handleTogglePullApart,
   }));
 
-  const fitSummary = !kerfCompensation
-    ? 'Sem compensação de kerf (folga ~' + (material.kerfMm * 2).toFixed(2) + ' mm)'
-    : fitMode === 'press'
-    ? `Encaixe 100% unido · Press-Fit (kerf ${material.kerfMm.toFixed(2)} mm)`
-    : fitMode === 'slip'
-    ? `Encaixe Deslizante (+0.06 mm · kerf ${material.kerfMm.toFixed(2)} mm)`
-    : `Encaixe para Cola (kerf ${material.kerfMm.toFixed(2)} mm)`;
+  const fitSummary =
+    fitMode === 'press'
+      ? `Furos ${(material.thicknessMm + 0.05).toFixed(2)} mm · Encaixe Firme (+0,05 mm)`
+      : fitMode === 'slip'
+      ? `Furos ${(material.thicknessMm + 0.20).toFixed(2)} mm · Encaixe Folgado (+0,20 mm)`
+      : `Furos ${(material.thicknessMm + 0.10).toFixed(2)} mm · Folga Leve (+0,10 mm)`;
 
   return (
     <div className="relative w-full h-full overflow-hidden">

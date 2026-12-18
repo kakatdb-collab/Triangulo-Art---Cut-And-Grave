@@ -7,12 +7,15 @@ import {
   BellRing,
   Camera,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Cpu,
   Flame,
   Gauge,
   Laptop,
   Layers,
+  LayoutList,
   LogIn,
   LogOut,
   Pause,
@@ -21,6 +24,7 @@ import {
   Smartphone,
   Square,
   Timer,
+  Trash2,
   Volume2,
   VolumeX,
   X,
@@ -36,6 +40,7 @@ import {
 } from '../types/cad';
 import {
   cancelAndRemoveRemoteCutJob,
+  deleteRemoteCutStation,
   parseLiveCutMetaFromGcode,
   sendRemoteCameraCommand,
   sendRemoteJobControlCommand,
@@ -48,6 +53,14 @@ import {
   subscribeMyRemoteLiveFeeds,
   subscribeMyRemoteStations,
 } from '../lib/firebase';
+import {
+  deleteStationFromRelay,
+  mergeLiveFeeds,
+  sendRelayCameraCommand,
+  sendTestServerWebPush,
+  subscribeDeviceToWebPush,
+  subscribeLiveRelayFeeds,
+} from '../lib/liveRelay';
 import { IphoneLiveCutSim } from './IphoneLiveCutSim';
 import { IphoneWebcamFeed } from './IphoneWebcamFeed';
 import {
@@ -103,11 +116,21 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   const [stations, setStations] = useState<RemoteCutStation[]>([]);
   const [jobs, setJobs] = useState<RemoteCutJob[]>([]);
   const [monitorSessions, setMonitorSessions] = useState<RemoteMonitorSession[]>([]);
-  const [liveFeeds, setLiveFeeds] = useState<RemoteLiveFeedDoc[]>([]);
-  const [heroView, setHeroView] = useState<'sim' | 'webcam' | 'gauge'>('sim');
+  const [firestoreLiveFeeds, setFirestoreLiveFeeds] = useState<RemoteLiveFeedDoc[]>([]);
+  const [relayLiveFeeds, setRelayLiveFeeds] = useState<RemoteLiveFeedDoc[]>([]);
+  const [heroView, setHeroView] = useState<'gauge' | 'sim' | 'webcam'>('sim');
+  const [layoutMode, setLayoutMode] = useState<'swipe' | 'stacked'>(() => {
+    try {
+      return localStorage.getItem('cag_mobile_layout_mode') === 'stacked' ? 'stacked' : 'swipe';
+    } catch {
+      return 'swipe';
+    }
+  });
   const [previewJobId, setPreviewJobId] = useState<string | null>(null);
   const [muted, setMuted] = useState(() => isSoundMuted());
   const [alertsArmed, setAlertsArmed] = useState(false);
+  const [webPushActive, setWebPushActive] = useState(false);
+  const [pushStatusHint, setPushStatusHint] = useState<string | null>(null);
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() => {
     if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
     return Notification.permission;
@@ -120,6 +143,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   const [cmdBusyId, setCmdBusyId] = useState<string | null>(null);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const swipeTouchStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const prevJobStatusesRef = useRef<Map<string, RemoteJobStatus>>(new Map());
   const prevFeedRunningRef = useRef<Map<string, boolean>>(new Map());
@@ -127,6 +151,51 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   const initialJobsLoadedRef = useRef(false);
   const initialFeedsLoadedRef = useRef(false);
   const { isInstalled, isIOS, canInstallNatively, promptInstall } = usePWAInstall();
+
+  const liveFeeds = useMemo(
+    () => mergeLiveFeeds(firestoreLiveFeeds, relayLiveFeeds),
+    [firestoreLiveFeeds, relayLiveFeeds]
+  );
+
+  const handleToggleLayoutMode = () => {
+    setLayoutMode((prev) => {
+      const next = prev === 'swipe' ? 'stacked' : 'swipe';
+      try {
+        localStorage.setItem('cag_mobile_layout_mode', next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const SLIDE_ORDER: Array<'gauge' | 'sim' | 'webcam'> = ['gauge', 'sim', 'webcam'];
+
+  const handleHeroSwipeStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (layoutMode !== 'swipe' || e.touches.length !== 1) return;
+    swipeTouchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+    };
+  };
+
+  const handleHeroSwipeEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (layoutMode !== 'swipe' || !swipeTouchStartRef.current || e.changedTouches.length !== 1) {
+      swipeTouchStartRef.current = null;
+      return;
+    }
+    const dx = e.changedTouches[0].clientX - swipeTouchStartRef.current.x;
+    const dy = e.changedTouches[0].clientY - swipeTouchStartRef.current.y;
+    swipeTouchStartRef.current = null;
+    if (Math.abs(dx) < 42 || Math.abs(dx) < Math.abs(dy) * 1.15) return;
+    setHeroView((cur) => {
+      const idx = SLIDE_ORDER.indexOf(cur);
+      if (dx < 0) {
+        return SLIDE_ORDER[(idx + 1) % SLIDE_ORDER.length];
+      }
+      return SLIDE_ORDER[(idx - 1 + SLIDE_ORDER.length) % SLIDE_ORDER.length];
+    });
+  };
 
   const triggerMobileCompletionAlert = (opts: {
     eventKey: string;
@@ -187,7 +256,9 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       setStations([]);
       setJobs([]);
       setMonitorSessions([]);
-      setLiveFeeds([]);
+      setFirestoreLiveFeeds([]);
+      setRelayLiveFeeds([]);
+      setWebPushActive(false);
       prevJobStatusesRef.current.clear();
       prevFeedRunningRef.current.clear();
       notifiedEventsRef.current.clear();
@@ -196,10 +267,14 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       return;
     }
 
-    const unsubStations = subscribeMyRemoteStations(user.uid, setStations);
-    const unsubMonitors = subscribeMyActiveMonitorSessions(user.uid, setMonitorSessions);
-    const unsubLiveFeeds = subscribeMyRemoteLiveFeeds(user.uid, (nextFeeds) => {
-      setLiveFeeds(nextFeeds);
+    // Auto-sync Web Push lock-screen subscription if notification permission is already granted
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      void subscribeDeviceToWebPush(isIOS ? 'iPhone PWA' : 'Celular Cut And Grave').then((r) => {
+        if (r.ok) setWebPushActive(true);
+      });
+    }
+
+    const processIncomingFeeds = (nextFeeds: RemoteLiveFeedDoc[]) => {
       if (!initialFeedsLoadedRef.current) {
         for (const f of nextFeeds) {
           prevFeedRunningRef.current.set(f.stationId, Boolean(f.jobRunning));
@@ -236,6 +311,17 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
           });
         }
       }
+    };
+
+    const unsubStations = subscribeMyRemoteStations(user.uid, setStations);
+    const unsubMonitors = subscribeMyActiveMonitorSessions(user.uid, setMonitorSessions);
+    const unsubRelay = subscribeLiveRelayFeeds((nextRelayFeeds) => {
+      setRelayLiveFeeds(nextRelayFeeds);
+      processIncomingFeeds(nextRelayFeeds);
+    });
+    const unsubLiveFeeds = subscribeMyRemoteLiveFeeds(user.uid, (nextFeeds) => {
+      setFirestoreLiveFeeds(nextFeeds);
+      processIncomingFeeds(nextFeeds);
     });
     const unsubJobs = subscribeMyRemoteJobs(user.uid, (nextJobs) => {
       setJobs(nextJobs);
@@ -268,26 +354,50 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     return () => {
       unsubStations();
       unsubMonitors();
+      unsubRelay();
       unsubLiveFeeds();
       unsubJobs();
     };
-  }, [user]);
+  }, [user, isIOS]);
 
-  const activeJobs = useMemo(
-    () => jobs.filter((j) => j.status === 'running' || j.status === 'paused' || j.status === 'queued'),
+  const onlineStationIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const st of stations) {
+      if (st.connected && isStationFresh(st.updatedAt)) ids.add(st.id);
+    }
+    for (const f of liveFeeds) {
+      if (f.machineConnected && isStationFresh(f.updatedAt)) ids.add(f.stationId);
+    }
+    return ids;
+  }, [stations, liveFeeds]);
+
+  // Separate real active/running jobs from stale queued jobs targeting offline stations (fixes the 0% hijack bug!)
+  const runningOrPausedJobs = useMemo(
+    () => jobs.filter((j) => j.status === 'running' || j.status === 'paused'),
     [jobs]
   );
-  const heroJob = activeJobs[0] ?? null;
+  const onlineQueuedJobs = useMemo(
+    () => jobs.filter((j) => j.status === 'queued' && onlineStationIds.has(j.targetStationId)),
+    [jobs, onlineStationIds]
+  );
+  const staleOfflineQueuedJobs = useMemo(
+    () => jobs.filter((j) => j.status === 'queued' && !onlineStationIds.has(j.targetStationId)),
+    [jobs, onlineStationIds]
+  );
+
+  const heroJob = runningOrPausedJobs[0] ?? onlineQueuedJobs[0] ?? null;
   const recentJobs = useMemo(
     () => jobs.filter((j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled').slice(0, 12),
     [jobs]
   );
 
-  // Pick the most relevant live Host PC feed (actively cutting > connected > any with G-code preview)
+  // Pick the most relevant live Host PC feed (actively cutting > fresh connected > any with G-code preview)
   const primaryLiveFeed = useMemo(() => {
     if (liveFeeds.length === 0) return null;
     return (
+      liveFeeds.find((f) => (f.jobRunning || f.jobPaused) && isStationFresh(f.updatedAt)) ??
       liveFeeds.find((f) => f.jobRunning || f.jobPaused) ??
+      liveFeeds.find((f) => f.machineConnected && isStationFresh(f.updatedAt) && f.simGcodeCompact) ??
       liveFeeds.find((f) => f.machineConnected && f.simGcodeCompact) ??
       liveFeeds.find((f) => Boolean(f.simGcodeCompact)) ??
       liveFeeds[0] ??
@@ -302,18 +412,25 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
 
   // Synthesize a live simulation job from Host PC's live feed (covers local USB cuts + open projects!)
   const liveFeedSimJob = useMemo<RemoteCutJob | null>(() => {
-    if (!primaryLiveFeed || !primaryLiveFeed.simGcodeCompact) return null;
+    if (!primaryLiveFeed) return null;
+    const isActivelyCutting =
+      primaryLiveFeed.jobRunning ||
+      primaryLiveFeed.jobPaused ||
+      primaryLiveFeed.machineStatus === 'Run' ||
+      primaryLiveFeed.machineStatus === 'Hold';
+    if (!primaryLiveFeed.simGcodeCompact && !isActivelyCutting) return null;
     const lineCount = Math.max(
       1,
       primaryLiveFeed.jobLineTotal ||
         primaryLiveCutMeta?.execLineTotal ||
-        primaryLiveFeed.simGcodeCompact.split(/\r?\n/).length
+        (primaryLiveFeed.simGcodeCompact ? primaryLiveFeed.simGcodeCompact.split(/\r?\n/).length : 100)
     );
-    const status: RemoteJobStatus = primaryLiveFeed.jobPaused
-      ? 'paused'
-      : primaryLiveFeed.jobRunning
-        ? 'running'
-        : 'completed';
+    const status: RemoteJobStatus =
+      primaryLiveFeed.jobPaused || primaryLiveFeed.machineStatus === 'Hold'
+        ? 'paused'
+        : primaryLiveFeed.jobRunning || primaryLiveFeed.machineStatus === 'Run'
+          ? 'running'
+          : 'completed';
     return {
       id: `livefeed_${primaryLiveFeed.stationId}`,
       ownerId: primaryLiveFeed.ownerId,
@@ -323,10 +440,10 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       projectName: primaryLiveFeed.projectName,
       materialName: primaryLiveFeed.materialName,
       machineName: primaryLiveFeed.machineName,
-      gcodeText: primaryLiveFeed.simGcodeCompact,
+      gcodeText: primaryLiveFeed.simGcodeCompact || '',
       totalLines: lineCount,
-      currentLine: primaryLiveFeed.jobRunning || primaryLiveFeed.jobPaused ? primaryLiveFeed.jobLineCurrent : lineCount,
-      progressPct: primaryLiveFeed.jobRunning || primaryLiveFeed.jobPaused ? primaryLiveFeed.progressPct : 100,
+      currentLine: isActivelyCutting ? primaryLiveFeed.jobLineCurrent : lineCount,
+      progressPct: isActivelyCutting ? primaryLiveFeed.progressPct : 100,
       estimatedSeconds: primaryLiveCutMeta?.estimatedSeconds ?? 0,
       status,
       controlCommand: 'none',
@@ -336,8 +453,26 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   }, [primaryLiveFeed, primaryLiveCutMeta]);
 
   const effectiveLiveCutJob = useMemo(() => {
+    // PRIORITY 1: Any station actively cutting RIGHT NOW via live feed (never let a queued job shadow an active cut!)
+    if (liveFeedSimJob && (liveFeedSimJob.status === 'running' || liveFeedSimJob.status === 'paused')) {
+      const matchingJob = runningOrPausedJobs.find(
+        (j) => j.targetStationId === liveFeedSimJob.targetStationId
+      );
+      if (matchingJob) {
+        return {
+          ...matchingJob,
+          status: liveFeedSimJob.status,
+          currentLine: Math.max(matchingJob.currentLine, liveFeedSimJob.currentLine),
+          totalLines: liveFeedSimJob.totalLines || matchingJob.totalLines,
+          progressPct: Math.max(matchingJob.progressPct, liveFeedSimJob.progressPct),
+          gcodeText: liveFeedSimJob.gcodeText || matchingJob.gcodeText,
+        };
+      }
+      return liveFeedSimJob;
+    }
+
+    // PRIORITY 2: Active running/paused/online-queued remote job
     if (heroJob) {
-      // Prefer real-time Host liveFeed progress/line counts when newer than throttled remoteJob!
       const feedMatch = liveFeeds.find((f) => f.stationId === heroJob.targetStationId);
       if (feedMatch && (feedMatch.jobRunning || feedMatch.jobPaused)) {
         return {
@@ -350,11 +485,38 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       }
       return heroJob;
     }
-    if (liveFeedSimJob && (liveFeedSimJob.status === 'running' || liveFeedSimJob.status === 'paused')) {
-      return liveFeedSimJob;
+
+    // PRIORITY 3: Fallback if an online station reports Run/Hold before feed snapshot arrives
+    const runningStation = stations.find(
+      (s) =>
+        s.connected &&
+        isStationFresh(s.updatedAt) &&
+        (s.machineStatus === 'Run' || s.machineStatus === 'Hold')
+    );
+    if (runningStation) {
+      return {
+        id: `station_run_${runningStation.id}`,
+        ownerId: runningStation.ownerId,
+        targetStationId: runningStation.id,
+        targetStationName: runningStation.stationName,
+        senderInstanceLabel: runningStation.stationName,
+        projectName: runningStation.activeProjectName || 'Corte em Andamento',
+        materialName: runningStation.materialName || 'MDF 3mm',
+        machineName: runningStation.machineName,
+        gcodeText: '',
+        totalLines: 100,
+        currentLine: Math.round(runningStation.progressPct || 0),
+        progressPct: runningStation.progressPct || 0,
+        estimatedSeconds: 0,
+        status: runningStation.machineStatus === 'Hold' ? 'paused' : 'running',
+        controlCommand: 'none',
+        createdAt: runningStation.createdAt,
+        updatedAt: runningStation.updatedAt,
+      } as RemoteCutJob;
     }
+
     return null;
-  }, [heroJob, liveFeedSimJob, liveFeeds]);
+  }, [heroJob, liveFeedSimJob, runningOrPausedJobs, liveFeeds, stations]);
 
   const simJob = useMemo(() => {
     if (effectiveLiveCutJob) return effectiveLiveCutJob;
@@ -401,16 +563,53 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     setSoundMuted(false);
     setMuted(false);
     setAlertsArmed(true);
+    setPushStatusHint(null);
     playJobCompletedSound();
 
     const perm = await requestPushNotificationPermission();
     setNotifPerm(perm);
     if (perm === 'granted') {
-      void sendCutPushNotification({
-        title: 'Alertas Ativados · Cut And Grave',
-        body: 'Você receberá notificação Push e sinal sonoro assim que o corte finalizar.',
-        tag: 'iphone-push-armed',
-      });
+      const subRes = await subscribeDeviceToWebPush(isIOS ? 'iPhone PWA' : 'Celular Cut And Grave');
+      if (subRes.ok) {
+        setWebPushActive(true);
+        const testRes = await sendTestServerWebPush();
+        if (testRes.ok && testRes.sent > 0) {
+          setPushStatusHint('Push em tela bloqueada confirmado e ativo!');
+        } else {
+          setPushStatusHint('Push registrado! Pronto para avisar mesmo com tela bloqueada.');
+          void sendCutPushNotification({
+            title: 'Alertas Ativados · Cut And Grave',
+            body: 'Você receberá notificação Push mesmo com a tela bloqueada ao finalizar cada corte.',
+            tag: 'iphone-push-armed',
+          });
+        }
+      } else {
+        setWebPushActive(false);
+        setPushStatusHint(subRes.reason || 'Notificação local ativada neste navegador.');
+        void sendCutPushNotification({
+          title: 'Alertas Ativados · Cut And Grave',
+          body: 'Você receberá notificação Push e sinal sonoro assim que o corte finalizar.',
+          tag: 'iphone-push-armed',
+        });
+      }
+    } else if (perm === 'denied') {
+      setPushStatusHint('Notificações bloqueadas no aparelho. Libere em Ajustes → Notificações.');
+    } else if (isIOS && !isInstalled) {
+      setPushStatusHint(
+        'No iPhone, toque em Compartilhar → "Adicionar à Tela de Início" e abra pelo ícone para receber Push com tela bloqueada.'
+      );
+    }
+  };
+
+  const handleDeleteStationFromMobile = async (stationId: string) => {
+    setCmdBusyId(stationId);
+    try {
+      await Promise.all([
+        deleteRemoteCutStation(stationId).catch(() => {}),
+        deleteStationFromRelay(stationId).catch(() => {}),
+      ]);
+    } finally {
+      setCmdBusyId(null);
     }
   };
 
@@ -480,6 +679,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     command: RemoteCameraCommand,
     fallbackMeta?: { stationName?: string; machineName?: string }
   ) => {
+    void sendRelayCameraCommand(stationId, command);
     void sendRemoteCameraCommand(stationId, command, fallbackMeta);
   };
 
@@ -736,94 +936,138 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
           </div>
         ) : (
           <>
-            {/* Alert Arming Card */}
-            <button
-              type="button"
-              onClick={() => void handleEnableAlerts()}
-              className={`w-full rounded-2xl p-3.5 border flex items-center justify-between gap-3 text-left transition-colors active:scale-[0.99] ${
-                alertsArmed || notifPerm === 'granted'
+            {/* Alert Arming Card (True Lock-Screen Web Push + Sound) */}
+            <div
+              className={`w-full rounded-2xl p-3.5 border space-y-2 transition-colors ${
+                webPushActive || alertsArmed || notifPerm === 'granted'
                   ? 'bg-emerald-950/40 border-emerald-500/40'
                   : 'bg-cyan-950/40 border-cyan-500/45'
               }`}
             >
-              <div className="flex items-center gap-3 min-w-0">
-                <div
-                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                    alertsArmed || notifPerm === 'granted'
-                      ? 'bg-emerald-500/20 text-emerald-400'
-                      : 'bg-cyan-500/20 text-cyan-300'
-                  }`}
-                >
-                  {alertsArmed || notifPerm === 'granted' ? (
-                    <BellRing className="w-5 h-5" />
-                  ) : (
-                    <Bell className="w-5 h-5" />
-                  )}
-                </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-slate-100">
-                    {alertsArmed || notifPerm === 'granted'
-                      ? 'Alertas de Fim de Corte Ativos'
-                      : 'Ativar Aviso de Fim de Corte'}
+              <button
+                type="button"
+                onClick={() => void handleEnableAlerts()}
+                className="w-full flex items-center justify-between gap-3 text-left active:scale-[0.99]"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      webPushActive || alertsArmed || notifPerm === 'granted'
+                        ? 'bg-emerald-500/20 text-emerald-400'
+                        : 'bg-cyan-500/20 text-cyan-300'
+                    }`}
+                  >
+                    {webPushActive || alertsArmed || notifPerm === 'granted' ? (
+                      <BellRing className="w-5 h-5" />
+                    ) : (
+                      <Bell className="w-5 h-5" />
+                    )}
                   </div>
-                  <div className="text-[11px] text-slate-400 leading-snug">
-                    {notifPerm === 'granted'
-                      ? 'Notificação iOS + sinal sonoro prontos (toque para testar)'
-                      : 'Toque para liberar som e notificação quando o corte acabar'}
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-100">
+                      {webPushActive
+                        ? 'Push Tela Bloqueada Ativo'
+                        : alertsArmed || notifPerm === 'granted'
+                          ? 'Alertas de Fim de Corte Ativos'
+                          : 'Ativar Push (Mesmo Tela Bloqueada)'}
+                    </div>
+                    <div className="text-[11px] text-slate-400 leading-snug">
+                      {webPushActive
+                        ? 'Avisa no celular bloqueado + som ao finalizar o corte'
+                        : isIOS && !isInstalled
+                          ? 'Adicione à Tela de Início para receber Push com tela bloqueada'
+                          : 'Toque para ativar Push em segundo plano e sinal sonoro'}
+                    </div>
                   </div>
                 </div>
-              </div>
-              <span className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-white/10 shrink-0">
-                {alertsArmed ? 'Testar' : 'Ativar'}
-              </span>
-            </button>
+                <span className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-white/10 shrink-0">
+                  {webPushActive || alertsArmed ? 'Testar' : 'Ativar'}
+                </span>
+              </button>
+              {pushStatusHint && (
+                <div className="text-[11px] text-emerald-200/90 bg-slate-950/60 border border-emerald-500/25 rounded-xl px-2.5 py-1.5 leading-snug">
+                  {pushStatusHint}
+                </div>
+              )}
+            </div>
 
-            {/* Primary Live View Switcher: Simulação em Tempo Real | Webcam | Progresso */}
-            <div className="rounded-3xl bg-gradient-to-b from-[#131c2e] to-[#0e1524] border border-emerald-500/35 p-4 space-y-4 shadow-2xl">
-              {/* Top Mode Switcher */}
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-slate-950/90 border border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setHeroView('sim')}
-                  className={`py-2 px-2 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors ${
-                    heroView === 'sim'
-                      ? 'bg-emerald-500 text-slate-950'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Activity className="w-3.5 h-3.5" />
-                  Simulação
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setHeroView('webcam')}
-                  className={`py-2 px-2 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors relative ${
-                    heroView === 'webcam'
-                      ? 'bg-emerald-500 text-slate-950'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Camera className="w-3.5 h-3.5" />
-                  Webcam
-                  {hasAnyLiveWebcam && (
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        heroView === 'webcam' ? 'bg-red-600' : 'bg-red-500 animate-pulse'
+            {/* Primary Live View Card: Swipeable Carousel OR Stacked (One Below Another) */}
+            <div
+              onTouchStart={handleHeroSwipeStart}
+              onTouchEnd={handleHeroSwipeEnd}
+              className="rounded-3xl bg-gradient-to-b from-[#131c2e] to-[#0e1524] border border-emerald-500/35 p-4 space-y-3.5 shadow-2xl"
+            >
+              {/* Top Controls: Mode Switcher + Swipe/Stacked Toggle */}
+              <div className="flex items-center justify-between gap-2">
+                {layoutMode === 'swipe' ? (
+                  <div className="flex-1 grid grid-cols-3 gap-1 p-1 rounded-2xl bg-slate-950/90 border border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setHeroView('gauge')}
+                      className={`py-2 px-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-colors ${
+                        heroView === 'gauge'
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'text-slate-400 hover:text-slate-200'
                       }`}
-                    />
-                  )}
-                </button>
+                    >
+                      <Gauge className="w-3.5 h-3.5" />
+                      Progresso
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHeroView('sim')}
+                      className={`py-2 px-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-colors ${
+                        heroView === 'sim'
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Activity className="w-3.5 h-3.5" />
+                      G-Code
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHeroView('webcam')}
+                      className={`py-2 px-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-colors relative ${
+                        heroView === 'webcam'
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      Webcam
+                      {hasAnyLiveWebcam && (
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            heroView === 'webcam' ? 'bg-red-600' : 'bg-red-500 animate-pulse'
+                          }`}
+                        />
+                      )}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-300 px-1">
+                    <LayoutList className="w-4 h-4" />
+                    Tudo Empilhado ao Vivo
+                  </div>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => setHeroView('gauge')}
-                  className={`py-2 px-2 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors ${
-                    heroView === 'gauge'
-                      ? 'bg-emerald-500 text-slate-950'
-                      : 'text-slate-400 hover:text-slate-200'
+                  onClick={handleToggleLayoutMode}
+                  className={`px-2.5 py-2 rounded-xl border text-[10px] font-bold shrink-0 flex items-center gap-1 transition-colors ${
+                    layoutMode === 'stacked'
+                      ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200'
+                      : 'bg-slate-950/90 border-slate-800 text-slate-300 hover:text-white'
                   }`}
+                  title={
+                    layoutMode === 'stacked'
+                      ? 'Voltar ao modo deslizar para o lado'
+                      : 'Mostrar Progresso, G-Code e Webcam um embaixo do outro'
+                  }
                 >
-                  <Gauge className="w-3.5 h-3.5" />
-                  Progresso
+                  <LayoutList className="w-3.5 h-3.5" />
+                  {layoutMode === 'stacked' ? 'Deslizar' : 'Empilhar'}
                 </button>
               </div>
 
@@ -854,177 +1098,303 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                 </div>
               )}
 
-              {/* VIEW 1: LIVE CUTTING SIMULATION */}
-              {heroView === 'sim' && (
-                simJob ? (
+              {/* VIEW A: PROGRESS GAUGE & TIME TELEMETRY */}
+              {(layoutMode === 'stacked' || heroView === 'gauge') && (
+                effectiveLiveCutJob ? (
                   <div className="space-y-3">
-                    <IphoneLiveCutSim
-                      job={simJob}
-                      liveTelemetry={simLiveTelemetry}
-                      liveCutMeta={simLiveMeta}
-                    />
-                    <div className="text-center space-y-1">
-                      <div className="font-display font-bold text-sm text-white truncate">
-                        {simJob.projectName}
-                      </div>
-                      <div className="text-[11px] text-slate-400 flex items-center justify-center gap-2 flex-wrap">
-                        <span>{simJob.materialName}</span>
-                        <span>·</span>
-                        <span>{simJob.machineName}</span>
-                        {!effectiveLiveCutJob && (
-                          <span>
-                            · {simJob.id.startsWith('livefeed_') ? 'Projeto aberto na estação' : 'Último corte (replay)'}
-                          </span>
+                    {layoutMode === 'stacked' ? (
+                      /* Compact horizontal progress bar card in stacked mode */
+                      <div className="rounded-2xl bg-slate-950/80 border border-emerald-500/30 p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-display font-bold text-sm text-white truncate">
+                              {effectiveLiveCutJob.projectName}
+                            </div>
+                            <div className="text-[11px] text-slate-400 truncate">
+                              {effectiveLiveCutJob.materialName} · {effectiveLiveCutJob.machineName}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="font-mono font-extrabold text-2xl text-emerald-300 tabular-nums leading-none">
+                              {gaugePct}%
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-400">
+                              {effectiveLiveCutJob.currentLine}/{effectiveLiveCutJob.totalLines} lin
+                            </div>
+                          </div>
+                        </div>
+                        <div className="h-2.5 rounded-full bg-slate-800 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              effectiveLiveCutJob.status === 'paused' ? 'bg-amber-400' : 'bg-emerald-400'
+                            }`}
+                            style={{ width: `${Math.max(2, gaugePct)}%` }}
+                          />
+                        </div>
+                        {simLiveMeta?.activePartLabel && (
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-950/70 border border-cyan-500/40 text-[11px] text-cyan-200">
+                            <Flame className="w-3.5 h-3.5 text-orange-400" />
+                            Peça atual: <strong className="text-white">{simLiveMeta.activePartLabel}</strong>
+                          </div>
                         )}
+                        <div className="grid grid-cols-3 gap-2">
+                          <div className="rounded-xl bg-slate-900/90 border border-slate-800 px-2 py-1.5 text-center">
+                            <div className="text-[9px] uppercase text-slate-400">Decorrido</div>
+                            <div className="font-mono font-bold text-xs text-white tabular-nums">
+                              {formatDuration(elapsedSec)}
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-slate-900/90 border border-slate-800 px-2 py-1.5 text-center">
+                            <div className="text-[9px] uppercase text-slate-400">Estimado</div>
+                            <div className="font-mono font-bold text-xs text-slate-200 tabular-nums">
+                              {estimatedTotalSec > 0 ? formatDuration(estimatedTotalSec) : '--'}
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-slate-900/90 border border-emerald-500/30 px-2 py-1.5 text-center">
+                            <div className="text-[9px] uppercase text-emerald-300/80">Restante</div>
+                            <div className="font-mono font-bold text-xs text-emerald-300 tabular-nums">
+                              {remainingSec > 0 ? `~${formatDuration(remainingSec)}` : '--'}
+                            </div>
+                          </div>
+                        </div>
                       </div>
-                    </div>
+                    ) : (
+                      /* Full circular gauge in swipe mode */
+                      <>
+                        <div className="flex flex-col items-center py-1">
+                          <div className="relative w-40 h-40 flex items-center justify-center">
+                            <svg className="w-40 h-40 -rotate-90" viewBox="0 0 148 148">
+                              <circle
+                                cx="74"
+                                cy="74"
+                                r={gaugeRadius}
+                                fill="none"
+                                stroke="rgba(148,163,184,0.16)"
+                                strokeWidth="10"
+                              />
+                              <circle
+                                cx="74"
+                                cy="74"
+                                r={gaugeRadius}
+                                fill="none"
+                                stroke={effectiveLiveCutJob.status === 'paused' ? '#f59e0b' : '#34d399'}
+                                strokeWidth="10"
+                                strokeLinecap="round"
+                                strokeDasharray={gaugeCirc}
+                                strokeDashoffset={gaugeOffset}
+                                style={{ transition: 'stroke-dashoffset 0.5s ease' }}
+                              />
+                            </svg>
+                            <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+                              <span className="font-mono font-extrabold text-4xl tracking-tight text-white tabular-nums">
+                                {gaugePct}%
+                              </span>
+                              <span className="text-[11px] text-slate-400 font-mono mt-0.5">
+                                {effectiveLiveCutJob.currentLine}/{effectiveLiveCutJob.totalLines} lin
+                              </span>
+                            </div>
+                          </div>
+                        </div>
 
-                    {/* Live Time & Progress Telemetry Grid (Elapsed, Estimated Total, Remaining) */}
-                    {effectiveLiveCutJob && (
-                      <div className="grid grid-cols-3 gap-2 pt-1">
-                        <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2.5 py-2 text-center">
-                          <div className="text-[9px] uppercase tracking-wider text-slate-400 flex items-center justify-center gap-1">
-                            <Clock className="w-3 h-3 text-cyan-400" />
-                            Decorrido
+                        <div className="text-center space-y-1">
+                          <div className="font-display font-bold text-base text-white truncate">
+                            {effectiveLiveCutJob.projectName}
                           </div>
-                          <div className="font-mono font-bold text-xs text-white tabular-nums mt-0.5">
-                            {formatDuration(elapsedSec)}
+                          <div className="text-xs text-slate-400 flex items-center justify-center gap-2 flex-wrap">
+                            <span>{effectiveLiveCutJob.materialName}</span>
+                            <span>·</span>
+                            <span>{effectiveLiveCutJob.machineName}</span>
+                          </div>
+                          {simLiveMeta?.activePartLabel && (
+                            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-950/70 border border-cyan-500/40 text-[11px] text-cyan-200 mt-1">
+                              <Flame className="w-3.5 h-3.5 text-orange-400" />
+                              Peça atual: <strong className="text-white">{simLiveMeta.activePartLabel}</strong>
+                            </div>
+                          )}
+                          <div className="grid grid-cols-3 gap-2 pt-2">
+                            <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2 py-2 text-center">
+                              <div className="text-[9px] uppercase text-slate-400">Decorrido</div>
+                              <div className="font-mono font-bold text-xs text-white tabular-nums mt-0.5">
+                                {formatDuration(elapsedSec)}
+                              </div>
+                            </div>
+                            <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2 py-2 text-center">
+                              <div className="text-[9px] uppercase text-slate-400">Estimado</div>
+                              <div className="font-mono font-bold text-xs text-slate-200 tabular-nums mt-0.5">
+                                {estimatedTotalSec > 0 ? formatDuration(estimatedTotalSec) : '--'}
+                              </div>
+                            </div>
+                            <div className="rounded-xl bg-slate-950/80 border border-emerald-500/30 px-2 py-2 text-center">
+                              <div className="text-[9px] uppercase text-emerald-300/80">Restante</div>
+                              <div className="font-mono font-bold text-xs text-emerald-300 tabular-nums mt-0.5">
+                                {remainingSec > 0 ? `~${formatDuration(remainingSec)}` : '--'}
+                              </div>
+                            </div>
                           </div>
                         </div>
-                        <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2.5 py-2 text-center">
-                          <div className="text-[9px] uppercase tracking-wider text-slate-400 flex items-center justify-center gap-1">
-                            <Timer className="w-3 h-3 text-amber-400" />
-                            Estimado
-                          </div>
-                          <div className="font-mono font-bold text-xs text-slate-200 tabular-nums mt-0.5">
-                            {estimatedTotalSec > 0 ? formatDuration(estimatedTotalSec) : '--'}
-                          </div>
-                        </div>
-                        <div className="rounded-xl bg-slate-950/80 border border-emerald-500/30 px-2.5 py-2 text-center">
-                          <div className="text-[9px] uppercase tracking-wider text-emerald-300/80">
-                            Restante
-                          </div>
-                          <div className="font-mono font-bold text-xs text-emerald-300 tabular-nums mt-0.5">
-                            {remainingSec > 0 ? `~${formatDuration(remainingSec)}` : '--'}
-                          </div>
-                        </div>
-                      </div>
+                      </>
                     )}
                   </div>
                 ) : (
-                  <div className="py-8 px-4 text-center space-y-2 rounded-2xl bg-[#0b111d] border border-slate-800/80">
-                    <div className="w-11 h-11 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto">
-                      <Cpu className="w-5 h-5 text-slate-500" />
-                    </div>
-                    <div className="font-display font-bold text-sm text-slate-200">
-                      Nenhum corte em andamento
-                    </div>
-                    <p className="text-xs text-slate-400 leading-relaxed">
-                      Ao abrir um projeto ou iniciar um corte na estação laser (USB ou remoto), a simulação em tempo real do laser cortando cada vetor aparecerá aqui automaticamente.
-                    </p>
-                  </div>
-                )
-              )}
-
-              {/* VIEW 2: LIVE WEBCAM (Cloud Firestore Relay + Express SSE + IP Cam) */}
-              {heroView === 'webcam' && (
-                <IphoneWebcamFeed
-                  sessions={monitorSessions}
-                  liveFeeds={liveFeeds}
-                  stations={stations}
-                  onRequestRemoteCamera={handleRequestRemoteCamera}
-                />
-              )}
-
-              {/* VIEW 3: CIRCULAR PROGRESS GAUGE */}
-              {heroView === 'gauge' && (
-                effectiveLiveCutJob ? (
-                  <div className="space-y-3">
-                    <div className="flex flex-col items-center py-1">
-                      <div className="relative w-40 h-40 flex items-center justify-center">
-                        <svg className="w-40 h-40 -rotate-90" viewBox="0 0 148 148">
-                          <circle
-                            cx="74"
-                            cy="74"
-                            r={gaugeRadius}
-                            fill="none"
-                            stroke="rgba(148,163,184,0.16)"
-                            strokeWidth="10"
-                          />
-                          <circle
-                            cx="74"
-                            cy="74"
-                            r={gaugeRadius}
-                            fill="none"
-                            stroke={effectiveLiveCutJob.status === 'paused' ? '#f59e0b' : '#34d399'}
-                            strokeWidth="10"
-                            strokeLinecap="round"
-                            strokeDasharray={gaugeCirc}
-                            strokeDashoffset={gaugeOffset}
-                            style={{ transition: 'stroke-dashoffset 0.5s ease' }}
-                          />
-                        </svg>
-                        <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-                          <span className="font-mono font-extrabold text-4xl tracking-tight text-white tabular-nums">
-                            {gaugePct}%
-                          </span>
-                          <span className="text-[11px] text-slate-400 font-mono mt-0.5">
-                            {effectiveLiveCutJob.currentLine}/{effectiveLiveCutJob.totalLines} lin
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="text-center space-y-1">
-                      <div className="font-display font-bold text-base text-white truncate">
-                        {effectiveLiveCutJob.projectName}
-                      </div>
-                      <div className="text-xs text-slate-400 flex items-center justify-center gap-2 flex-wrap">
-                        <span>{effectiveLiveCutJob.materialName}</span>
-                        <span>·</span>
-                        <span>{effectiveLiveCutJob.machineName}</span>
-                      </div>
-                      {simLiveMeta?.activePartLabel && (
-                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-950/70 border border-cyan-500/40 text-[11px] text-cyan-200 mt-1">
-                          <Flame className="w-3.5 h-3.5 text-orange-400" />
-                          Peça atual: <strong className="text-white">{simLiveMeta.activePartLabel}</strong>
-                        </div>
-                      )}
-                      <div className="grid grid-cols-3 gap-2 pt-2">
-                        <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2 py-2 text-center">
-                          <div className="text-[9px] uppercase text-slate-400">Decorrido</div>
-                          <div className="font-mono font-bold text-xs text-white tabular-nums mt-0.5">
-                            {formatDuration(elapsedSec)}
-                          </div>
-                        </div>
-                        <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2 py-2 text-center">
-                          <div className="text-[9px] uppercase text-slate-400">Estimado</div>
-                          <div className="font-mono font-bold text-xs text-slate-200 tabular-nums mt-0.5">
-                            {estimatedTotalSec > 0 ? formatDuration(estimatedTotalSec) : '--'}
-                          </div>
-                        </div>
-                        <div className="rounded-xl bg-slate-950/80 border border-emerald-500/30 px-2 py-2 text-center">
-                          <div className="text-[9px] uppercase text-emerald-300/80">Restante</div>
-                          <div className="font-mono font-bold text-xs text-emerald-300 tabular-nums mt-0.5">
-                            {remainingSec > 0 ? `~${formatDuration(remainingSec)}` : '--'}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="py-8 px-4 text-center space-y-2 rounded-2xl bg-[#0b111d] border border-slate-800/80">
-                    <div className="w-11 h-11 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto">
+                  <div className="py-6 px-4 text-center space-y-2 rounded-2xl bg-[#0b111d] border border-slate-800/80">
+                    <div className="w-10 h-10 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto">
                       <Gauge className="w-5 h-5 text-slate-500" />
                     </div>
                     <div className="font-display font-bold text-sm text-slate-200">
                       Aguardando próximo corte
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      Inicie ou envie um corte remoto para acompanhar o percentual e tempo restante ao vivo.
+                      Inicie um corte na máquina para acompanhar porcentagem, peça atual e tempo restante ao vivo.
                     </p>
                   </div>
                 )
+              )}
+
+              {/* VIEW B: LIVE G-CODE SIMULATION */}
+              {(layoutMode === 'stacked' || heroView === 'sim') && (
+                simJob && simJob.gcodeText ? (
+                  <div className="space-y-3">
+                    {layoutMode === 'stacked' && (
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5 px-1">
+                        <Activity className="w-3.5 h-3.5" />
+                        Simulação G-Code ao Vivo
+                      </div>
+                    )}
+                    <IphoneLiveCutSim
+                      job={simJob}
+                      liveTelemetry={simLiveTelemetry}
+                      liveCutMeta={simLiveMeta}
+                    />
+                    {layoutMode === 'swipe' && (
+                      <>
+                        <div className="text-center space-y-1">
+                          <div className="font-display font-bold text-sm text-white truncate">
+                            {simJob.projectName}
+                          </div>
+                          <div className="text-[11px] text-slate-400 flex items-center justify-center gap-2 flex-wrap">
+                            <span>{simJob.materialName}</span>
+                            <span>·</span>
+                            <span>{simJob.machineName}</span>
+                            {!effectiveLiveCutJob && (
+                              <span>
+                                · {simJob.id.startsWith('livefeed_') ? 'Projeto aberto na estação' : 'Último corte (replay)'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {effectiveLiveCutJob && (
+                          <div className="grid grid-cols-3 gap-2 pt-1">
+                            <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2.5 py-2 text-center">
+                              <div className="text-[9px] uppercase tracking-wider text-slate-400 flex items-center justify-center gap-1">
+                                <Clock className="w-3 h-3 text-cyan-400" />
+                                Decorrido
+                              </div>
+                              <div className="font-mono font-bold text-xs text-white tabular-nums mt-0.5">
+                                {formatDuration(elapsedSec)}
+                              </div>
+                            </div>
+                            <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-2.5 py-2 text-center">
+                              <div className="text-[9px] uppercase tracking-wider text-slate-400 flex items-center justify-center gap-1">
+                                <Timer className="w-3 h-3 text-amber-400" />
+                                Estimado
+                              </div>
+                              <div className="font-mono font-bold text-xs text-slate-200 tabular-nums mt-0.5">
+                                {estimatedTotalSec > 0 ? formatDuration(estimatedTotalSec) : '--'}
+                              </div>
+                            </div>
+                            <div className="rounded-xl bg-slate-950/80 border border-emerald-500/30 px-2.5 py-2 text-center">
+                              <div className="text-[9px] uppercase tracking-wider text-emerald-300/80">
+                                Restante
+                              </div>
+                              <div className="font-mono font-bold text-xs text-emerald-300 tabular-nums mt-0.5">
+                                {remainingSec > 0 ? `~${formatDuration(remainingSec)}` : '--'}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <div className="py-6 px-4 text-center space-y-2 rounded-2xl bg-[#0b111d] border border-slate-800/80">
+                    <div className="w-10 h-10 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto">
+                      <Cpu className="w-5 h-5 text-slate-500" />
+                    </div>
+                    <div className="font-display font-bold text-sm text-slate-200">
+                      G-Code ao vivo aguardando projeto
+                    </div>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      Ao abrir ou cortar um projeto na estação laser, o desenho dos vetores sendo cortados aparece aqui em tempo real.
+                    </p>
+                  </div>
+                )
+              )}
+
+              {/* VIEW C: LIVE WEBCAM */}
+              {(layoutMode === 'stacked' || heroView === 'webcam') && (
+                <div className="space-y-2">
+                  {layoutMode === 'stacked' && (
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5 px-1">
+                      <Camera className="w-3.5 h-3.5" />
+                      Webcam da Máquina Laser
+                    </div>
+                  )}
+                  <IphoneWebcamFeed
+                    sessions={monitorSessions}
+                    liveFeeds={liveFeeds}
+                    stations={stations}
+                    onRequestRemoteCamera={handleRequestRemoteCamera}
+                  />
+                </div>
+              )}
+
+              {/* Swipe Carousel Hint + Prev/Next Dot Bar */}
+              {layoutMode === 'swipe' && (
+                <div className="flex items-center justify-between pt-1 px-1 text-[10px] text-slate-400">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const idx = SLIDE_ORDER.indexOf(heroView);
+                      setHeroView(SLIDE_ORDER[(idx - 1 + SLIDE_ORDER.length) % SLIDE_ORDER.length]);
+                    }}
+                    className="p-1 rounded-lg bg-slate-900/90 border border-slate-800 text-slate-300 active:scale-95"
+                    title="Tela anterior"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
+                      {SLIDE_ORDER.map((slideId) => (
+                        <button
+                          key={slideId}
+                          type="button"
+                          onClick={() => setHeroView(slideId)}
+                          className={`h-1.5 rounded-full transition-all ${
+                            heroView === slideId
+                              ? 'w-5 bg-emerald-400'
+                              : 'w-1.5 bg-slate-600'
+                          }`}
+                          aria-label={slideId}
+                        />
+                      ))}
+                    </div>
+                    <span className="text-[10px] text-slate-400">Arraste p/ lado</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const idx = SLIDE_ORDER.indexOf(heroView);
+                      setHeroView(SLIDE_ORDER[(idx + 1) % SLIDE_ORDER.length]);
+                    }}
+                    className="p-1 rounded-lg bg-slate-900/90 border border-slate-800 text-slate-300 active:scale-95"
+                    title="Próxima tela"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               )}
 
               {/* ALL PROJECT SHEETS OVERVIEW (Completed, Cutting Now & Pending) */}
@@ -1138,7 +1508,43 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
               )}
             </div>
 
-            {/* Stations List with Green LED */}
+            {/* Stale Queued Jobs on Offline Stations (separated so they NEVER hijack the live cut at 0%!) */}
+            {staleOfflineQueuedJobs.length > 0 && (
+              <section className="space-y-2">
+                <h2 className="text-[11px] font-bold uppercase tracking-wider text-amber-300/90 px-1 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  Fila em Estação Offline ({staleOfflineQueuedJobs.length})
+                </h2>
+                <div className="space-y-2">
+                  {staleOfflineQueuedJobs.map((job) => (
+                    <div
+                      key={job.id}
+                      className="rounded-2xl bg-amber-950/25 border border-amber-500/35 p-3 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-amber-100 truncate">
+                          {job.projectName}
+                        </div>
+                        <div className="text-[10px] text-amber-200/70 truncate">
+                          {job.targetStationName} (Offline) · {formatTimeShort(job.createdAt)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={cmdBusyId === job.id}
+                        onClick={() => void handleRemoteControl(job.id, 'cancel')}
+                        className="px-2.5 py-1.5 rounded-lg bg-red-500/20 border border-red-500/40 text-red-200 text-[10px] font-bold flex items-center gap-1 shrink-0 active:scale-95 disabled:opacity-40"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Remover
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* Stations List with Green LED & quick delete for offline stations */}
             <section className="space-y-2">
               <h2 className="text-[11px] font-bold uppercase tracking-wider text-slate-400 px-1">
                 Estações Conectadas ({stations.length})
@@ -1179,17 +1585,30 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                             </div>
                           </div>
                         </div>
-                        <div className="text-right shrink-0">
-                          <div
-                            className={`text-[11px] font-mono font-bold ${
-                              online ? 'text-emerald-400' : 'text-slate-500'
-                            }`}
-                          >
-                            {online ? st.machineStatus : 'Offline'}
+                        <div className="flex items-center gap-2 shrink-0">
+                          <div className="text-right">
+                            <div
+                              className={`text-[11px] font-mono font-bold ${
+                                online ? 'text-emerald-400' : 'text-slate-500'
+                              }`}
+                            >
+                              {online ? st.machineStatus : 'Offline'}
+                            </div>
+                            <div className="text-[10px] text-slate-500 font-mono">
+                              {formatTimeShort(st.updatedAt)}
+                            </div>
                           </div>
-                          <div className="text-[10px] text-slate-500 font-mono">
-                            {formatTimeShort(st.updatedAt)}
-                          </div>
+                          {!online && (
+                            <button
+                              type="button"
+                              disabled={cmdBusyId === st.id}
+                              onClick={() => void handleDeleteStationFromMobile(st.id)}
+                              className="p-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-400 hover:text-red-300 hover:border-red-500/40 active:scale-95 disabled:opacity-40"
+                              title="Excluir estação offline"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
