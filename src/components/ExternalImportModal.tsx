@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Box,
@@ -161,6 +161,30 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     useState<ExternalImportCommitPayload['appliedCamParams']>(null);
   const [aiAppliedLog, setAiAppliedLog] = useState<string[]>([]);
 
+  // Always clear stale modal state when closing so re-opening for a new project version starts clean
+  useEffect(() => {
+    if (!open) {
+      setParsed(null);
+      setProjectName('');
+      setError(null);
+      setLoading(false);
+      setDragging(false);
+      setScaleFactor(1);
+      setCustomScalePct('100');
+      setReassemblyMode('auto');
+      setApplyThickness(true);
+      setAutoNest2D(true);
+      setReferenceContext(EMPTY_PROJECT_REFERENCE_CONTEXT);
+      setAiError(null);
+      setAiAnalysis(null);
+      setAiProposals([]);
+      setAiModifiedPanels(null);
+      setAiAppliedThicknessMm(null);
+      setAiAppliedCamParams(null);
+      setAiAppliedLog([]);
+    }
+  }, [open]);
+
   const previewData = useMemo(() => {
     if (!parsed) return null;
 
@@ -249,10 +273,10 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
       setReassemblyMode('auto');
       setApplyThickness(Boolean(result.detectedThicknessMm));
       setAutoNest2D(result.panels.length > 1);
-      setReferenceContext((prev) => ({
-        ...prev,
-        caliperThicknessMm: prev.caliperThicknessMm ?? result.detectedThicknessMm ?? null,
-      }));
+      setReferenceContext({
+        ...EMPTY_PROJECT_REFERENCE_CONTEXT,
+        caliperThicknessMm: result.detectedThicknessMm ?? null,
+      });
     } catch (err) {
       setParsed(null);
       setError(err instanceof Error ? err.message : 'Erro ao ler o arquivo selecionado.');

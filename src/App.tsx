@@ -263,8 +263,15 @@ import {
 import type { BatchReviewedItemReport } from './components/GoogleDriveLibraryTab';
 import { Canvas2DHandle, Canvas2DViewport } from './components/Canvas2DViewport';
 import { Viewport3D, Viewport3DHandle } from './components/Viewport3D';
-import type { GCodeSimHandle } from './components/GCodeSimulatorViewport';
+import { GCodeSimulatorViewport, GCodeSimHandle } from './components/GCodeSimulatorViewport';
 import { ActiveGeneratorKind, BoxGeneratorPanel } from './components/BoxGeneratorPanel';
+import { DesignStudioPanel } from './components/DesignStudioPanel';
+import { VectorizerPanel } from './components/VectorizerPanel';
+import { ValidatorPanel } from './components/ValidatorPanel';
+import { CopilotPanel } from './components/CopilotPanel';
+import { MachineControlPanel } from './components/MachineControlPanel';
+import { CameraMonitorPanel } from './components/CameraMonitorPanel';
+import { WebcamStudioViewport } from './components/WebcamStudioViewport';
 import { CutsLayersBar } from './components/CutsLayersBar';
 import { LeftToolRail } from './components/LeftToolRail';
 import { ContextualTransformBar } from './components/ContextualTransformBar';
@@ -274,32 +281,8 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
-const GCodeSimulatorViewport = lazy(() =>
-  import('./components/GCodeSimulatorViewport').then((m) => ({ default: m.GCodeSimulatorViewport }))
-);
-const DesignStudioPanel = lazy(() =>
-  import('./components/DesignStudioPanel').then((m) => ({ default: m.DesignStudioPanel }))
-);
 const PatternPickerModal = lazy(() =>
   import('./components/PatternPickerModal').then((m) => ({ default: m.PatternPickerModal }))
-);
-const VectorizerPanel = lazy(() =>
-  import('./components/VectorizerPanel').then((m) => ({ default: m.VectorizerPanel }))
-);
-const ValidatorPanel = lazy(() =>
-  import('./components/ValidatorPanel').then((m) => ({ default: m.ValidatorPanel }))
-);
-const CopilotPanel = lazy(() =>
-  import('./components/CopilotPanel').then((m) => ({ default: m.CopilotPanel }))
-);
-const MachineControlPanel = lazy(() =>
-  import('./components/MachineControlPanel').then((m) => ({ default: m.MachineControlPanel }))
-);
-const CameraMonitorPanel = lazy(() =>
-  import('./components/CameraMonitorPanel').then((m) => ({ default: m.CameraMonitorPanel }))
-);
-const WebcamStudioViewport = lazy(() =>
-  import('./components/WebcamStudioViewport').then((m) => ({ default: m.WebcamStudioViewport }))
 );
 const RemoteMonitorStandaloneView = lazy(() =>
   import('./components/RemoteMonitorStandaloneView').then((m) => ({
@@ -417,7 +400,7 @@ const LASER_ALIGNMENT_STORAGE_KEY = 'cutandgrave_laser_alignment_v1';
 const WEBCAM_CALIBRATION_STORAGE_KEY = 'cutandgrave_webcam_sheet_cal_v1';
 
 const DEFAULT_LASER_ALIGNMENT: LaserAlignmentConfig = {
-  focusPowerPct: 1.5,
+  focusPowerPct: 3.0,
   frameSpeedMmMin: 1800,
   autoOffSeconds: 60,
   frameMode: 'rect',
@@ -582,6 +565,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [undoStack, setUndoStack] = useState<WorkspaceSnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<WorkspaceSnapshot[]>([]);
   const [lastFixDetails, setLastFixDetails] = useState<string[]>([]);
+  const [validatorAppliedLog, setValidatorAppliedLog] = useState<string[]>([]);
 
   // Machine & LightBurn Origin Controls
   const [startFrom, setStartFrom] = useState<StartFromMode>('absolute');
@@ -592,8 +576,19 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   // Hybrid Persistence (Local + Firebase Cloud + Google Drive in-memory token + SaaS Account)
   const [user, setUser] = useState<User | null>(null);
   const [authInitialized, setAuthInitialized] = useState(false);
-  const [accessConfig, setAccessConfig] = useState<AppAccessConfig>(DEFAULT_APP_ACCESS_CONFIG);
-  const [accessConfigReady, setAccessConfigReady] = useState(false);
+  const [accessConfig, setAccessConfig] = useState<AppAccessConfig>(() => {
+    try {
+      const raw = localStorage.getItem('cutandgrave_access_config_cache_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<AppAccessConfig>;
+        return { ...DEFAULT_APP_ACCESS_CONFIG, ...parsed };
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return DEFAULT_APP_ACCESS_CONFIG;
+  });
+  const [accessConfigReady, setAccessConfigReady] = useState(true);
   const [userProfile, setUserProfile] = useState<SaasUserProfile | null>(null);
   const [saasPlans, setSaasPlans] = useState<SaasPlanConfig[]>(DEFAULT_SAAS_PLANS);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -627,7 +622,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         return {
           ...DEFAULT_LASER_ALIGNMENT,
           ...parsed,
-          focusPowerPct: Math.max(0.5, Math.min(5, Number(parsed.focusPowerPct ?? 1.5))),
+          focusPowerPct: Math.max(0.5, Math.min(10, Number(parsed.focusPowerPct ?? 3.0))),
           frameSpeedMmMin: Math.max(600, Math.min(4000, Number(parsed.frameSpeedMmMin ?? 1800))),
           autoOffSeconds:
             parsed.autoOffSeconds === 30 || parsed.autoOffSeconds === 120 ? parsed.autoOffSeconds : 60,
@@ -1718,25 +1713,31 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   // Subscribe to Global Access Gate Config (Admin-controlled mandatory login)
   useEffect(() => {
-    const fallbackTimer = window.setTimeout(() => {
-      setAccessConfigReady(true);
-    }, 2500);
     const unsub = subscribeAppAccessConfig(
-      (cfg) => setAccessConfig(cfg),
+      (cfg) => {
+        setAccessConfig(cfg);
+        try {
+          localStorage.setItem('cutandgrave_access_config_cache_v1', JSON.stringify(cfg));
+        } catch {
+          // Ignore storage quota errors
+        }
+      },
       () => {
-        window.clearTimeout(fallbackTimer);
         setAccessConfigReady(true);
       }
     );
     return () => {
-      window.clearTimeout(fallbackTimer);
       unsub();
     };
   }, []);
 
   // Subscribe to Firebase Auth, SaaS User Profile, Plans, Cloud Projects & Active Sessions
   useEffect(() => {
-    return subscribeAuth(async (nextUser) => {
+    const authFallbackTimer = window.setTimeout(() => {
+      setAuthInitialized(true);
+    }, 2200);
+    const unsub = subscribeAuth(async (nextUser) => {
+      window.clearTimeout(authFallbackTimer);
       setUser(nextUser);
       setAuthInitialized(true);
       setCloudError(null);
@@ -1779,6 +1780,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         setActiveTab((cur) => (cur === 'admin' ? 'boxes' : cur));
       }
     });
+    return () => {
+      window.clearTimeout(authFallbackTimer);
+      unsub();
+    };
   }, []);
 
   // Keep latest telemetry ref synced for the remote broadcast push loop
@@ -2196,7 +2201,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       const next: LaserAlignmentConfig = {
         ...prev,
         ...patch,
-        focusPowerPct: Math.max(0.5, Math.min(5, Number((patch.focusPowerPct ?? prev.focusPowerPct).toFixed(1)))),
+        focusPowerPct: Math.max(0.5, Math.min(10, Number((patch.focusPowerPct ?? prev.focusPowerPct).toFixed(1)))),
         frameSpeedMmMin: Math.max(600, Math.min(4000, Math.round(patch.frameSpeedMmMin ?? prev.frameSpeedMmMin))),
       };
       if (focusActive && patch.focusPowerPct !== undefined && effectiveMachineState.connected) {
@@ -2223,10 +2228,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setFocusRemainingSec(alignmentConfig.autoOffSeconds);
       if (isControllingRemote && activeRemoteStationId) {
         sendRemoteMachineAction({ type: 'focus_off' });
-        notify(`Comando enviado: Ponto de foco desligado em "${remoteLabel}" (M5).`);
+        notify(`Comando enviado: Ponto de foco desligado em "${remoteLabel}" (M5 S0).`);
       } else {
         await grblController.toggleFocusAim(false, machine);
-        notify('Ponto de foco desligado (M5).');
+        notify('Ponto de foco desligado (M5 S0).');
       }
       return;
     }
@@ -2239,9 +2244,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setFramingActive(false);
       setFramingCornerIndex(null);
     }
-    setFocusRemainingSec(alignmentConfig.autoOffSeconds);
-    setFocusActive(true);
     if (isControllingRemote && activeRemoteStationId) {
+      setFocusRemainingSec(alignmentConfig.autoOffSeconds);
+      setFocusActive(true);
       sendRemoteMachineAction({
         type: 'focus_on',
         powerPct: alignmentConfig.focusPowerPct,
@@ -2251,16 +2256,25 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       );
       return;
     }
-    await grblController.toggleFocusAim(true, machine, alignmentConfig.focusPowerPct);
-    if (machineState.connected) {
+    if (!machineState.connected) {
       notify(
-        `Ponto de foco ligado em ${alignmentConfig.focusPowerPct.toFixed(1)}% — auto-off em ${alignmentConfig.autoOffSeconds}s.`
+        'Conecte a máquina USB (ou GRBL Virtual / PC Remoto) para acionar o Ponto de Foco na mesa.'
       );
-    } else {
-      notify(
-        `Modo Ponto de Foco ativo (${alignmentConfig.focusPowerPct.toFixed(1)}%). Conecte a máquina USB ou um PC Remoto para emitir o feixe real.`
-      );
+      return;
     }
+    const fired = await grblController.toggleFocusAim(true, machine, alignmentConfig.focusPowerPct);
+    if (!fired) {
+      setFocusActive(false);
+      notify(
+        'Não foi possível ligar o Ponto de Foco — verifique se a máquina está em Alarme ($H ou $X).'
+      );
+      return;
+    }
+    setFocusRemainingSec(alignmentConfig.autoOffSeconds);
+    setFocusActive(true);
+    notify(
+      `Ponto de foco ligado em ${alignmentConfig.focusPowerPct.toFixed(1)}% (G1+M3) — auto-off em ${alignmentConfig.autoOffSeconds}s.`
+    );
   };
 
   const handleStopFrame = () => {
@@ -2277,7 +2291,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     notify('Framing interrompido imediatamente (M5).');
   };
 
-  const handleRunFrame = async (modeOverride?: LaserFrameMode) => {
+  const handleRunFrame = async (
+    modeOverride?: LaserFrameMode,
+    paramsOverride?: { powerPct?: number; speedMmMin?: number; withLaser?: boolean }
+  ) => {
     if (effectiveMachineState.jobRunning) {
       notify('Aguarde o término do corte antes de iniciar o Framing.');
       return;
@@ -2287,6 +2304,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       return;
     }
     const mode = modeOverride ?? alignmentConfig.frameMode;
+    const effectivePowerPct = paramsOverride?.powerPct ?? alignmentConfig.focusPowerPct;
+    const effectiveSpeedMmMin = paramsOverride?.speedMmMin ?? alignmentConfig.frameSpeedMmMin;
+    const effectiveWithLaser = paramsOverride?.withLaser ?? alignmentConfig.frameWithLaser;
     if (modeOverride && modeOverride !== alignmentConfig.frameMode) {
       setAlignmentConfig((prev) => ({ ...prev, frameMode: modeOverride }));
     }
@@ -2303,12 +2323,12 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       sendRemoteMachineAction({
         type: 'frame_run',
         mode,
-        powerPct: alignmentConfig.focusPowerPct,
-        speedMmMin: alignmentConfig.frameSpeedMmMin,
-        withLaser: alignmentConfig.frameWithLaser,
+        powerPct: effectivePowerPct,
+        speedMmMin: effectiveSpeedMmMin,
+        withLaser: effectiveWithLaser,
       });
       notify(
-        `Framing ${modeLabels[mode]} enviado para "${remoteLabel}" (${alignmentConfig.focusPowerPct.toFixed(1)}% · ${alignmentConfig.frameSpeedMmMin} mm/min).`
+        `Framing ${modeLabels[mode]} enviado para "${remoteLabel}" (${effectivePowerPct.toFixed(1)}% · ${effectiveSpeedMmMin} mm/min).`
       );
       window.setTimeout(() => setFramingActive(false), 4500);
       return;
@@ -2357,16 +2377,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setFramingActive(true);
     setFramingCornerIndex(null);
     notify(
-      `Framing ${modeLabels[mode]} iniciado (${alignmentConfig.frameWithLaser ? `${alignmentConfig.focusPowerPct.toFixed(1)}%` : 'laser desligado'} · ${alignmentConfig.frameSpeedMmMin} mm/min).`
+      `Framing ${modeLabels[mode]} iniciado (${effectiveWithLaser ? `${effectivePowerPct.toFixed(1)}%` : 'laser desligado'} · ${effectiveSpeedMmMin} mm/min).`
     );
     try {
-      await grblController.runFrame(gcodeProgram.boundsMm, machine, alignmentConfig.frameWithLaser, {
+      await grblController.runFrame(gcodeProgram.boundsMm, machine, effectiveWithLaser, {
         startFrom,
         jobOrigin,
         sheetHeightMm: sheetConfig.heightMm,
         mode,
-        powerPct: alignmentConfig.focusPowerPct,
-        speedMmMin: alignmentConfig.frameSpeedMmMin,
+        powerPct: effectivePowerPct,
+        speedMmMin: effectiveSpeedMmMin,
         contourPointsMm,
         onCornerStep: (idx) => setFramingCornerIndex(idx),
       });
@@ -4488,8 +4508,21 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   };
 
   const handleGenerateCalibration = (calSpec: CalibrationSpec) => {
+    pushHistory();
     const generated = generateCalibrationPanels(calSpec, material, machine, sheetConfig);
     setPanels(generated);
+    setTextElements([]);
+    setArtworkElements([]);
+    setPatternConfig(DEFAULT_PATTERN_CONFIG);
+    setSelectedTextId(null);
+    setSelectedArtworkId(null);
+    setSelectedPanelId(generated[0]?.id ?? null);
+    setSelectedPanelIds(generated[0] ? [generated[0].id] : []);
+    setProjectReferenceContext(EMPTY_PROJECT_REFERENCE_CONTEXT);
+    setLastFixDetails([]);
+    setValidatorAppliedLog([]);
+    setCompletedSheetIndices([]);
+    setMinSheetCount(1);
     setSourceType('calibration-test');
     setProjectName(
       calSpec.kind === 'kerf-comb'
@@ -4497,18 +4530,35 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         : `Grade Teste ${machine.laserPowerWatts}W · ${material.name}`
     );
     setAiAudit(null);
+    setFocusedIssueId(null);
+    setFocusedErrorPanelId(null);
     setActiveSheetIndex(0);
     setViewportMode('2d');
     notify('Gabarito de calibração gerado na chapa.');
   };
 
   const handleApplyVectorPanel = (panel: CadPanel, name: string) => {
+    pushHistory();
     const packed = packPanelsIntoSheets([panel], sheetConfig);
     setPanels(packed);
+    setTextElements([]);
+    setArtworkElements([]);
+    setPatternConfig(DEFAULT_PATTERN_CONFIG);
+    setSelectedTextId(null);
+    setSelectedArtworkId(null);
+    setSelectedPanelId(packed[0]?.id ?? null);
+    setSelectedPanelIds(packed[0] ? [packed[0].id] : []);
+    setProjectReferenceContext(EMPTY_PROJECT_REFERENCE_CONTEXT);
+    setLastFixDetails([]);
+    setValidatorAppliedLog([]);
+    setCompletedSheetIndices([]);
+    setMinSheetCount(1);
     setSourceType('vectorized-image');
     setProjectName(name);
     setRawSvgSource(exportToSvg(packed, layers));
     setAiAudit(null);
+    setFocusedIssueId(null);
+    setFocusedErrorPanelId(null);
     setActiveSheetIndex(0);
     setViewportMode('2d');
     notify(`Vetor "${name}" carregado na chapa.`);
@@ -4523,15 +4573,27 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     );
     const packed = packPanelsIntoSheets(assembled, sheetConfig);
     setPanels(packed);
+    setTextElements([]);
+    setArtworkElements([]);
+    setPatternConfig(DEFAULT_PATTERN_CONFIG);
+    setSelectedTextId(null);
+    setSelectedArtworkId(null);
+    setSelectedPanelId(packed[0]?.id ?? null);
+    setSelectedPanelIds(packed[0] ? [packed[0].id] : []);
+    setProjectReferenceContext(EMPTY_PROJECT_REFERENCE_CONTEXT);
     setLastFixDetails([]);
+    setValidatorAppliedLog([]);
+    setCompletedSheetIndices([]);
+    setMinSheetCount(1);
     setSourceType('imported-cad');
     setProjectName(name);
     setRawSvgSource(rawSvg ?? exportToSvg(packed, layers));
     setReassemblySummary(report.summary);
     setAiAudit(null);
     setFocusedIssueId(null);
+    setFocusedErrorPanelId(null);
     setActiveSheetIndex(0);
-    const total = getTotalSheetCount(packed, textElements);
+    const total = getTotalSheetCount(packed, [], []);
     notify(`Projeto "${name}" importado (${packed.length} peça(s) em ${total} chapa(s)) — ${report.summary}`);
   };
 
@@ -4552,10 +4614,19 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       if (matchedPreset) setMaterial(matchedPreset);
     }
     if (res.machine) setMachine(res.machine);
-    if (res.layers && res.layers.length > 0) setLayers(res.layers);
-    if (res.patternConfig) setPatternConfig(res.patternConfig);
-    if (res.textElements) setTextElements(res.textElements);
-    if (res.artworkElements) setArtworkElements(res.artworkElements);
+    if (res.layers && res.layers.length > 0) {
+      setLaserPresetMode('manual');
+      setLayers(res.layers);
+    }
+    // Always replace (never merge/leak) old project texts, artworks, patterns, and reference context
+    setPatternConfig(res.patternConfig ?? DEFAULT_PATTERN_CONFIG);
+    setTextElements(res.textElements ?? []);
+    setArtworkElements(res.artworkElements ?? []);
+    setSelectedTextId(null);
+    setSelectedArtworkId(null);
+    setProjectReferenceContext(EMPTY_PROJECT_REFERENCE_CONTEXT);
+    setCompletedSheetIndices([]);
+    setMinSheetCount(1);
     if (res.boxSpec) {
       setBoxSpec(res.boxSpec);
       setSourceType('parametric-box');
@@ -4579,11 +4650,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setSelectedPanelId(nextPanels[0]?.id ?? null);
     setSelectedPanelIds(nextPanels[0] ? [nextPanels[0].id] : []);
     setLastFixDetails([]);
+    setValidatorAppliedLog([]);
     setProjectName(res.name);
     setRawSvgSource(res.rawSvg ?? exportToSvg(nextPanels, res.layers ?? layers));
     setReassemblySummary(summaryText);
     setAiAudit(null);
     setFocusedIssueId(null);
+    setFocusedErrorPanelId(null);
     setActiveSheetIndex(0);
     setViewportMode(targetViewport);
     notify(`${res.formatLabel}: ${res.name} (${nextPanels.length} peça(s)) · ${summaryText}`);
@@ -4658,6 +4731,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
     const baseLayers = result.layers && result.layers.length > 0 ? result.layers : layers;
     if (appliedCamParams) {
+      setLaserPresetMode('manual');
       setLayers(
         baseLayers.map((l) =>
           l.role === 'cut'
@@ -4672,12 +4746,18 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         )
       );
     } else if (result.layers && result.layers.length > 0) {
+      setLaserPresetMode('manual');
       setLayers(result.layers);
     }
 
-    if (result.patternConfig) setPatternConfig(result.patternConfig);
-    if (result.textElements) setTextElements(result.textElements);
-    if (result.artworkElements) setArtworkElements(result.artworkElements);
+    // Always replace (never merge/leak) old project texts, artworks, patterns, and reference context
+    setPatternConfig(result.patternConfig ?? DEFAULT_PATTERN_CONFIG);
+    setTextElements(result.textElements ?? []);
+    setArtworkElements(result.artworkElements ?? []);
+    setSelectedTextId(null);
+    setSelectedArtworkId(null);
+    setCompletedSheetIndices([]);
+    setMinSheetCount(1);
     if (result.boxSpec) {
       setBoxSpec(result.boxSpec);
       setSourceType('parametric-box');
@@ -4685,9 +4765,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setSourceType('imported-cad');
     }
 
-    if (referenceContext) {
-      setProjectReferenceContext(referenceContext);
-    }
+    setProjectReferenceContext(referenceContext ?? EMPTY_PROJECT_REFERENCE_CONTEXT);
 
     const finalPanels = autoNest2D
       ? packPanelsIntoSheets(importedPanels, targetSheet)
@@ -4697,11 +4775,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setSelectedPanelId(finalPanels[0]?.id ?? null);
     setSelectedPanelIds(finalPanels[0] ? [finalPanels[0].id] : []);
     setLastFixDetails([]);
+    setValidatorAppliedLog([]);
     setProjectName(nextName);
     setRawSvgSource(result.rawSvg ?? exportToSvg(finalPanels, result.layers ?? layers));
     setReassemblySummary(reassemblyReport.summary);
     setAiAudit(null);
     setFocusedIssueId(null);
+    setFocusedErrorPanelId(null);
     setActiveSheetIndex(0);
     setViewportMode(targetViewport);
     notify(`${result.formatLabel} importado: ${finalPanels.length} peça(s) · ${reassemblyReport.summary}`);
@@ -4738,10 +4818,18 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (res.sheetConfig) setSheetConfig(res.sheetConfig);
     if (res.material) setMaterial(res.material);
     if (res.machine) setMachine(res.machine);
-    if (res.layers && res.layers.length > 0) setLayers(res.layers);
-    if (res.patternConfig) setPatternConfig(res.patternConfig);
-    if (res.textElements) setTextElements(res.textElements);
-    if (res.artworkElements) setArtworkElements(res.artworkElements);
+    if (res.layers && res.layers.length > 0) {
+      setLaserPresetMode('manual');
+      setLayers(res.layers);
+    }
+    setPatternConfig(res.patternConfig ?? DEFAULT_PATTERN_CONFIG);
+    setTextElements(res.textElements ?? []);
+    setArtworkElements(res.artworkElements ?? []);
+    setSelectedTextId(null);
+    setSelectedArtworkId(null);
+    setProjectReferenceContext(EMPTY_PROJECT_REFERENCE_CONTEXT);
+    setCompletedSheetIndices([]);
+    setMinSheetCount(1);
     if (res.boxSpec) {
       setBoxSpec(res.boxSpec);
       setSourceType('parametric-box');
@@ -4755,11 +4843,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         : packPanelsIntoSheets(res.panels, targetSheet);
 
     setPanels(nextPanels);
+    setSelectedPanelId(nextPanels[0]?.id ?? null);
+    setSelectedPanelIds(nextPanels[0] ? [nextPanels[0].id] : []);
     setLastFixDetails([]);
+    setValidatorAppliedLog([]);
     setProjectName(res.name);
     setRawSvgSource(res.rawSvg ?? exportToSvg(nextPanels, res.layers ?? layers));
     setAiAudit(null);
     setFocusedIssueId(null);
+    setFocusedErrorPanelId(null);
     setActiveSheetIndex(0);
     setViewportMode('2d');
     notify(res.summary);
@@ -5723,6 +5815,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     }
 
     if (matChanged) {
+      setLaserPresetMode('manual');
       setMaterial(nextMat);
       setLayers((prev) =>
         prev.map((l) =>
@@ -5786,6 +5879,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         zStepMm: zStep !== undefined && Number.isFinite(Number(zStep)) ? Math.max(0, Math.min(10, Number(zStep))) : material.zStepMm,
       };
       pushHistory();
+      setLaserPresetMode('manual');
       setMaterial(nextMat);
       setLayers((prev) =>
         prev.map((l) =>
@@ -6168,7 +6262,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       await grblController.toggleFocusAim(false, machine);
     },
     runFrame: async (action: RemoteLiveAction) => {
-      if (action.powerPct !== undefined || action.speedMmMin !== undefined || action.mode) {
+      if (action.powerPct !== undefined || action.speedMmMin !== undefined || action.mode || action.withLaser !== undefined) {
         handleChangeAlignmentConfig({
           ...(action.powerPct !== undefined ? { focusPowerPct: action.powerPct } : {}),
           ...(action.speedMmMin !== undefined ? { frameSpeedMmMin: action.speedMmMin } : {}),
@@ -6176,7 +6270,11 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           ...(action.withLaser !== undefined ? { frameWithLaser: action.withLaser } : {}),
         });
       }
-      await handleRunFrame(action.mode);
+      await handleRunFrame(action.mode, {
+        powerPct: action.powerPct,
+        speedMmMin: action.speedMmMin,
+        withLaser: action.withLaser,
+      });
     },
     stopFrame: () => handleStopFrame(),
     home: async () => {
@@ -7053,6 +7151,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setPatternConfig(proj.patternConfig ?? DEFAULT_PATTERN_CONFIG);
     setTextElements(proj.textElements ?? []);
     setArtworkElements(proj.artworkElements ?? []);
+    setSelectedTextId(null);
+    setSelectedArtworkId(null);
+    setProjectReferenceContext(EMPTY_PROJECT_REFERENCE_CONTEXT);
+    setAiAudit(null);
+    setLastFixDetails([]);
+    setValidatorAppliedLog([]);
+    setFocusedIssueId(null);
+    setFocusedErrorPanelId(null);
+    setCompletedSheetIndices([]);
+    setMinSheetCount(1);
     const matchedMat =
       materials.find((m) => m.name === proj.materialName) || {
         ...material,
@@ -7062,6 +7170,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       };
     setMaterial(matchedMat);
     if (proj.layers && proj.layers.length > 0) {
+      setLaserPresetMode('manual');
       setLayers(proj.layers);
     }
     if (proj.sourceType === 'decorative-tray' && proj.decorativeTraySpec) {
@@ -7110,16 +7219,32 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const handleImportEditableJson = (rawJson: string) => {
     try {
       const parsed = JSON.parse(rawJson);
+      pushHistory();
       if (parsed.material) setMaterial(parsed.material);
       if (parsed.machine) setMachine(parsed.machine);
-      if (Array.isArray(parsed.layers)) setLayers(parsed.layers);
+      if (Array.isArray(parsed.layers) && parsed.layers.length > 0) {
+        setLaserPresetMode('manual');
+        setLayers(parsed.layers);
+      }
       if (parsed.sheetConfig) setSheetConfig(parsed.sheetConfig);
-      if (parsed.patternConfig) setPatternConfig(parsed.patternConfig);
-      if (Array.isArray(parsed.textElements)) setTextElements(parsed.textElements);
-      if (Array.isArray(parsed.artworkElements)) setArtworkElements(parsed.artworkElements);
+      setPatternConfig(parsed.patternConfig ?? DEFAULT_PATTERN_CONFIG);
+      setTextElements(Array.isArray(parsed.textElements) ? parsed.textElements : []);
+      setArtworkElements(Array.isArray(parsed.artworkElements) ? parsed.artworkElements : []);
+      setSelectedTextId(null);
+      setSelectedArtworkId(null);
+      setProjectReferenceContext(EMPTY_PROJECT_REFERENCE_CONTEXT);
+      setAiAudit(null);
+      setLastFixDetails([]);
+      setValidatorAppliedLog([]);
+      setFocusedIssueId(null);
+      setFocusedErrorPanelId(null);
+      setCompletedSheetIndices([]);
+      setMinSheetCount(1);
       if (parsed.boxSpec) {
         setBoxSpec(parsed.boxSpec);
         setSourceType('parametric-box');
+      } else {
+        setSourceType('imported-cad');
       }
       if (Array.isArray(parsed.panels)) {
         const hasLegacyFlatDivider =
@@ -7468,8 +7593,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     ...(isAdmin ? ([['admin', 'Admin']] as Array<[WorkspaceTab, string]>) : []),
   ];
 
-  // Wait briefly for Firebase Auth + global access gate policy before revealing workspace
-  if (!authInitialized || !accessConfigReady) {
+  // Only block rendering while verifying auth if mandatory login gate is active
+  if (accessConfig.requireLoginToOpen && (!authInitialized || !accessConfigReady)) {
     return (
       <div className="h-screen w-screen surface-app flex flex-col items-center justify-center gap-3 p-6">
         <div className="font-display font-bold text-lg tracking-tight">Cut And Grave</div>
@@ -8361,7 +8486,6 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           />
         </Suspense>
       ) : (
-      <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-muted">Carregando módulo...</div>}>
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Resizable & Collapsible Left Inspector Sidebar */}
         {!sidebarCollapsed && !zenMode && (
@@ -8487,6 +8611,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     : 'Bloqueio de segurança pré-corte reativado.'
                 );
               }}
+              appliedAuditLog={validatorAppliedLog}
+              onChangeAppliedAuditLog={setValidatorAppliedLog}
             />
           )}
           {activeTab === 'copilot' && (
@@ -8694,12 +8820,24 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               activeSheetIndex={activeSheetIndex}
               webcamVideoElement={webcamVideoRef.current}
               onApplyPrintCutPanels={(detectedPanels, snapshotUrl) => {
+                pushHistory();
                 setPanels(detectedPanels);
+                setTextElements([]);
+                setArtworkElements([]);
+                setPatternConfig(DEFAULT_PATTERN_CONFIG);
+                setSelectedTextId(null);
+                setSelectedArtworkId(null);
+                setProjectReferenceContext(EMPTY_PROJECT_REFERENCE_CONTEXT);
+                setLastFixDetails([]);
+                setValidatorAppliedLog([]);
+                setCompletedSheetIndices([]);
+                setMinSheetCount(1);
                 setSourceType('imported-cad');
                 setProjectName(`Print & Cut (${detectedPanels.length} adesivos)`);
                 setRawSvgSource(exportToSvg(detectedPanels, layers));
                 setAiAudit(null);
                 setFocusedIssueId(null);
+                setFocusedErrorPanelId(null);
                 setCameraOverlay((prev) => ({
                   ...prev,
                   enabled: true,
@@ -9073,7 +9211,6 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           )}
         </main>
       </div>
-      </Suspense>
       )}
 
       {/* Modals (lazy-loaded & mounted ONLY when open to minimize initial HTTP requests) */}

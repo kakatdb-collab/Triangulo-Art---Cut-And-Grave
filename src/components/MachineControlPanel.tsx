@@ -956,7 +956,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             <input
               type="range"
               min={0.5}
-              max={5.0}
+              max={10.0}
               step={0.5}
               value={alignmentConfig.focusPowerPct}
               onChange={(e) =>

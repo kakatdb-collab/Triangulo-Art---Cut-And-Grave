@@ -213,6 +213,10 @@ export class GrblController {
   private virtualJobTimer: number | null = null;
   private virtualWorkOffset = { x: 0, y: 0, z: 0 };
   private virtualLimits = { x: 460, y: 460, z: 80 };
+  private virtualRelativeMode = false;
+  private virtualLaserActive = false;
+  private virtualLaserS = 0;
+  private connectionEpoch = 0;
 
   public getLastJobStopInfo(): LastJobStopInfo | null {
     return this.lastJobStopInfo ? { ...this.lastJobStopInfo, wposMm: { ...this.lastJobStopInfo.wposMm } } : null;
@@ -776,8 +780,56 @@ export class GrblController {
   }
 
   public connectVirtual(machine: MachineProfile) {
-    void this.disconnect();
+    this.connectionEpoch++;
+    this.jobAborted = true;
+    this.readLoopActive = false;
+    this.pollPaused = true;
+    if (this.pollTimer !== null) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.virtualJobTimer !== null) {
+      clearTimeout(this.virtualJobTimer);
+      this.virtualJobTimer = null;
+    }
+    // Detach any old Web Serial handles asynchronously without mutating the new virtual state
+    const oldReader = this.reader;
+    const oldWriter = this.writer;
+    const oldPort = this.serialPort;
+    this.reader = null;
+    this.writer = null;
+    this.serialPort = null;
+    if (oldReader || oldWriter || oldPort) {
+      void (async () => {
+        try {
+          await oldReader?.cancel();
+          oldReader?.releaseLock();
+        } catch {
+          // ignore
+        }
+        try {
+          oldWriter?.releaseLock();
+        } catch {
+          // ignore
+        }
+        try {
+          await oldPort?.close();
+        } catch {
+          // ignore
+        }
+      })();
+    }
+    for (const item of this.inFlight) {
+      item.resolveAck?.(false);
+    }
+    this.inFlight = [];
+    this.inFlightBytes = 0;
+    this.wakeBufferWaiters();
+
     this.virtualWorkOffset = { x: 0, y: 0, z: 0 };
+    this.virtualRelativeMode = false;
+    this.virtualLaserActive = false;
+    this.virtualLaserS = 0;
     this.virtualLimits = {
       x: machine.bedWidthMm,
       y: machine.bedHeightMm,
@@ -828,6 +880,7 @@ export class GrblController {
   }
 
   public async disconnect() {
+    const epoch = ++this.connectionEpoch;
     if (this.state.jobRunning && !this.lastJobStopInfo) {
       this.recordJobStopSnapshot('Conexão USB/serial desconectada durante o corte.', 'disconnected');
     }
@@ -870,6 +923,12 @@ export class GrblController {
     this.inFlightBytes = 0;
     this.wakeBufferWaiters();
 
+    // If a newer connection started while awaiting close, do not clobber it
+    if (epoch !== this.connectionEpoch) return;
+
+    this.virtualRelativeMode = false;
+    this.virtualLaserActive = false;
+    this.virtualLaserS = 0;
     this.state = {
       ...this.state,
       connected: false,
@@ -1288,29 +1347,64 @@ export class GrblController {
         z: Number((this.state.mpos.z - this.virtualWorkOffset.z).toFixed(2)),
       };
       this.pushLog('rx', 'ok');
+    } else if (cmd === 'G90') {
+      this.virtualRelativeMode = false;
+      this.pushLog('rx', 'ok');
+    } else if (cmd === 'G91') {
+      this.virtualRelativeMode = true;
+      this.pushLog('rx', 'ok');
     } else if (cmd.startsWith('G0') || cmd.startsWith('G1')) {
+      const isRapid = cmd.startsWith('G0');
+      const isRel = this.virtualRelativeMode || /\bG91\b/.test(cmd);
+      const isAbs = /\bG90\b/.test(cmd);
+      if (isAbs) this.virtualRelativeMode = false;
       const xm = cmd.match(/X(-?\d+(?:\.\d+)?)/);
       const ym = cmd.match(/Y(-?\d+(?:\.\d+)?)/);
       const zm = cmd.match(/Z(-?\d+(?:\.\d+)?)/);
       const fm = cmd.match(/F(\d+(?:\.\d+)?)/);
       const sm = cmd.match(/S(\d+(?:\.\d+)?)/);
-      if (xm) this.state.wpos.x = Number(parseFloat(xm[1]).toFixed(2));
-      if (ym) this.state.wpos.y = Number(parseFloat(ym[1]).toFixed(2));
-      if (zm) this.state.wpos.z = Number(parseFloat(zm[1]).toFixed(2));
+      if (xm) {
+        const v = parseFloat(xm[1]);
+        this.state.wpos.x = Number((isRel && !isAbs ? this.state.wpos.x + v : v).toFixed(2));
+      }
+      if (ym) {
+        const v = parseFloat(ym[1]);
+        this.state.wpos.y = Number((isRel && !isAbs ? this.state.wpos.y + v : v).toFixed(2));
+      }
+      if (zm) {
+        const v = parseFloat(zm[1]);
+        this.state.wpos.z = Number((isRel && !isAbs ? this.state.wpos.z + v : v).toFixed(2));
+      }
       if (fm) this.state.liveFeedMmMin = Math.round(parseFloat(fm[1]));
-      if (sm) this.state.liveSpindleS = Math.round(parseFloat(sm[1]));
-      if (cmd.startsWith('G0')) this.state.liveSpindleS = 0;
+      if (sm) {
+        this.virtualLaserS = Math.round(parseFloat(sm[1]));
+      }
+      if (isRapid) {
+        this.state.liveSpindleS = 0;
+      } else {
+        if (/\bM3\b|\bM4\b/.test(cmd)) {
+          this.virtualLaserActive = true;
+        }
+        this.state.liveSpindleS = this.virtualLaserActive || sm ? this.virtualLaserS : 0;
+      }
       this.state.mpos = {
         x: Number((this.state.wpos.x + this.virtualWorkOffset.x).toFixed(2)),
         y: Number((this.state.wpos.y + this.virtualWorkOffset.y).toFixed(2)),
         z: Number((this.state.wpos.z + this.virtualWorkOffset.z).toFixed(2)),
       };
+      this.pushLog('rx', 'ok');
     } else if (cmd.startsWith('M5') || cmd.startsWith('M107')) {
+      this.virtualLaserActive = false;
+      this.virtualLaserS = 0;
       this.state.liveSpindleS = 0;
       this.pushLog('rx', 'ok');
     } else if (cmd.startsWith('M3') || cmd.startsWith('M4')) {
       const sm = cmd.match(/S(\d+(?:\.\d+)?)/);
-      if (sm) this.state.liveSpindleS = Math.round(parseFloat(sm[1]));
+      this.virtualLaserActive = true;
+      if (sm) {
+        this.virtualLaserS = Math.round(parseFloat(sm[1]));
+      }
+      this.state.liveSpindleS = this.virtualLaserS;
       this.pushLog('rx', 'ok');
     } else {
       this.pushLog('rx', 'ok');
@@ -1404,25 +1498,56 @@ export class GrblController {
     await this.sendCommand('G90 G0 X0 Y0');
   }
 
+  /**
+   * Fires a stationary low-power visible aiming laser dot compatible with GRBL 1.1 ($32=1),
+   * MKS DLC32, GRBL-ESP32, FluidNC, and TwoTrees TTC/TC20 controllers.
+   *
+   * Critical GRBL 1.1 $32=1 rule: M3 is hard-interlocked OFF while modal motion is G0.
+   * Switching to G1 F100 + M3 S<val> followed by a zero-net-displacement micro-pulse
+   * (G91 G1 X0.01 / X-0.01) wakes the laser PWM timer and leaves M3+G1 latched ON.
+   */
+  private async fireStationaryAimDot(s: number): Promise<void> {
+    await this.sendCommand('G21');
+    await this.sendCommand('G90');
+    await this.sendCommand('G1 F100');
+    await this.sendCommand(`M3 S${s}`);
+    await this.sendCommand('G91');
+    await this.sendCommand(`G1 X0.01 Y0 F100 S${s}`);
+    await this.sendCommand(`G1 X-0.01 Y0 F100 S${s}`);
+    await this.sendCommand('G90');
+  }
+
+  private async turnOffAimLaser(): Promise<void> {
+    await this.sendCommand('M5 S0');
+    await this.sendCommand('G90');
+    await this.sendCommand('G0');
+  }
+
   public async toggleFocusAim(
     enable: boolean,
     machine: MachineProfile,
     powerPctOverride?: number
-  ) {
-    if (!this.state.connected || this.state.jobRunning) return;
+  ): Promise<boolean> {
+    if (!this.state.connected || this.state.jobRunning) return false;
     const realSMax = this.state.sMax > 0 ? this.state.sMax : machine.sMax;
     if (enable) {
-      // Strictly cap visual focus spot power to safe 0.5%..5.0% range so it never burns material
+      if (this.state.status === 'Alarm') {
+        this.pushLog('err', 'Máquina em Alarme — faça Home ($H) ou destrave ($X) antes de ligar o Ponto de Foco.');
+        return false;
+      }
+      // Safe visual focus spot range 0.5%..10.0% (default 3.0% so 20W/40W diodes cross PWM threshold visibly)
       const safePct = Math.max(
         0.5,
-        Math.min(5.0, powerPctOverride ?? machine.frameMacroPowerPct ?? 1.5)
+        Math.min(10.0, powerPctOverride ?? Math.max(2.5, machine.frameMacroPowerPct ?? 3.0))
       );
-      const s = Math.max(3, Math.min(realSMax, Math.round((safePct / 100) * realSMax)));
-      await this.sendCommand(`M3 S${s}`);
-      this.pushLog('sys', `Ponto de foco visual LIGADO (${safePct.toFixed(1)}% · S${s}).`);
+      const s = Math.max(5, Math.min(realSMax, Math.round((safePct / 100) * realSMax)));
+      await this.fireStationaryAimDot(s);
+      this.pushLog('sys', `Ponto de foco visual LIGADO (${safePct.toFixed(1)}% · S${s} · modo G1+M3 $32=1).`);
+      return true;
     } else {
-      await this.sendCommand('M5');
-      this.pushLog('sys', 'Ponto de foco visual DESLIGADO (M5).');
+      await this.turnOffAimLaser();
+      this.pushLog('sys', 'Ponto de foco visual DESLIGADO (M5 S0).');
+      return true;
     }
   }
 
@@ -1433,8 +1558,8 @@ export class GrblController {
   public async stopFraming() {
     this.framingAbortRequested = true;
     if (this.state.connected) {
-      await this.sendCommand('M5');
-      this.pushLog('sys', 'Framing interrompido pelo operador (M5).');
+      await this.turnOffAimLaser();
+      this.pushLog('sys', 'Framing interrompido pelo operador (M5 S0).');
     }
   }
 
@@ -1504,6 +1629,17 @@ export class GrblController {
       return;
     }
 
+    if (
+      !Number.isFinite(boundsMm.minX) ||
+      !Number.isFinite(boundsMm.maxX) ||
+      !Number.isFinite(boundsMm.minY) ||
+      !Number.isFinite(boundsMm.maxY) ||
+      (Math.abs(boundsMm.maxX - boundsMm.minX) < 0.05 && Math.abs(boundsMm.maxY - boundsMm.minY) < 0.05)
+    ) {
+      this.pushLog('err', 'Nenhuma geometria ativa na chapa para executar o Framing.');
+      return;
+    }
+
     const startFrom = options?.startFrom ?? 'absolute';
     const jobOrigin = options?.jobOrigin ?? 'bottom-left';
     const frameMode: LaserFrameMode = options?.mode ?? 'rect';
@@ -1512,10 +1648,10 @@ export class GrblController {
     const realSMax = this.state.sMax > 0 ? this.state.sMax : machine.sMax;
     const safePct = Math.max(
       0.5,
-      Math.min(5.0, options?.powerPct ?? machine.frameMacroPowerPct ?? 1.5)
+      Math.min(10.0, options?.powerPct ?? Math.max(2.5, machine.frameMacroPowerPct ?? 3.0))
     );
     const s = laserAimOn
-      ? Math.max(3, Math.min(realSMax, Math.round((safePct / 100) * realSMax)))
+      ? Math.max(5, Math.min(realSMax, Math.round((safePct / 100) * realSMax)))
       : 0;
 
     const mapSheetPointToGrbl = (pt: Point2D): Point2D => {
@@ -1574,7 +1710,7 @@ export class GrblController {
 
       await this.sendCommand('G21');
       await this.sendCommand('G90');
-      await this.sendCommand('M5');
+      await this.sendCommand('M5 S0');
       if (startFrom === 'current-position') {
         await this.sendCommand('G92 X0 Y0');
       }
@@ -1590,14 +1726,14 @@ export class GrblController {
           );
           if (!okMove || this.framingAbortRequested) break;
           if (s > 0) {
-            await this.sendCommand(`M3 S${s}`);
+            await this.fireStationaryAimDot(s);
           }
           // Pause 1.2s at each corner so the operator visually inspects the physical sheet alignment
           for (let step = 0; step < 12; step++) {
             if (this.framingAbortRequested) break;
             await sleep(100);
           }
-          await this.sendCommand('M5');
+          await this.turnOffAimLaser();
         }
         options?.onCornerStep?.(null);
       } else {
@@ -1617,19 +1753,20 @@ export class GrblController {
         const startPt = traceLoop[0];
         await this.sendCommand(`G0 X${startPt.x.toFixed(2)} Y${startPt.y.toFixed(2)}`);
         if (!this.framingAbortRequested && s > 0) {
+          await this.sendCommand(`G1 F${frameFeed}`);
           await this.sendCommand(`M3 S${s}`);
         }
         for (let i = 1; i < traceLoop.length; i++) {
           if (this.framingAbortRequested) break;
           const pt = traceLoop[i];
           const cmd =
-            i === 1
-              ? `G1 X${pt.x.toFixed(2)} Y${pt.y.toFixed(2)} F${frameFeed}`
-              : `G1 X${pt.x.toFixed(2)} Y${pt.y.toFixed(2)}`;
+            s > 0
+              ? `G1 X${pt.x.toFixed(2)} Y${pt.y.toFixed(2)} S${s} F${frameFeed}`
+              : `G1 X${pt.x.toFixed(2)} Y${pt.y.toFixed(2)} F${frameFeed}`;
           const ok = await this.sendCommand(cmd);
           if (!ok) break;
         }
-        await this.sendCommand('M5');
+        await this.turnOffAimLaser();
       }
 
       if (startFrom === 'current-position') {

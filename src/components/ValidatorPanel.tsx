@@ -65,6 +65,8 @@ interface ValidatorPanelProps {
   onFocusAiRisk?: (risk: AiAuditReport['mechanicalRisks'][number]) => void;
   manualCutOverride?: boolean;
   onToggleManualCutOverride?: (next: boolean) => void;
+  appliedAuditLog?: string[];
+  onChangeAppliedAuditLog?: (next: string[]) => void;
 }
 
 const SAMPLE_FLAWED_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="140mm" height="90mm" viewBox="0 0 140 90">
@@ -106,13 +108,17 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
   onFocusAiRisk,
   manualCutOverride = false,
   onToggleManualCutOverride,
+  appliedAuditLog,
+  onChangeAppliedAuditLog,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
   const [importErr, setImportErr] = useState<string | null>(null);
   const [importInfo, setImportInfo] = useState<string | null>(null);
   const [auditing, setAuditing] = useState(false);
   const [auditErr, setAuditErr] = useState<string | null>(null);
-  const [appliedLog, setAppliedLog] = useState<string[]>([]);
+  const [localAppliedLog, setLocalAppliedLog] = useState<string[]>([]);
+  const appliedLog = appliedAuditLog ?? localAppliedLog;
+  const setAppliedLog = onChangeAppliedAuditLog ?? setLocalAppliedLog;
   const [briefExpanded, setBriefExpanded] = useState<boolean>(() =>
     hasReferenceContextData(referenceContext)
   );
@@ -129,7 +135,7 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
   useEffect(() => {
     if (!aiAudit) {
       setAuditProposals([]);
-      setAppliedLog([]);
+      if (appliedLog.length > 0) setAppliedLog([]);
       return;
     }
     const nextProposals = buildAuditChangeProposals(aiAudit, {
@@ -138,6 +144,7 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
       referenceContext,
     });
     setAuditProposals(nextProposals);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiAudit, fixableCount, material, referenceContext]);
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
