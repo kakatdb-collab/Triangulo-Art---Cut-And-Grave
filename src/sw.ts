@@ -41,7 +41,7 @@ self.addEventListener('push', (event) => {
   const body =
     payload.body || 'Atualização do corte laser na sua estação Cut And Grave.';
   const tag = payload.tag || `cag-push-${Date.now()}`;
-  const url = payload.url || '/?mode=iphone';
+  const url = payload.url || '/?iphone=1';
 
   const notifOptions: NotificationOptions & {
     renotify?: boolean;
@@ -68,7 +68,7 @@ self.addEventListener('notificationclick', (event) => {
   const targetUrl =
     (event.notification.data && typeof event.notification.data.url === 'string'
       ? event.notification.data.url
-      : '/?mode=iphone') || '/?mode=iphone';
+      : '/?iphone=1') || '/?iphone=1';
 
   event.waitUntil(
     self.clients

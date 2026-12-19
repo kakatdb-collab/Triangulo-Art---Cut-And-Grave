@@ -3,6 +3,10 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  setPersistence,
+  browserLocalPersistence,
   signOut,
   onAuthStateChanged,
   createUserWithEmailAndPassword,
@@ -116,8 +120,21 @@ const firestoreDatabaseId =
   'ai-studio-71b30a3c-9f20-4b0a-a2f7-4ce8c1064137';
 export const db = getFirestore(app, firestoreDatabaseId);
 export const auth = getAuth(app);
+void setPersistence(auth, browserLocalPersistence).catch(() => {});
 const googleProvider = new GoogleAuthProvider();
 WORKSPACE_SCOPES.forEach((scope) => googleProvider.addScope(scope));
+
+// Complete any pending Google redirect login (used automatically in iOS/Android standalone PWA)
+void getRedirectResult(auth)
+  .then((res) => {
+    if (res) {
+      const credential = GoogleAuthProvider.credentialFromResult(res);
+      if (credential?.accessToken) {
+        cachedDriveAccessToken = credential.accessToken;
+      }
+    }
+  })
+  .catch(() => {});
 
 // In-memory cache ONLY for Google Drive OAuth access token (never persisted to storage)
 let cachedDriveAccessToken: string | null = null;
@@ -214,11 +231,28 @@ export function subscribeAuth(cb: (user: User | null) => void): () => void {
   });
 }
 
-export async function signInWithGoogle(): Promise<{ user: User; accessToken: string | null }> {
-  const res = await signInWithPopup(auth, googleProvider);
-  const credential = GoogleAuthProvider.credentialFromResult(res);
-  cachedDriveAccessToken = credential?.accessToken ?? null;
-  return { user: res.user, accessToken: cachedDriveAccessToken };
+export async function signInWithGoogle(): Promise<{ user: User | null; accessToken: string | null; redirected?: boolean }> {
+  try {
+    const res = await signInWithPopup(auth, googleProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(res);
+    cachedDriveAccessToken = credential?.accessToken ?? null;
+    return { user: res.user, accessToken: cachedDriveAccessToken };
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code ?? '';
+    const isStandalonePwa =
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(display-mode: standalone)').matches ||
+        (window.navigator as unknown as { standalone?: boolean }).standalone === true);
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      (isStandalonePwa && code === 'auth/cancelled-popup-request')
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return { user: null, accessToken: null, redirected: true };
+    }
+    throw err;
+  }
 }
 
 export async function signUpWithEmail(

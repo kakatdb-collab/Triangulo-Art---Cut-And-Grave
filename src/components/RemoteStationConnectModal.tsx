@@ -3,6 +3,7 @@ import {
   Check,
   CheckCircle2,
   Cpu,
+  Flame,
   Laptop,
   Loader2,
   Pause,
@@ -24,6 +25,11 @@ import {
   RemoteCutJob,
   RemoteCutStation,
 } from '../types/cad';
+import {
+  getStationAvailability,
+  isStationCurrentlyCutting,
+  isStationPcOnline,
+} from '../lib/remoteStationMerge';
 
 interface RemoteStationConnectModalProps {
   open: boolean;
@@ -51,10 +57,9 @@ interface RemoteStationConnectModalProps {
   gcodeLineCount: number;
 }
 
-function isStationOnline(station: RemoteCutStation): boolean {
-  const updatedMs = Date.parse(station.updatedAt || '');
-  const ageSec = Number.isFinite(updatedMs) ? (Date.now() - updatedMs) / 1000 : 9999;
-  return station.connected && ageSec < 180;
+function isLaserStationReady(station: RemoteCutStation): boolean {
+  const state = getStationAvailability(station);
+  return state === 'cutting' || state === 'paused' || state === 'laser_ready';
 }
 
 export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps> = ({
@@ -92,16 +97,28 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
   );
 
   const sortedStations = useMemo(() => {
+    const rank = (s: RemoteCutStation) => {
+      const state = getStationAvailability(s);
+      if (state === 'cutting') return 4;
+      if (state === 'paused') return 3;
+      if (state === 'laser_ready') return 2;
+      if (state === 'pc_online') return 1;
+      return 0;
+    };
     return [...remoteStations].sort((a, b) => {
-      const aOnline = isStationOnline(a) ? 1 : 0;
-      const bOnline = isStationOnline(b) ? 1 : 0;
-      if (aOnline !== bOnline) return bOnline - aOnline;
+      const rDiff = rank(b) - rank(a);
+      if (rDiff !== 0) return rDiff;
       const aOther = a.id !== currentInstanceId ? 1 : 0;
       const bOther = b.id !== currentInstanceId ? 1 : 0;
       if (aOther !== bOther) return bOther - aOther;
       return (b.updatedAt || '').localeCompare(a.updatedAt || '');
     });
   }, [remoteStations, currentInstanceId]);
+
+  const cuttingStations = useMemo(
+    () => sortedStations.filter((s) => isStationCurrentlyCutting(s)),
+    [sortedStations]
+  );
 
   const activeRemoteStation = useMemo(
     () => remoteStations.find((s) => s.id === activeRemoteStationId) ?? null,
@@ -256,6 +273,50 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                 </div>
               )}
 
+              {/* Active Cutting Highlight Banner */}
+              {cuttingStations.length > 0 && (
+                <div className="p-3.5 rounded-xl border border-orange-500/55 bg-orange-500/12 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-orange-200 flex items-center gap-1.5">
+                      <Flame className="w-4 h-4 text-orange-400 animate-pulse" />
+                      Máquina Trabalhando em um Corte Agora ({cuttingStations.length})
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {cuttingStations.map((cs) => (
+                      <div
+                        key={cs.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-black/25 px-2.5 py-2 border border-orange-500/30"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-white truncate">
+                            {cs.stationName}
+                            {cs.id === currentInstanceId ? ' (Este PC)' : ''} ·{' '}
+                            <span className="text-orange-300 font-mono">
+                              {cs.machineStatus === 'Hold'
+                                ? `Pausado (${cs.progressPct}%)`
+                                : `Cortando ${cs.progressPct}%`}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-orange-100/80 truncate">
+                            {cs.activeProjectName || cs.machineName}
+                          </div>
+                        </div>
+                        {cs.id !== currentInstanceId && cs.id !== activeRemoteStationId && (
+                          <button
+                            type="button"
+                            onClick={() => onAssumeRemoteStation(cs)}
+                            className="px-2.5 py-1 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 font-bold text-[11px] shrink-0"
+                          >
+                            Acompanhar / Conectar
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Account summary + current project ready */}
               <div className="p-3 rounded-xl border border-hairline surface-elevated flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <div className="text-muted">
@@ -275,7 +336,7 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                   <div className="flex items-center gap-2">
                     {(() => {
                       const offlineCount = sortedStations.filter(
-                        (s) => s.id !== currentInstanceId && !isStationOnline(s)
+                        (s) => s.id !== currentInstanceId && !isStationPcOnline(s)
                       ).length;
                       if (offlineCount === 0 || !onCleanupOfflineStations) {
                         return (
@@ -332,10 +393,13 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                 ) : (
                   <div className="space-y-2.5">
                     {sortedStations.map((st) => {
-                      const online = isStationOnline(st);
+                      const availability = getStationAvailability(st);
+                      const pcOnline = availability !== 'offline';
+                      const laserReady = isLaserStationReady(st);
+                      const isCutting = availability === 'cutting' || availability === 'paused';
                       const isSelf = st.id === currentInstanceId;
                       const isAssumed = st.id === activeRemoteStationId;
-                      const canDispatch = online && st.acceptingRemoteJobs && gcodeLineCount > 0;
+                      const canDispatch = laserReady && st.acceptingRemoteJobs && gcodeLineCount > 0;
 
                       return (
                         <div
@@ -343,9 +407,13 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                           className={`p-3.5 rounded-xl border transition-colors space-y-3 ${
                             isAssumed
                               ? 'border-cyan-400/70 bg-cyan-500/10'
-                              : online
-                                ? 'border-emerald-500/35 surface-elevated'
-                                : 'border-hairline surface-elevated opacity-75'
+                              : isCutting
+                                ? 'border-orange-500/60 bg-orange-500/10'
+                                : laserReady
+                                  ? 'border-emerald-500/35 surface-elevated'
+                                  : pcOnline
+                                    ? 'border-cyan-500/25 surface-elevated'
+                                    : 'border-hairline surface-elevated opacity-75'
                           }`}
                         >
                           <div className="flex items-start justify-between gap-3">
@@ -353,9 +421,13 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span
                                   className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                                    online
-                                      ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
-                                      : 'bg-slate-600'
+                                    isCutting
+                                      ? 'bg-orange-400 shadow-[0_0_8px_#fb923c] animate-pulse'
+                                      : laserReady
+                                        ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                                        : pcOnline
+                                          ? 'bg-cyan-400 shadow-[0_0_6px_#22d3ee]'
+                                          : 'bg-slate-600'
                                   }`}
                                 />
                                 <span className="font-semibold text-sm truncate">
@@ -372,13 +444,25 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                                   </span>
                                 )}
                                 <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
-                                    online
-                                      ? 'bg-emerald-500/15 text-emerald-300'
-                                      : 'bg-slate-800 text-slate-400'
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold ${
+                                    isCutting
+                                      ? 'bg-orange-500/25 text-orange-200 border border-orange-400/40'
+                                      : laserReady
+                                        ? 'bg-emerald-500/15 text-emerald-300'
+                                        : pcOnline
+                                          ? 'bg-cyan-500/15 text-cyan-300'
+                                          : 'bg-slate-800 text-slate-400'
                                   }`}
                                 >
-                                  {online ? st.machineStatus : 'Offline'}
+                                  {availability === 'cutting'
+                                    ? `CORTANDO ${st.progressPct}%`
+                                    : availability === 'paused'
+                                      ? `PAUSADO ${st.progressPct}%`
+                                      : laserReady
+                                        ? `Laser Conectada (${st.machineStatus})`
+                                        : pcOnline
+                                          ? 'Online · Sem Laser USB'
+                                          : 'Offline'}
                                 </span>
                               </div>
 
@@ -407,8 +491,14 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                               </div>
 
                               {st.activeProjectName && (
-                                <div className="text-[11px] text-amber-300 font-mono">
-                                  Executando: {st.activeProjectName} ({st.progressPct}%)
+                                <div
+                                  className={`text-[11px] font-mono ${
+                                    isCutting ? 'text-orange-300 font-semibold' : 'text-cyan-200/80'
+                                  }`}
+                                >
+                                  {isCutting
+                                    ? `Trabalhando agora: ${st.activeProjectName} (${st.progressPct}%)`
+                                    : `Projeto aberto: ${st.activeProjectName}`}
                                 </div>
                               )}
                             </div>
@@ -439,8 +529,8 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                               onClick={() => void handleDispatch(st)}
                               className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-semibold text-xs flex items-center gap-1.5 transition-colors"
                               title={
-                                !online
-                                  ? 'Computador remoto desconectado da máquina laser'
+                                !laserReady
+                                  ? 'Conecte o cabo USB da máquina laser naquele computador para receber cortes'
                                   : !st.acceptingRemoteJobs
                                     ? 'Ative o modo Estação Anfitriã no computador ligado à laser'
                                     : 'Enviar o G-Code do projeto atual para cortar agora nesta máquina'
@@ -454,7 +544,7 @@ export const RemoteStationConnectModal: React.FC<RemoteStationConnectModalProps>
                               Mandar Cortar Agora
                             </button>
 
-                            {!st.acceptingRemoteJobs && online && (
+                            {!st.acceptingRemoteJobs && laserReady && (
                               <span className="text-[10px] text-amber-300">
                                 Ative "Aceitar Cortes Remotos" naquele PC para disparar.
                               </span>

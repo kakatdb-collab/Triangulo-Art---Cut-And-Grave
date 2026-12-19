@@ -567,20 +567,151 @@ export interface CostAndTimeMetrics {
   sheetCount: number;
 }
 
+export interface ProjectReferenceContext {
+  referencePhotoDataUrl?: string;
+  referencePhotoName?: string;
+  description: string;
+  caliperThicknessMm: number | null;
+  targetWidthMm?: number | null;
+  targetDepthMm?: number | null;
+  targetHeightMm?: number | null;
+  mechanicalNotes: string;
+}
+
+export type AiChangeProposalCategory =
+  | 'pieces_3d'
+  | 'layers'
+  | 'scale'
+  | 'thickness_fit'
+  | 'geometry_fix'
+  | 'cam_params';
+
+export interface AiChangeProposal {
+  id: string;
+  category: AiChangeProposalCategory;
+  title: string;
+  beforeLabel: string;
+  afterLabel: string;
+  reason: string;
+  selected: boolean;
+  impactLevel: 'safe' | 'review';
+  payload?: {
+    scaleFactor?: number;
+    reassemblyMode?: 'auto' | 'box' | 'slotted' | 'stacked' | 'flat';
+    pieceNames?: Array<{ pieceIndex: number; newLabel: string }>;
+    layerReclassifications?: Array<{
+      pieceIndex?: number;
+      panelLabel?: string;
+      targetScope: 'internal_paths' | 'all_paths' | 'non_cut_detail' | 'open_paths';
+      fromRole?: LayerRole | 'any';
+      toRole: LayerRole;
+      reason?: string;
+    }>;
+    caliperThicknessMm?: number;
+    extraClearanceMm?: number;
+    kerfMm?: number;
+    cutSpeedMmMin?: number;
+    cutPowerPct?: number;
+    cutPasses?: number;
+    runAutoFix?: boolean;
+  };
+}
+
+export interface AiPhotoCheckItem {
+  status: 'ok' | 'missing_part' | 'extra_part' | 'fit_mismatch' | 'orientation_warning';
+  title: string;
+  detail: string;
+  panelLabel?: string;
+}
+
+export interface AiImportAnalysisResult {
+  projectSummary: string;
+  recommendedReassemblyMode: 'box' | 'slotted' | 'stacked' | 'flat';
+  reassemblyReason: string;
+  pieceAssignments: Array<{
+    pieceIndex: number;
+    suggestedName: string;
+    structuralRole: string;
+  }>;
+  photoComparisonChecks: AiPhotoCheckItem[];
+  layerReclassifications: Array<{
+    pieceIndex?: number;
+    panelLabel?: string;
+    targetScope: 'internal_paths' | 'all_paths' | 'non_cut_detail' | 'open_paths';
+    fromRole?: LayerRole | 'any';
+    toRole: LayerRole;
+    reason: string;
+  }>;
+  scaleCorrection?: {
+    needed: boolean;
+    factor: number;
+    reason: string;
+  };
+  slotFitAdjustment?: {
+    needed: boolean;
+    caliperThicknessMm: number;
+    recommendedClearanceMm: number;
+    reason: string;
+  };
+  camRecommendations?: {
+    kerfMm?: number;
+    cutSpeedMmMin?: number;
+    cutPowerPct?: number;
+    cutPasses?: number;
+    cutOrderNotes?: string;
+  };
+}
+
 export interface AiAuditReport {
   verdict: 'approved' | 'caution' | 'blocked';
   summary: string;
   fitAnalysis: string;
+  photoAlignmentSummary?: string;
+  missingOrMismatchAlerts?: AiPhotoCheckItem[];
   mechanicalRisks: Array<{
     title: string;
     severity: 'critical' | 'warning' | 'info';
     detail: string;
     fix: string;
+    panelLabel?: string;
   }>;
   recommendations: string[];
   suggestedKerfMm?: number;
   suggestedCutSpeedMmMin?: number;
   suggestedCutPowerPct?: number;
+  suggestedCutPasses?: number;
+  cutOrderNotes?: string;
+  slotFitNote?: string;
+  recommendedClearanceMm?: number;
+  layerReclassifications?: AiImportAnalysisResult['layerReclassifications'];
+  actionableProposals?: AiChangeProposal[];
+}
+
+export interface CutErrorLogEntry {
+  id: string;
+  timestampIso: string;
+  projectName: string;
+  sheetIndex: number;
+  machineName: string;
+  materialName: string;
+  severity: 'alarm' | 'error' | 'cancelled' | 'disconnected';
+  reason: string;
+  stoppedLineIndex: number; // 0-based index into gcodeLines
+  stoppedExecIndex: number;
+  totalLines: number;
+  progressPct: number;
+  stoppedLineText: string;
+  stoppedPosMm: Point2D;
+  gcodeLines?: string[];
+  resumedAtIso?: string;
+}
+
+export interface CutStopMarker {
+  x: number;
+  y: number;
+  sheetIndex: number;
+  lineNumber: number; // 1-based line number for display
+  label: string;
 }
 
 export type CatalogCategory =

@@ -9,10 +9,12 @@ import {
   CheckCircle2,
   Cpu,
   Crosshair,
+  Download,
   Eye,
   Frame,
   Gauge,
   HeartPulse,
+  History,
   Home,
   Lasso,
   Lock,
@@ -23,6 +25,7 @@ import {
   Power,
   Radio,
   Repeat,
+  RotateCcw,
   Send,
   ShieldCheck,
   Sliders,
@@ -32,6 +35,7 @@ import {
   Target,
   Terminal,
   Trash2,
+  Unlock,
   Unplug,
   UploadCloud,
   Usb,
@@ -40,6 +44,7 @@ import {
 } from 'lucide-react';
 import {
   ConsoleLogEntry,
+  CutErrorLogEntry,
   DetectedHardwareInfo,
   GCodeProgram,
   GrblMachineState,
@@ -58,6 +63,11 @@ import {
   StartFromMode,
 } from '../types/cad';
 import { grblController } from '../engine/grblController';
+import {
+  getStationAvailability,
+  isStationPcOnline,
+} from '../lib/remoteStationMerge';
+import { buildResumeGCodeProgram } from '../engine/cutRecoveryEngine';
 import { LaserRecommendation } from '../engine/laserAdvisor';
 import { buildDefaultGrblMacros } from '../data/grblEepromCatalog';
 import { EepromEditorModal } from './EepromEditorModal';
@@ -159,6 +169,15 @@ interface MachineControlPanelProps {
   } | null;
   onStartNextBatchCopy?: () => void;
   onCancelBatchQueue?: () => void;
+  // Manual Cut Override & Cut Error Logs / Resume with Rewind
+  manualCutOverride?: boolean;
+  onToggleManualCutOverride?: (next: boolean) => void;
+  cutErrorLogs?: CutErrorLogEntry[];
+  onResumeFromCutLog?: (log: CutErrorLogEntry, rewindLines: number) => void;
+  onFocusCutStopOnCanvas?: (log: CutErrorLogEntry) => void;
+  onDeleteCutErrorLog?: (id: string) => void;
+  onClearCutErrorLogs?: () => void;
+  onExportCutErrorLogs?: () => void;
 }
 
 const ORIGIN_GRID: JobOriginAnchor[] = [
@@ -244,6 +263,14 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   batchCutState = null,
   onStartNextBatchCopy,
   onCancelBatchQueue,
+  manualCutOverride = false,
+  onToggleManualCutOverride,
+  cutErrorLogs = [],
+  onResumeFromCutLog,
+  onFocusCutStopOnCanvas,
+  onDeleteCutErrorLog,
+  onClearCutErrorLogs,
+  onExportCutErrorLogs,
 }) => {
   const isRemoteMode = Boolean(remoteTargetStation);
   const [jogStep, setJogStep] = useState(10);
@@ -264,6 +291,29 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   const [newMacroName, setNewMacroName] = useState('');
   const [newMacroGcode, setNewMacroGcode] = useState('');
   const [runningMacroId, setRunningMacroId] = useState<string | null>(null);
+  const [selectedCutLogId, setSelectedCutLogId] = useState<string | null>(null);
+  const [rewindLines, setRewindLines] = useState<number>(5);
+  const [showAllCutLogs, setShowAllCutLogs] = useState(false);
+
+  const activeCutLog = useMemo(() => {
+    if (cutErrorLogs.length === 0) return null;
+    if (selectedCutLogId) {
+      const found = cutErrorLogs.find((l) => l.id === selectedCutLogId);
+      if (found) return found;
+    }
+    return cutErrorLogs[0];
+  }, [cutErrorLogs, selectedCutLogId]);
+
+  const resumePreview = useMemo(() => {
+    if (!activeCutLog || !activeCutLog.gcodeLines || activeCutLog.gcodeLines.length === 0) return null;
+    return buildResumeGCodeProgram({
+      originalLines: activeCutLog.gcodeLines,
+      stoppedLineIndex: activeCutLog.stoppedLineIndex,
+      rewindLines,
+      machine,
+      sheetHeightMm: sheetConfig.heightMm,
+    });
+  }, [activeCutLog, rewindLines, machine, sheetConfig.heightMm]);
 
   const builtinMacros = useMemo(() => buildDefaultGrblMacros(machine), [machine]);
   const allMacros = useMemo(() => [...builtinMacros, ...customMacros], [builtinMacros, customMacros]);
@@ -277,6 +327,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
     [gcodeProgram.lintIssues]
   );
   const cutBlocked = preCutGate ? !preCutGate.canCut : criticalLintIssues.length > 0;
+  const effectiveCutBlocked = cutBlocked && !manualCutOverride;
   const totalBlockers = preCutGate ? preCutGate.blockers.length : criticalLintIssues.length;
   const totalWarnings = preCutGate ? preCutGate.warnings.length : warningLintIssues.length;
 
@@ -1170,17 +1221,21 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
         {/* Pre-Cut Quality Shield: Closures, Mechanical Joints, Structure & G-Code Bed Safety */}
         <div
           className={`p-2.5 rounded-md border text-[10.5px] space-y-2 ${
-            cutBlocked
+            effectiveCutBlocked
               ? 'border-red-500/60 bg-red-500/12 text-red-100'
-              : totalWarnings > 0
-                ? 'border-amber-500/45 bg-amber-500/10 text-amber-100'
-                : 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
+              : cutBlocked && manualCutOverride
+                ? 'border-amber-400/75 bg-amber-500/15 text-amber-100'
+                : totalWarnings > 0
+                  ? 'border-amber-500/45 bg-amber-500/10 text-amber-100'
+                  : 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
           }`}
         >
           <div className="flex items-center justify-between gap-2 font-semibold">
             <span className="flex items-center gap-1.5">
-              {cutBlocked ? (
+              {effectiveCutBlocked ? (
                 <AlertOctagon className="w-3.5 h-3.5 text-red-400 shrink-0" />
+              ) : cutBlocked && manualCutOverride ? (
+                <Unlock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
               ) : totalWarnings > 0 ? (
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               ) : (
@@ -1189,11 +1244,13 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
               Escudo Pré-Corte · Fechamento & Encaixes
             </span>
             <span className="font-mono text-[10px]">
-              {cutBlocked
+              {effectiveCutBlocked
                 ? `BLOQUEADO (${totalBlockers})`
-                : totalWarnings > 0
-                  ? `${totalWarnings} aviso(s)`
-                  : 'APROVADO'}
+                : cutBlocked && manualCutOverride
+                  ? 'LIBERADO MANUAL'
+                  : totalWarnings > 0
+                    ? `${totalWarnings} aviso(s)`
+                    : 'APROVADO'}
             </span>
           </div>
 
@@ -1248,19 +1305,31 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
               ).map((item) => (
                 <div
                   key={item.id}
-                  className="p-1.5 rounded bg-black/25 border border-white/10 text-[10px] leading-snug space-y-0.5"
+                  onClick={() => {
+                    if (item.issueId && onFocusValidationIssue) {
+                      onFocusValidationIssue(item.issueId);
+                    }
+                  }}
+                  className={`p-1.5 rounded bg-black/25 border border-white/10 text-[10px] leading-snug space-y-0.5 ${
+                    item.issueId && onFocusValidationIssue
+                      ? 'cursor-pointer hover:border-fuchsia-400/70 hover:bg-fuchsia-500/10 transition-colors'
+                      : ''
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="font-semibold">{item.title}</span>
                     {item.issueId && onFocusValidationIssue && (
                       <button
                         type="button"
-                        onClick={() => onFocusValidationIssue(item.issueId!)}
-                        className="px-1.5 py-0.5 rounded border border-white/25 hover:bg-white/10 text-[9.5px] flex items-center gap-0.5 shrink-0"
-                        title="Mostrar exatamente onde está o problema no 2D"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          onFocusValidationIssue(item.issueId!);
+                        }}
+                        className="px-1.5 py-0.5 rounded border border-fuchsia-400/60 bg-fuchsia-500/20 hover:bg-fuchsia-500/35 text-fuchsia-100 text-[9.5px] font-medium flex items-center gap-0.5 shrink-0"
+                        title="Ir para o projeto 2D e destacar o erro em magenta"
                       >
                         <Eye className="w-2.5 h-2.5" />
-                        Ver 2D
+                        Ver no 2D
                       </button>
                     )}
                   </div>
@@ -1303,6 +1372,35 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                   </button>
                 )}
               </div>
+
+              {/* Conscious Manual Cut Override (allows operator to cut despite detected errors) */}
+              {cutBlocked && onToggleManualCutOverride && (
+                <label
+                  className={`flex items-start gap-2 p-2 rounded border cursor-pointer transition-colors ${
+                    manualCutOverride
+                      ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                      : 'border-amber-500/35 bg-black/30 text-amber-200/90 hover:border-amber-400/60'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={manualCutOverride}
+                    onChange={(e) => onToggleManualCutOverride(e.target.checked)}
+                    className="mt-0.5 accent-amber-400"
+                  />
+                  <div className="space-y-0.5 text-[10px] leading-snug">
+                    <div className="font-semibold flex items-center gap-1">
+                      <Unlock className="w-3 h-3 text-amber-300 shrink-0" />
+                      Liberar corte manualmente (ciente dos erros)
+                    </div>
+                    <div className="opacity-85">
+                      {manualCutOverride
+                        ? 'Liberação manual ativa — você assumiu o risco dos erros listados acima.'
+                        : 'Marque para liberar o botão Iniciar Corte mesmo com falhas críticas detectadas.'}
+                    </div>
+                  </div>
+                </label>
+              )}
             </div>
           )}
         </div>
@@ -1380,7 +1478,7 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                disabled={!machineState.connected || !allSafe || cutBlocked}
+                disabled={!machineState.connected || !allSafe || effectiveCutBlocked}
                 onClick={onStartNextBatchCopy}
                 className="flex-1 py-1.5 px-2.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-[11px] flex items-center justify-center gap-1.5 disabled:opacity-40"
               >
@@ -1404,18 +1502,30 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             <>
               <button
                 type="button"
-                disabled={!machineState.connected || !allSafe || cutBlocked}
+                disabled={!machineState.connected || !allSafe || effectiveCutBlocked}
                 onClick={() => onRequestStartCut(gcodeProgram.lines)}
-                className="col-span-2 py-2 px-3 rounded-md btn-accent font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
+                className={`col-span-2 py-2 px-3 rounded-md font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40 ${
+                  cutBlocked && manualCutOverride
+                    ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                    : 'btn-accent'
+                }`}
               >
-                {cutBlocked ? <Lock className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-                {cutBlocked
+                {effectiveCutBlocked ? (
+                  <Lock className="w-4 h-4" />
+                ) : cutBlocked && manualCutOverride ? (
+                  <Unlock className="w-4 h-4" />
+                ) : (
+                  <Play className="w-4 h-4" />
+                )}
+                {effectiveCutBlocked
                   ? `Corte Bloqueado · Corrija ${totalBlockers} Falha(s) Crítica(s)`
-                  : requestedBatchCopies > 1
-                    ? `${isRemoteMode ? 'Iniciar Lote Remoto' : 'Iniciar Lote'} · Cópia 1/${requestedBatchCopies} (${gcodeProgram.lines.length} linhas)`
-                    : isRemoteMode
-                      ? `Iniciar Corte Remoto (${gcodeProgram.lines.length} linhas)`
-                      : `Iniciar Corte (${gcodeProgram.lines.length} linhas)`}
+                  : cutBlocked && manualCutOverride
+                    ? `Iniciar Corte (Liberado Manualmente · ${gcodeProgram.lines.length} linhas)`
+                    : requestedBatchCopies > 1
+                      ? `${isRemoteMode ? 'Iniciar Lote Remoto' : 'Iniciar Lote'} · Cópia 1/${requestedBatchCopies} (${gcodeProgram.lines.length} linhas)`
+                      : isRemoteMode
+                        ? `Iniciar Corte Remoto (${gcodeProgram.lines.length} linhas)`
+                        : `Iniciar Corte (${gcodeProgram.lines.length} linhas)`}
               </button>
               {machineState.connected && machineState.status === 'Alarm' && (
                 <button
@@ -1528,6 +1638,238 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             </div>
           </div>
         )}
+
+        {/* Cut Error Logs + Exact Stop Location + Rewind & Safe Resume */}
+        <div className="pt-2 border-t border-hairline space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold flex items-center gap-1.5 text-cyan-300">
+              <History className="w-3.5 h-3.5" />
+              Logs de Erros & Retomada
+              {cutErrorLogs.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200 font-mono text-[9.5px]">
+                  {cutErrorLogs.length}
+                </span>
+              )}
+            </span>
+            {cutErrorLogs.length > 0 && (
+              <div className="flex items-center gap-1">
+                {onExportCutErrorLogs && (
+                  <button
+                    type="button"
+                    onClick={onExportCutErrorLogs}
+                    className="px-1.5 py-0.5 rounded border border-hairline hover:border-cyan-400/60 text-[10px] text-muted hover:text-[var(--text-primary)] flex items-center gap-1"
+                    title="Exportar histórico completo de erros de corte (.txt)"
+                  >
+                    <Download className="w-2.5 h-2.5" />
+                    .txt
+                  </button>
+                )}
+                {onClearCutErrorLogs && (
+                  <button
+                    type="button"
+                    onClick={onClearCutErrorLogs}
+                    className="px-1.5 py-0.5 rounded border border-hairline hover:border-red-400/60 text-[10px] text-muted hover:text-red-300"
+                    title="Limpar todos os logs salvos"
+                  >
+                    Limpar
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {!activeCutLog ? (
+            <div className="p-2 rounded-md border border-hairline surface-elevated text-[10px] text-muted leading-snug">
+              Nenhum erro de corte gravado. Se houver alarme GRBL, queda USB, parada de emergência ou cancelamento,
+              a linha exata e a posição X/Y serão salvas aqui para continuar de onde parou (ou voltar algumas linhas).
+            </div>
+          ) : (
+            <div className="p-2.5 rounded-lg border border-cyan-500/45 bg-cyan-950/20 space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span
+                      className={`px-1.5 py-0.5 rounded font-mono text-[9.5px] font-bold ${
+                        activeCutLog.severity === 'alarm'
+                          ? 'bg-red-500/25 text-red-200 border border-red-400/50'
+                          : activeCutLog.severity === 'disconnected'
+                            ? 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
+                            : 'bg-fuchsia-500/25 text-fuchsia-200 border border-fuchsia-400/50'
+                      }`}
+                    >
+                      {activeCutLog.severity === 'alarm'
+                        ? 'ALARME GRBL'
+                        : activeCutLog.severity === 'error'
+                          ? 'ERRO GRBL'
+                          : activeCutLog.severity === 'disconnected'
+                            ? 'QUEDA USB'
+                            : 'CANCELADO'}
+                    </span>
+                    <span className="font-mono text-[10px] text-cyan-200 font-semibold">
+                      Parou em L{activeCutLog.stoppedLineIndex + 1}/{activeCutLog.totalLines} ({activeCutLog.progressPct}%)
+                    </span>
+                    {activeCutLog.resumedAtIso && (
+                      <span className="text-[9.5px] text-emerald-300 font-mono">
+                        · Retomado
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] font-medium text-[var(--text-primary)] truncate mt-1">
+                    {activeCutLog.projectName} · Chapa {activeCutLog.sheetIndex + 1}
+                  </div>
+                  <div className="text-[10px] text-muted">
+                    {new Date(activeCutLog.timestampIso).toLocaleString('pt-BR')} · Posição X
+                    {activeCutLog.stoppedPosMm.x.toFixed(1)} Y{activeCutLog.stoppedPosMm.y.toFixed(1)} mm
+                  </div>
+                </div>
+                {onFocusCutStopOnCanvas && (
+                  <button
+                    type="button"
+                    onClick={() => onFocusCutStopOnCanvas(activeCutLog)}
+                    className="px-2 py-1 rounded border border-cyan-400/60 bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-100 text-[10px] font-semibold flex items-center gap-1 shrink-0"
+                    title="Abrir o projeto 2D e marcar exatamente onde o corte parou"
+                  >
+                    <Eye className="w-3 h-3" />
+                    Ver no 2D
+                  </button>
+                )}
+              </div>
+
+              <div className="px-2 py-1 rounded bg-black/35 border border-white/10 font-mono text-[10px] space-y-0.5">
+                <div className="text-red-200/95 truncate" title={activeCutLog.reason}>
+                  Motivo: {activeCutLog.reason}
+                </div>
+                <div className="text-amber-200 truncate" title={activeCutLog.stoppedLineText}>
+                  Linha L{activeCutLog.stoppedLineIndex + 1}: {activeCutLog.stoppedLineText}
+                </div>
+              </div>
+
+              {/* Rewind Controls ("voltar algumas linhas atrás") */}
+              {activeCutLog.gcodeLines && activeCutLog.gcodeLines.length > 0 && onResumeFromCutLog && (
+                <div className="space-y-1.5 pt-1 border-t border-white/10">
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className="font-medium text-cyan-200 flex items-center gap-1">
+                      <RotateCcw className="w-3 h-3" />
+                      Voltar linhas antes de continuar:
+                    </span>
+                    <span className="font-mono text-muted">
+                      {rewindLines === 0 ? 'Ponto exato' : `-${rewindLines} linha(s)`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {[0, 3, 5, 10, 20].map((rw) => (
+                      <button
+                        key={rw}
+                        type="button"
+                        onClick={() => setRewindLines(rw)}
+                        className={`flex-1 py-1 rounded border font-mono text-[10px] font-semibold transition-colors ${
+                          rewindLines === rw
+                            ? 'border-cyan-400 bg-cyan-500/25 text-cyan-100'
+                            : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {rw === 0 ? 'Exato' : `-${rw}`}
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={0}
+                      max={200}
+                      value={rewindLines}
+                      onChange={(e) =>
+                        setRewindLines(Math.max(0, Math.min(200, Math.round(Number(e.target.value) || 0))))
+                      }
+                      className="w-11 px-1 py-1 rounded border border-hairline surface-panel text-center font-mono text-[10px]"
+                      title="Quantas linhas voltar atrás (0 a 200)"
+                    />
+                  </div>
+
+                  {resumePreview && (
+                    <div className="px-2 py-1 rounded bg-emerald-950/40 border border-emerald-500/35 text-[9.5px] font-mono text-emerald-200 space-y-0.5">
+                      <div className="truncate" title={resumePreview.firstResumedLineText}>
+                        Retomará na <strong>L{resumePreview.resumeSourceLineNumber}</strong>: {resumePreview.firstResumedLineText}
+                      </div>
+                      <div className="text-emerald-300/80">
+                        Reposiciona com laser OFF (M5 → G0 X{resumePreview.startPosMm.x.toFixed(1)} Y
+                        {resumePreview.startPosMm.y.toFixed(1)}) · {resumePreview.lines.length} linhas restantes
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={!machineState.connected || machineState.jobRunning || !allSafe}
+                    onClick={() => onResumeFromCutLog(activeCutLog, rewindLines)}
+                    className="w-full py-1.5 px-2.5 rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-[11px] flex items-center justify-center gap-1.5 disabled:opacity-40"
+                    title={
+                      !machineState.connected
+                        ? 'Conecte a máquina primeiro'
+                        : !allSafe
+                          ? 'Marque os 3 itens do Checklist Pré-Corte acima'
+                          : 'Retomar o corte com reposicionamento seguro (M5 → G0 → Laser)'
+                    }
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    {resumePreview
+                      ? `Continuar Corte da L${resumePreview.resumeSourceLineNumber} (${rewindLines === 0 ? 'Exato' : `-${rewindLines} linhas`})`
+                      : 'Continuar Corte'}
+                  </button>
+                </div>
+              )}
+
+              {/* History selector when multiple error logs exist */}
+              {cutErrorLogs.length > 1 && (
+                <div className="pt-1 border-t border-white/10 space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllCutLogs((v) => !v)}
+                    className="text-[10px] text-cyan-300 hover:underline"
+                  >
+                    {showAllCutLogs
+                      ? 'Ocultar histórico anterior'
+                      : `Ver histórico anterior (${cutErrorLogs.length - 1} outro(s) registro(s))`}
+                  </button>
+                  {showAllCutLogs && (
+                    <div className="max-h-32 overflow-y-auto space-y-1 pr-0.5">
+                      {cutErrorLogs.map((entry) => {
+                        const isCurrent = entry.id === activeCutLog.id;
+                        return (
+                          <div
+                            key={entry.id}
+                            onClick={() => setSelectedCutLogId(entry.id)}
+                            className={`px-2 py-1 rounded border text-[10px] flex items-center justify-between gap-1.5 cursor-pointer ${
+                              isCurrent
+                                ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                                : 'border-hairline bg-black/20 text-muted hover:border-white/25'
+                            }`}
+                          >
+                            <div className="min-w-0 truncate">
+                              <span className="font-mono font-semibold">L{entry.stoppedLineIndex + 1}</span> ·{' '}
+                              {entry.projectName} ({entry.progressPct}%)
+                            </div>
+                            {onDeleteCutErrorLog && (
+                              <button
+                                type="button"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  onDeleteCutErrorLog(entry.id);
+                                }}
+                                className="p-0.5 text-subtle hover:text-red-400 shrink-0"
+                                title="Apagar este registro"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Remote Cutting Station & Fire-and-Forget Remote Job Queue */}
@@ -1619,10 +1961,9 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             {/* Online Stations List & Send Remote Cut */}
             <div className="space-y-1.5">
               {(() => {
-                const offlineRemovableCount = remoteStations.filter((st) => {
-                  const isFresh = Date.now() - new Date(st.updatedAt).getTime() < 90_000;
-                  return st.id !== stationId && !(st.connected && isFresh);
-                }).length;
+                const offlineRemovableCount = remoteStations.filter(
+                  (st) => st.id !== stationId && !isStationPcOnline(st)
+                ).length;
                 return (
                   <div className="text-[10px] font-semibold uppercase tracking-wide text-muted flex items-center justify-between gap-2">
                     <span>Estações na Conta ({remoteStations.length})</span>
@@ -1643,29 +1984,40 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
 
               {remoteStations.length === 0 ? (
                 <div className="p-2 rounded border border-hairline surface-elevated text-[10px] text-muted">
-                  Nenhuma estação ativa encontrada. Ative o Modo Estação no PC conectado à máquina.
+                  Nenhuma estação ativa encontrada. Abra o Cut And Grave no computador da oficina com o mesmo login.
                 </div>
               ) : (
                 <div className="space-y-1.5">
                   {remoteStations.map((st) => {
-                    const isFresh = Date.now() - new Date(st.updatedAt).getTime() < 90_000;
-                    const isReady = st.connected && st.acceptingRemoteJobs && isFresh;
+                    const availability = getStationAvailability(st);
+                    const isCutting = availability === 'cutting' || availability === 'paused';
+                    const isLaserReady = isCutting || availability === 'laser_ready';
+                    const isPcOnline = availability !== 'offline';
+                    const isReady = isLaserReady && st.acceptingRemoteJobs;
                     const isThisPc = st.id === stationId;
                     const canDeleteStation = !isThisPc && Boolean(onDeleteRemoteStation);
                     return (
                       <div
                         key={st.id}
-                        className="p-2 rounded-lg border border-hairline surface-elevated space-y-1.5"
+                        className={`p-2 rounded-lg border space-y-1.5 ${
+                          isCutting
+                            ? 'border-orange-500/55 bg-orange-500/10'
+                            : 'border-hairline surface-elevated'
+                        }`}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span
                               className={`w-2 h-2 rounded-full shrink-0 ${
-                                isReady
-                                  ? 'bg-emerald-400'
-                                  : st.connected && isFresh
-                                    ? 'bg-amber-400'
-                                    : 'bg-slate-600'
+                                isCutting
+                                  ? 'bg-orange-400 animate-pulse'
+                                  : isReady
+                                    ? 'bg-emerald-400'
+                                    : isLaserReady
+                                      ? 'bg-amber-400'
+                                      : isPcOnline
+                                        ? 'bg-cyan-400'
+                                        : 'bg-slate-600'
                               }`}
                             />
                             <span className="font-semibold text-[11px] truncate">
@@ -1674,8 +2026,26 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                             </span>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
-                            <span className="font-mono text-[10px] text-muted">
-                              {isReady ? st.machineStatus : 'Offline'}
+                            <span
+                              className={`font-mono text-[10px] ${
+                                isCutting
+                                  ? 'text-orange-300 font-bold'
+                                  : isLaserReady
+                                    ? 'text-emerald-300'
+                                    : isPcOnline
+                                      ? 'text-cyan-300'
+                                      : 'text-muted'
+                              }`}
+                            >
+                              {availability === 'cutting'
+                                ? `Cortando ${st.progressPct}%`
+                                : availability === 'paused'
+                                  ? `Pausado ${st.progressPct}%`
+                                  : isLaserReady
+                                    ? st.machineStatus
+                                    : isPcOnline
+                                      ? 'Online · Sem USB'
+                                      : 'Offline'}
                             </span>
                             {canDeleteStation && (
                               <button
@@ -1691,7 +2061,11 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
                         </div>
                         <div className="text-[10px] text-muted truncate">
                           {st.machineName} · {st.laserPowerWatts}W
-                          {st.activeProjectName ? ` · Cortando: ${st.activeProjectName} (${st.progressPct}%)` : ''}
+                          {st.activeProjectName
+                            ? isCutting
+                              ? ` · Trabalhando: ${st.activeProjectName} (${st.progressPct}%)`
+                              : ` · Projeto: ${st.activeProjectName}`
+                            : ''}
                         </div>
                         <button
                           type="button"

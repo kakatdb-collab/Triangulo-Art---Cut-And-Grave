@@ -28,6 +28,7 @@ import {
   CadTextElement,
   CameraOverlayConfig,
   CutLayerConfig,
+  CutStopMarker,
   DrawToolMode,
   GCodeProgram,
   GrblMachineState,
@@ -86,6 +87,8 @@ interface Canvas2DViewportProps {
   onRepackSheets: () => void;
   issues: ValidationIssue[];
   focusedIssueId: string | null;
+  focusedErrorPanelId?: string | null;
+  cutStopMarker?: CutStopMarker | null;
   lightweightMode: boolean;
   theme: ThemeId;
   machineState: GrblMachineState;
@@ -184,6 +187,8 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       onRepackSheets,
       issues,
       focusedIssueId,
+      focusedErrorPanelId = null,
+      cutStopMarker = null,
       lightweightMode,
       theme,
       machineState,
@@ -465,9 +470,29 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       const found = issues.find((i) => i.id === focusedIssueId);
       if (found?.locationMm) {
         focusPoint(found.locationMm);
+      } else if (found?.panelId) {
+        const pnl = panels.find((p) => p.id === found.panelId);
+        if (pnl) {
+          focusPoint({ x: pnl.nestedX + pnl.widthMm / 2, y: pnl.nestedY + pnl.heightMm / 2 });
+        }
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [focusedIssueId]);
+
+    useEffect(() => {
+      if (!focusedErrorPanelId || focusedIssueId) return;
+      const pnl = panels.find((p) => p.id === focusedErrorPanelId);
+      if (pnl) {
+        focusPoint({ x: pnl.nestedX + pnl.widthMm / 2, y: pnl.nestedY + pnl.heightMm / 2 });
+      }
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [focusedErrorPanelId]);
+
+    useEffect(() => {
+      if (!cutStopMarker || cutStopMarker.sheetIndex !== activeSheetIndex) return;
+      focusPoint({ x: cutStopMarker.x, y: cutStopMarker.y });
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [cutStopMarker, activeSheetIndex]);
 
     useEffect(() => {
       const canvas = canvasRef.current;
@@ -784,15 +809,29 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
         };
 
         // 3. Render Panels and Vector Paths on active sheet
+        const focusedIssueObj = focusedIssueId ? issues.find((i) => i.id === focusedIssueId) : undefined;
+        const activeErrorPanelId = focusedIssueObj?.panelId ?? focusedErrorPanelId ?? null;
+
         for (const panel of panels) {
           if (panel.hidden) continue;
           const isSelected = selectedIdSet.has(panel.id);
+          const isErrorPanel = activeErrorPanelId !== null && panel.id === activeErrorPanelId;
           const px = toScreenX(panel.nestedX);
           const py = toScreenY(panel.nestedY);
           const pw = panel.widthMm * view.scale;
           const ph = panel.heightMm * view.scale;
 
-          if (isSelected) {
+          if (isErrorPanel) {
+            ctx.save();
+            ctx.fillStyle = 'rgba(236, 72, 153, 0.18)';
+            ctx.fillRect(px, py, pw, ph);
+            ctx.strokeStyle = '#ec4899';
+            ctx.lineWidth = 2.4;
+            ctx.setLineDash([6, 4]);
+            ctx.strokeRect(px - 2, py - 2, pw + 4, ph + 4);
+            ctx.setLineDash([]);
+            ctx.restore();
+          } else if (isSelected) {
             ctx.fillStyle = 'rgba(249, 115, 22, 0.07)';
             ctx.fillRect(px, py, pw, ph);
           }
@@ -818,18 +857,51 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
             }
             if (path.closed) ctx.closePath();
 
-            const strokeColor =
-              layer?.color ||
-              (path.role === 'cut' ? '#ef4444' : path.role === 'engrave' ? '#3b82f6' : '#10b981');
-            ctx.strokeStyle = layer && !layer.enabled ? textMuted : strokeColor;
-            ctx.lineWidth = path.role === 'cut' ? 1.5 : 1.15;
+            const strokeColor = isErrorPanel
+              ? '#ec4899'
+              : layer?.color ||
+                (path.role === 'cut' ? '#ef4444' : path.role === 'engrave' ? '#3b82f6' : '#10b981');
+            ctx.save();
+            if (isErrorPanel) {
+              ctx.shadowColor = '#ec4899';
+              ctx.shadowBlur = 8;
+            }
+            ctx.strokeStyle = !isErrorPanel && layer && !layer.enabled ? textMuted : strokeColor;
+            ctx.lineWidth = isErrorPanel
+              ? path.role === 'cut'
+                ? 2.6
+                : 2.1
+              : path.role === 'cut'
+                ? 1.5
+                : 1.15;
             if (path.role === 'score') ctx.setLineDash([4, 3]);
             else ctx.setLineDash([]);
             ctx.stroke();
+            ctx.restore();
           }
 
           ctx.setLineDash([]);
-          if (showPanelLabels && view.scale >= 0.65 && pw >= 26) {
+          if (isErrorPanel) {
+            ctx.save();
+            const errTag = focusedIssueObj
+              ? `ERRO: ${focusedIssueObj.title.slice(0, 34)}`
+              : `ERRO NA PEÇA: ${panel.label.slice(0, 26)}`;
+            ctx.font = '700 10px "JetBrains Mono", monospace';
+            const tagW = ctx.measureText(errTag).width + 12;
+            const tagH = 18;
+            const tagX = px;
+            const tagY = py - tagH - 6;
+            ctx.fillStyle = '#500724';
+            ctx.beginPath();
+            ctx.roundRect(tagX, tagY, tagW, tagH, 4);
+            ctx.fill();
+            ctx.strokeStyle = '#ec4899';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+            ctx.fillStyle = '#fbcfe8';
+            ctx.fillText(errTag, tagX + 6, tagY + 12.5);
+            ctx.restore();
+          } else if (showPanelLabels && view.scale >= 0.65 && pw >= 26) {
             ctx.fillStyle = isSelected ? accent : textMuted;
             ctx.font = '10px "JetBrains Mono", monospace';
             const fullText = `${panel.label} (${panel.widthMm.toFixed(0)}×${panel.heightMm.toFixed(0)})`;
@@ -1004,28 +1076,124 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           }
         }
 
-        // 5. Validation Issue Markers (only for active sheet)
+        // 5. Validation Issue Markers (only for active sheet — Magenta/Fuchsia focus highlight)
         for (const issue of issues) {
           if (!issue.locationMm) continue;
           if (issue.sheetIndex !== undefined && issue.sheetIndex !== activeSheetIndex) continue;
           const ix = toScreenX(issue.locationMm.x);
           const iy = toScreenY(issue.locationMm.y);
           const isFocused = focusedIssueId === issue.id;
-          const color = issue.severity === 'critical' ? '#ef4444' : '#f59e0b';
 
-          ctx.strokeStyle = color;
-          ctx.lineWidth = isFocused ? 2.5 : 1.5;
-          const r = isFocused ? 11 : 7;
+          ctx.save();
+          if (isFocused) {
+            // High-contrast Magenta/Fuchsia target halo (unmistakable vs red cut & blue engrave lines)
+            ctx.beginPath();
+            ctx.arc(ix, iy, 17, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(236, 72, 153, 0.28)';
+            ctx.fill();
+            ctx.strokeStyle = '#f472b6';
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+
+            ctx.strokeStyle = '#ec4899';
+            ctx.lineWidth = 2.8;
+            ctx.beginPath();
+            ctx.arc(ix, iy, 10, 0, Math.PI * 2);
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.moveTo(ix - 20, iy);
+            ctx.lineTo(ix + 20, iy);
+            ctx.moveTo(ix, iy - 20);
+            ctx.lineTo(ix, iy + 20);
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(ix, iy, 3.2, 0, Math.PI * 2);
+            ctx.fillStyle = '#fdf2f8';
+            ctx.fill();
+
+            // Callout pill with error title
+            const badgeText = `ERRO: ${issue.title.slice(0, 44)}`;
+            ctx.font = '700 10.5px "JetBrains Mono", monospace';
+            const padX = 7;
+            const tw = ctx.measureText(badgeText).width + padX * 2;
+            const th = 20;
+            const bxPill = Math.max(36, Math.min(w - tw - 8, ix - tw / 2));
+            const byPill = Math.max(26, iy - 38);
+            ctx.fillStyle = 'rgba(80, 7, 36, 0.94)';
+            ctx.beginPath();
+            ctx.roundRect(bxPill, byPill, tw, th, 5);
+            ctx.fill();
+            ctx.strokeStyle = '#ec4899';
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText(badgeText, bxPill + padX, byPill + 13.5);
+          } else {
+            const color = issue.severity === 'critical' ? '#ec4899' : '#f59e0b';
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 1.6;
+            const r = 7;
+            ctx.beginPath();
+            ctx.arc(ix, iy, r, 0, Math.PI * 2);
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.moveTo(ix - r - 3, iy);
+            ctx.lineTo(ix + r + 3, iy);
+            ctx.moveTo(ix, iy - r - 3);
+            ctx.lineTo(ix, iy + r + 3);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        // 5a. Cut Interruption / Stop Location Marker (Cyan + Amber crosshair)
+        if (cutStopMarker && cutStopMarker.sheetIndex === activeSheetIndex) {
+          const sx = toScreenX(cutStopMarker.x);
+          const sy = toScreenY(cutStopMarker.y);
+          ctx.save();
           ctx.beginPath();
-          ctx.arc(ix, iy, r, 0, Math.PI * 2);
+          ctx.arc(sx, sy, 16, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.25)';
+          ctx.fill();
+          ctx.strokeStyle = '#f59e0b';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+
+          ctx.strokeStyle = '#06b6d4';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 9, 0, Math.PI * 2);
+          ctx.moveTo(sx - 20, sy);
+          ctx.lineTo(sx + 20, sy);
+          ctx.moveTo(sx, sy - 20);
+          ctx.lineTo(sx, sy + 20);
           ctx.stroke();
 
           ctx.beginPath();
-          ctx.moveTo(ix - r - 3, iy);
-          ctx.lineTo(ix + r + 3, iy);
-          ctx.moveTo(ix, iy - r - 3);
-          ctx.lineTo(ix, iy + r + 3);
+          ctx.arc(sx, sy, 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#06b6d4';
+          ctx.fill();
+
+          const stopLabel = cutStopMarker.label || `PAROU AQUI · L${cutStopMarker.lineNumber}`;
+          ctx.font = '700 10.5px "JetBrains Mono", monospace';
+          const padX = 8;
+          const tw = ctx.measureText(stopLabel).width + padX * 2;
+          const th = 20;
+          const pillX = Math.max(36, Math.min(w - tw - 8, sx - tw / 2));
+          const pillY = Math.max(26, sy - 38);
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+          ctx.beginPath();
+          ctx.roundRect(pillX, pillY, tw, th, 5);
+          ctx.fill();
+          ctx.strokeStyle = '#06b6d4';
+          ctx.lineWidth = 1.6;
           ctx.stroke();
+          ctx.fillStyle = '#67e8f9';
+          ctx.fillText(stopLabel, pillX + padX, pillY + 13.5);
+          ctx.restore();
         }
 
         // 5b. Open Cut Vector Endpoints & Active Lasso Weld Selection Loop
@@ -1516,6 +1684,8 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       activeSheetIndex,
       issues,
       focusedIssueId,
+      focusedErrorPanelId,
+      cutStopMarker,
       lightweightMode,
       theme,
       view,

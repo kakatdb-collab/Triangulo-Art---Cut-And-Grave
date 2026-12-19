@@ -595,7 +595,7 @@ service cloud.firestore {
 
     // Remote Cutting Machine Stations (Host PCs registered to receive remote jobs)
     match /remoteStations/{stationId} {
-      allow get: if isValidId(stationId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow get: if isValidId(stationId) && ((isSignedIn() && (resource == null || existing().ownerId == request.auth.uid)) || isAdmin());
       allow list: if (isSignedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
       allow create: if isSignedIn()
         && isValidId(stationId)
@@ -627,7 +627,7 @@ service cloud.firestore {
 
     // Remote Cutting Jobs (Fire-and-forget dispatch + live iPhone/desktop monitoring)
     match /remoteJobs/{jobId} {
-      allow get: if isValidId(jobId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow get: if isValidId(jobId) && ((isSignedIn() && (resource == null || existing().ownerId == request.auth.uid)) || isAdmin());
       allow list: if (isSignedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
       allow create: if isSignedIn()
         && isValidId(jobId)
@@ -702,7 +702,7 @@ service cloud.firestore {
 
     // Live Bidirectional Remote Station Workspace Sync (owner-scoped real-time CAD/machine state)
     match /remoteWorkspaces/{stationId} {
-      allow get: if isValidId(stationId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow get: if isValidId(stationId) && ((isSignedIn() && (resource == null || existing().ownerId == request.auth.uid)) || isAdmin());
       allow list: if (isSignedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
       allow create: if isSignedIn()
         && isValidId(stationId)
@@ -733,7 +733,7 @@ service cloud.firestore {
 
     // Cloud-Relayed Live Remote Webcam & Real-Time Cut Simulation Feed (owner-scoped per station)
     match /remoteLiveFeeds/{stationId} {
-      allow get: if isValidId(stationId) && ((isSignedIn() && existing().ownerId == request.auth.uid) || isAdmin());
+      allow get: if isValidId(stationId) && ((isSignedIn() && (resource == null || existing().ownerId == request.auth.uid)) || isAdmin());
       allow list: if (isSignedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
       allow create: if isSignedIn()
         && isValidId(stationId)

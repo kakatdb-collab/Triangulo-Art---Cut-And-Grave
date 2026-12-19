@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import fs from 'fs';
 import http from 'http';
 import express from 'express';
 import path from 'path';
@@ -76,6 +77,117 @@ function getAiClient(): GoogleGenAI | null {
   });
 }
 
+const AI_MODEL_CHAIN = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+
+function isTransientAiError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  const status = typeof (err as { status?: unknown })?.status === 'number'
+    ? (err as { status: number }).status
+    : undefined;
+  return (
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    status === 429 ||
+    /\b(503|502|504|429)\b/.test(msg) ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('unavailable') ||
+    msg.includes('temporarily') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset')
+  );
+}
+
+function formatAiRouteError(err: unknown, fallbackMsg: string): { status: number; error: string } {
+  const raw = err instanceof Error ? err.message : String(err ?? fallbackMsg);
+  const lower = raw.toLowerCase();
+  if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || /\b403\b/.test(lower)) {
+    return {
+      status: 403,
+      error: 'Chave de IA inválida ou sem permissão. Verifique GEMINI_API_KEY em Settings > Secrets.',
+    };
+  }
+  if (
+    /\b503\b/.test(lower) ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('unavailable')
+  ) {
+    return {
+      status: 503,
+      error:
+        'Os servidores de IA estão com pico temporário de demanda no momento. Aguarde alguns segundos e clique em tentar novamente.',
+    };
+  }
+  if (/\b429\b/.test(lower) || lower.includes('resource_exhausted')) {
+    return {
+      status: 429,
+      error:
+        'Limite temporário de requisições da IA atingido. Aguarde alguns instantes e tente novamente.',
+    };
+  }
+  return { status: 500, error: raw || fallbackMsg };
+}
+
+interface ResilientInteractionParams {
+  system_instruction?: string;
+  input:
+    | string
+    | Array<{ type: 'text'; text: string } | { type: 'image'; mime_type: string; data: string }>;
+  store?: boolean;
+  response_format?: {
+    type: 'text';
+    mime_type: 'application/json';
+    schema?: Record<string, unknown>;
+  };
+}
+
+interface NonStreamInteractionResult {
+  output_text?: string;
+}
+
+async function createAiInteractionResilient(
+  ai: GoogleGenAI,
+  params: ResilientInteractionParams
+): Promise<NonStreamInteractionResult> {
+  let lastErr: unknown;
+  for (let i = 0; i < AI_MODEL_CHAIN.length; i++) {
+    const model = AI_MODEL_CHAIN[i];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await ai.interactions.create({
+          model,
+          system_instruction: params.system_instruction,
+          input: params.input,
+          store: params.store ?? false,
+          response_format: params.response_format,
+        });
+        return res as NonStreamInteractionResult;
+      } catch (err) {
+        lastErr = err;
+        const transient = isTransientAiError(err);
+        console.warn(
+          `[AI Fallback] model=${model} attempt=${attempt + 1} failed (${transient ? 'transient' : 'fatal'}):`,
+          err instanceof Error ? err.message : err
+        );
+        if (!transient) {
+          throw err;
+        }
+        // Brief backoff before retrying same model or failing over to next model
+        const delayMs = attempt === 0 ? 550 : 900;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        // On high demand / 503, switch to next model immediately on second try instead of hammering same model
+        if (attempt === 0 && i < AI_MODEL_CHAIN.length - 1) {
+          break;
+        }
+      }
+    }
+  }
+  throw lastErr ?? new Error('Falha temporária nos modelos de IA.');
+}
+
 const LASER_ENGINEER_SYSTEM = `Você é o Engenheiro de IA sênior do Cut And Grave — uma suíte profissional de CAD/CAM, validação mecânica e controle direto de máquinas laser inspirada no LightBurn e nos padrões dos 11 repositórios de referência (CNC Craft, OpenPostPro, OpenCAMStudio/chipload, LaserGRBL, cnc-simulator, GRBL v1.1+, gSender, CNCjs, UGS e ioSender).
 
 Hardware principal padrão do usuário:
@@ -143,8 +255,7 @@ Retorne um JSON válido seguindo estritamente o schema fornecido.
     }
     inputContent.push({ type: 'text', text: fullPrompt });
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-4-hydrogen',
+    const interaction = await createAiInteractionResilient(ai, {
       system_instruction: LASER_ENGINEER_SYSTEM,
       input: inputContent,
       store: false,
@@ -205,9 +316,303 @@ Retorne um JSON válido seguindo estritamente o schema fornecido.
     const parsed = JSON.parse(rawText);
     return res.json(parsed);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Erro interno ao consultar a IA.';
-    console.error('[/api/ai/copilot]', message);
-    return res.status(500).json({ error: message });
+    const formatted = formatAiRouteError(err, 'Erro interno ao consultar a IA.');
+    console.error('[/api/ai/copilot]', err instanceof Error ? err.message : err);
+    return res.status(formatted.status).json({ error: formatted.error });
+  }
+});
+
+app.post('/api/ai/analyze-import', async (req, res) => {
+  try {
+    const ai = getAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        error: 'Chave GEMINI_API_KEY não configurada no servidor. Verifique Settings > Secrets.',
+      });
+    }
+
+    const {
+      panelsSummary,
+      referenceContext,
+      blueprintImageBase64,
+      referencePhotoBase64,
+      referencePhotoMimeType,
+    } = req.body ?? {};
+
+    if (!panelsSummary || !Array.isArray(panelsSummary.pieces) || panelsSummary.pieces.length === 0) {
+      return res.status(400).json({ error: 'Resumo das peças importadas é obrigatório para análise IA.' });
+    }
+
+    const safeMime =
+      typeof referencePhotoMimeType === 'string' && /^image\/(jpeg|png|webp)$/i.test(referencePhotoMimeType)
+        ? referencePhotoMimeType
+        : 'image/jpeg';
+
+    const hasPhoto = typeof referencePhotoBase64 === 'string' && referencePhotoBase64.length > 50;
+    const hasBlueprint = typeof blueprintImageBase64 === 'string' && blueprintImageBase64.length > 50;
+
+    const cleanContext = {
+      description: typeof referenceContext?.description === 'string' ? referenceContext.description.slice(0, 800) : '',
+      caliperThicknessMm:
+        typeof referenceContext?.caliperThicknessMm === 'number' && Number.isFinite(referenceContext.caliperThicknessMm)
+          ? referenceContext.caliperThicknessMm
+          : null,
+      targetWidthMm:
+        typeof referenceContext?.targetWidthMm === 'number' && Number.isFinite(referenceContext.targetWidthMm)
+          ? referenceContext.targetWidthMm
+          : null,
+      targetDepthMm:
+        typeof referenceContext?.targetDepthMm === 'number' && Number.isFinite(referenceContext.targetDepthMm)
+          ? referenceContext.targetDepthMm
+          : null,
+      targetHeightMm:
+        typeof referenceContext?.targetHeightMm === 'number' && Number.isFinite(referenceContext.targetHeightMm)
+          ? referenceContext.targetHeightMm
+          : null,
+      mechanicalNotes:
+        typeof referenceContext?.mechanicalNotes === 'string' ? referenceContext.mechanicalNotes.slice(0, 800) : '',
+    };
+
+    const prompt = `Você é um engenheiro especialista em CAD/CAM para corte a laser e CNC analisando um projeto externo recém-importado.
+${hasBlueprint ? 'A primeira imagem é o MAPA 2D NUMERADO das peças importadas (P1, P2, ... com dimensões em mm; vermelho = corte, azul = gravação, verde = marcação).' : ''}
+${hasPhoto ? 'A imagem fotográfica mostra a FOTO DE REFERÊNCIA do projeto pronto montado.' : 'Nenhuma foto do produto pronto foi anexada; baseie-se no mapa 2D, dimensões e ficha técnica.'}
+
+Ficha de referência fornecida pelo usuário:
+${JSON.stringify(cleanContext)}
+
+Resumo geométrico exato extraído do arquivo importado:
+${JSON.stringify(panelsSummary)}
+
+Regras obrigatórias de engenharia:
+1. Identifique cada peça P1..Pn com um nome claro em português (ex: "Base", "Lateral Esquerda", "Tampa", "Divisória Frontal", "Suporte") e escolha o melhor modo de remontagem 3D ('box', 'slotted', 'stacked' ou 'flat').
+2. Compare as peças importadas com a foto de referência e a descrição: aponte em photoComparisonChecks se todas as peças batem ('ok'), se falta alguma peça ('missing_part'), se há peças sobrando/duplicadas ('extra_part'), se encaixes divergem ('fit_mismatch') ou se há risco de orientação ('orientation_warning').
+3. Verifique se existem traços internos de arte/texto/detalhe que estão como 'cut' mas deveriam ser 'engrave' ou 'score' (ou vice-versa) e liste em layerReclassifications apenas quando houver forte indício real. Nunca reclassifique o contorno externo principal de uma peça para gravação.
+4. Verifique se a escala do arquivo precisa de correção (ex: cm/polegadas/DPI ou divergência clara frente às dimensões finais esperadas). Só marque scaleCorrection.needed = true se o fator diferir de 1.0 em pelo menos 3%.
+5. REGRA DE FOLGA DE FUROS E RASGOS: se o usuário informou espessura real medida no paquímetro (caliperThicknessMm), os rasgos e furos de encaixe NUNCA podem ficar menores que a espessura real da madeira. Sempre recomende folga positiva segura (entre 0.06 mm e 0.25 mm, ex: 0.08 mm para encaixe firme ou 0.15 mm para peça móvel/deslizante).
+6. Sugira parâmetros práticos de corte CAM (kerfMm, cutSpeedMmMin, cutPowerPct, cutPasses e cutOrderNotes) compatíveis com o material e potência do laser informados.
+
+Retorne estritamente JSON válido conforme o schema.`;
+
+    const inputContent: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; mime_type: string; data: string }
+    > = [];
+
+    if (hasBlueprint) {
+      inputContent.push({
+        type: 'image',
+        mime_type: 'image/png',
+        data: blueprintImageBase64,
+      });
+    }
+    if (hasPhoto) {
+      inputContent.push({
+        type: 'image',
+        mime_type: safeMime,
+        data: referencePhotoBase64,
+      });
+    }
+    inputContent.push({ type: 'text', text: prompt });
+
+    const interaction = await createAiInteractionResilient(ai, {
+      system_instruction: LASER_ENGINEER_SYSTEM,
+      input: inputContent,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            projectSummary: {
+              type: 'string',
+              description: 'Resumo objetivo em português (2-3 frases) do que é o projeto e estado dos vetores.',
+            },
+            recommendedReassemblyMode: {
+              type: 'string',
+              enum: ['box', 'slotted', 'stacked', 'flat'],
+            },
+            reassemblyReason: { type: 'string' },
+            pieceAssignments: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  pieceIndex: { type: 'integer', description: 'Índice 1-based P1..Pn' },
+                  suggestedName: { type: 'string' },
+                  structuralRole: { type: 'string' },
+                },
+                required: ['pieceIndex', 'suggestedName', 'structuralRole'],
+              },
+            },
+            photoComparisonChecks: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  status: {
+                    type: 'string',
+                    enum: ['ok', 'missing_part', 'extra_part', 'fit_mismatch', 'orientation_warning'],
+                  },
+                  title: { type: 'string' },
+                  detail: { type: 'string' },
+                  panelLabel: { type: 'string' },
+                },
+                required: ['status', 'title', 'detail'],
+              },
+            },
+            layerReclassifications: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  pieceIndex: { type: 'integer' },
+                  panelLabel: { type: 'string' },
+                  targetScope: {
+                    type: 'string',
+                    enum: ['internal_paths', 'all_paths', 'non_cut_detail', 'open_paths'],
+                  },
+                  fromRole: { type: 'string', enum: ['cut', 'engrave', 'score', 'any'] },
+                  toRole: { type: 'string', enum: ['cut', 'engrave', 'score'] },
+                  reason: { type: 'string' },
+                },
+                required: ['targetScope', 'toRole', 'reason'],
+              },
+            },
+            scaleCorrection: {
+              type: 'object',
+              properties: {
+                needed: { type: 'boolean' },
+                factor: { type: 'number' },
+                reason: { type: 'string' },
+              },
+              required: ['needed', 'factor', 'reason'],
+            },
+            slotFitAdjustment: {
+              type: 'object',
+              properties: {
+                needed: { type: 'boolean' },
+                caliperThicknessMm: { type: 'number' },
+                recommendedClearanceMm: { type: 'number' },
+                reason: { type: 'string' },
+              },
+              required: ['needed', 'caliperThicknessMm', 'recommendedClearanceMm', 'reason'],
+            },
+            camRecommendations: {
+              type: 'object',
+              properties: {
+                kerfMm: { type: 'number' },
+                cutSpeedMmMin: { type: 'number' },
+                cutPowerPct: { type: 'number' },
+                cutPasses: { type: 'integer' },
+                cutOrderNotes: { type: 'string' },
+              },
+            },
+          },
+          required: [
+            'projectSummary',
+            'recommendedReassemblyMode',
+            'reassemblyReason',
+            'pieceAssignments',
+            'photoComparisonChecks',
+            'layerReclassifications',
+          ],
+        },
+      },
+    });
+
+    const rawText = interaction.output_text?.trim() || '{}';
+    const parsed = JSON.parse(rawText);
+
+    const clampNum = (v: unknown, min: number, max: number): number | undefined => {
+      const n = typeof v === 'number' ? v : typeof v === 'string' ? parseFloat(v) : NaN;
+      if (!Number.isFinite(n) || n <= 0) return undefined;
+      return Number(Math.max(min, Math.min(max, n)).toFixed(3));
+    };
+
+    const validMode =
+      parsed?.recommendedReassemblyMode === 'box' ||
+      parsed?.recommendedReassemblyMode === 'slotted' ||
+      parsed?.recommendedReassemblyMode === 'stacked' ||
+      parsed?.recommendedReassemblyMode === 'flat'
+        ? parsed.recommendedReassemblyMode
+        : 'box';
+
+    const sanitized = {
+      projectSummary:
+        typeof parsed?.projectSummary === 'string'
+          ? parsed.projectSummary
+          : 'Análise de importação concluída.',
+      recommendedReassemblyMode: validMode,
+      reassemblyReason:
+        typeof parsed?.reassemblyReason === 'string' ? parsed.reassemblyReason : '',
+      pieceAssignments: Array.isArray(parsed?.pieceAssignments)
+        ? parsed.pieceAssignments
+            .filter(
+              (a: Record<string, unknown>) =>
+                typeof a?.pieceIndex === 'number' && typeof a?.suggestedName === 'string'
+            )
+            .slice(0, 48)
+        : [],
+      photoComparisonChecks: Array.isArray(parsed?.photoComparisonChecks)
+        ? parsed.photoComparisonChecks.slice(0, 12)
+        : [],
+      layerReclassifications: Array.isArray(parsed?.layerReclassifications)
+        ? parsed.layerReclassifications
+            .filter(
+              (r: Record<string, unknown>) =>
+                (r?.toRole === 'cut' || r?.toRole === 'engrave' || r?.toRole === 'score') &&
+                typeof r?.targetScope === 'string'
+            )
+            .slice(0, 12)
+        : [],
+      scaleCorrection: parsed?.scaleCorrection
+        ? {
+            needed: Boolean(parsed.scaleCorrection.needed),
+            factor: clampNum(parsed.scaleCorrection.factor, 0.05, 30) ?? 1,
+            reason:
+              typeof parsed.scaleCorrection.reason === 'string'
+                ? parsed.scaleCorrection.reason
+                : '',
+          }
+        : undefined,
+      slotFitAdjustment: parsed?.slotFitAdjustment
+        ? {
+            needed: Boolean(parsed.slotFitAdjustment.needed),
+            caliperThicknessMm:
+              clampNum(parsed.slotFitAdjustment.caliperThicknessMm, 1.2, 20) ??
+              cleanContext.caliperThicknessMm ??
+              panelsSummary.detectedThicknessMm ??
+              3,
+            recommendedClearanceMm:
+              clampNum(parsed.slotFitAdjustment.recommendedClearanceMm, 0.06, 0.35) ?? 0.08,
+            reason:
+              typeof parsed.slotFitAdjustment.reason === 'string'
+                ? parsed.slotFitAdjustment.reason
+                : '',
+          }
+        : undefined,
+      camRecommendations: parsed?.camRecommendations
+        ? {
+            kerfMm: clampNum(parsed.camRecommendations.kerfMm, 0.05, 0.5),
+            cutSpeedMmMin: clampNum(parsed.camRecommendations.cutSpeedMmMin, 60, 6000),
+            cutPowerPct: clampNum(parsed.camRecommendations.cutPowerPct, 10, 100),
+            cutPasses: clampNum(parsed.camRecommendations.cutPasses, 1, 10)
+              ? Math.round(clampNum(parsed.camRecommendations.cutPasses, 1, 10)!)
+              : undefined,
+            cutOrderNotes:
+              typeof parsed.camRecommendations.cutOrderNotes === 'string'
+                ? parsed.camRecommendations.cutOrderNotes
+                : undefined,
+          }
+        : undefined,
+    };
+
+    return res.json(sanitized);
+  } catch (err) {
+    const formatted = formatAiRouteError(err, 'Erro interno na análise IA de importação.');
+    console.error('[/api/ai/analyze-import]', err instanceof Error ? err.message : err);
+    return res.status(formatted.status).json({ error: formatted.error });
   }
 });
 
@@ -220,37 +625,88 @@ app.post('/api/ai/validate-audit', async (req, res) => {
       });
     }
 
-    const { projectSummary, deterministicIssues, material, machine, canvasImageBase64 } = req.body ?? {};
+    const {
+      projectSummary,
+      deterministicIssues,
+      material,
+      machine,
+      canvasImageBase64,
+      referenceContext,
+      referencePhotoBase64,
+      referencePhotoMimeType,
+    } = req.body ?? {};
     if (!projectSummary) {
       return res.status(400).json({ error: 'Resumo do projeto obrigatório para auditoria.' });
     }
 
-    const prompt = `Faça uma auditoria mecânica e de manufaturabilidade para corte laser do projeto abaixo.
-Analise encaixes, folgas de kerf, fragilidade estrutural, ordem de corte, compatibilidade com o material e com o equipamento configurado.
+    const hasCanvas = typeof canvasImageBase64 === 'string' && canvasImageBase64.length > 50;
+    const hasRefPhoto = typeof referencePhotoBase64 === 'string' && referencePhotoBase64.length > 50;
+    const safeRefMime =
+      typeof referencePhotoMimeType === 'string' && /^image\/(jpeg|png|webp)$/i.test(referencePhotoMimeType)
+        ? referencePhotoMimeType
+        : 'image/jpeg';
+
+    const cleanContext = referenceContext
+      ? {
+          description:
+            typeof referenceContext.description === 'string' ? referenceContext.description.slice(0, 800) : '',
+          caliperThicknessMm:
+            typeof referenceContext.caliperThicknessMm === 'number' &&
+            Number.isFinite(referenceContext.caliperThicknessMm)
+              ? referenceContext.caliperThicknessMm
+              : null,
+          targetWidthMm:
+            typeof referenceContext.targetWidthMm === 'number' ? referenceContext.targetWidthMm : null,
+          targetDepthMm:
+            typeof referenceContext.targetDepthMm === 'number' ? referenceContext.targetDepthMm : null,
+          targetHeightMm:
+            typeof referenceContext.targetHeightMm === 'number' ? referenceContext.targetHeightMm : null,
+          mechanicalNotes:
+            typeof referenceContext.mechanicalNotes === 'string'
+              ? referenceContext.mechanicalNotes.slice(0, 800)
+              : '',
+        }
+      : null;
+
+    const prompt = `Faça uma auditoria mecânica e de manufaturabilidade HÍBRIDA (geometria matemática + visão computacional) para corte laser do projeto abaixo.
+${hasCanvas ? 'A imagem 2D mostra a chapa atual de corte do projeto.' : ''}
+${hasRefPhoto ? 'A imagem fotográfica adicional mostra a FOTO DE REFERÊNCIA do projeto pronto montado. Compare as peças da chapa com a foto pronta!' : ''}
 
 Material atual: ${JSON.stringify(material ?? {})}
 Máquina atual: ${JSON.stringify(machine ?? {})}
+Contexto e ficha do projeto informados pelo usuário (paquímetro, finalidade, dimensões esperadas, peças móveis/carga): ${JSON.stringify(cleanContext ?? {})}
 Resumo geométrico do projeto: ${JSON.stringify(projectSummary)}
 Alertas determinísticos encontrados pelo motor CAD: ${JSON.stringify(deterministicIssues ?? [])}
 
-Retorne um JSON estruturado rigoroso com veredito prático, riscos mecânicos reais, análise de encaixe (furos/rasgos/kerf) e recomendações objetivas para evitar perda de chapa.`;
+Regras obrigatórias:
+- Analise encaixes, folgas de kerf, fragilidade estrutural, peças móveis ou peso suportado, ordem de corte e compatibilidade com a espessura real medida no paquímetro (quando informada).
+- NUNCA sugira furos ou rasgos menores que a espessura real da madeira; sempre garanta leve folga positiva segura (>= 0.06 mm).
+- Se houver foto de referência ou descrição, preencha photoAlignmentSummary e missingOrMismatchAlerts apontando se faltam peças, se sobram peças ou se encaixes não batem.
+- Quando apontar um risco em mechanicalRisks, informe o panelLabel exato da peça afetada quando aplicável para destaque em magenta no canvas 2D.
+- Retorne JSON estruturado rigoroso conforme o schema.`;
 
     const inputContent: Array<
       | { type: 'text'; text: string }
       | { type: 'image'; mime_type: string; data: string }
     > = [];
 
-    if (typeof canvasImageBase64 === 'string' && canvasImageBase64.length > 50) {
+    if (hasCanvas) {
       inputContent.push({
         type: 'image',
         mime_type: 'image/png',
         data: canvasImageBase64,
       });
     }
+    if (hasRefPhoto) {
+      inputContent.push({
+        type: 'image',
+        mime_type: safeRefMime,
+        data: referencePhotoBase64,
+      });
+    }
     inputContent.push({ type: 'text', text: prompt });
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-4-hydrogen',
+    const interaction = await createAiInteractionResilient(ai, {
       system_instruction: LASER_ENGINEER_SYSTEM,
       input: inputContent,
       store: false,
@@ -268,7 +724,27 @@ Retorne um JSON estruturado rigoroso com veredito prático, riscos mecânicos re
             summary: { type: 'string', description: 'Parecer executivo em 2-3 frases.' },
             fitAnalysis: {
               type: 'string',
-              description: 'Análise detalhada da compatibilidade entre espessura, kerf, furos e encaixes.',
+              description: 'Análise detalhada da compatibilidade entre espessura real, kerf, furos e encaixes.',
+            },
+            photoAlignmentSummary: {
+              type: 'string',
+              description: 'Conferência entre a chapa 2D e a foto/finalidade do projeto pronto.',
+            },
+            missingOrMismatchAlerts: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  status: {
+                    type: 'string',
+                    enum: ['ok', 'missing_part', 'extra_part', 'fit_mismatch', 'orientation_warning'],
+                  },
+                  title: { type: 'string' },
+                  detail: { type: 'string' },
+                  panelLabel: { type: 'string' },
+                },
+                required: ['status', 'title', 'detail'],
+              },
             },
             mechanicalRisks: {
               type: 'array',
@@ -279,6 +755,10 @@ Retorne um JSON estruturado rigoroso com veredito prático, riscos mecânicos re
                   severity: { type: 'string', enum: ['critical', 'warning', 'info'] },
                   detail: { type: 'string' },
                   fix: { type: 'string' },
+                  panelLabel: {
+                    type: 'string',
+                    description: 'Nome exato da peça (panel.label) afetada pelo risco, quando aplicável.',
+                  },
                 },
                 required: ['title', 'severity', 'detail', 'fix'],
               },
@@ -290,6 +770,28 @@ Retorne um JSON estruturado rigoroso com veredito prático, riscos mecânicos re
             suggestedKerfMm: { type: 'number' },
             suggestedCutSpeedMmMin: { type: 'number' },
             suggestedCutPowerPct: { type: 'number' },
+            suggestedCutPasses: { type: 'integer' },
+            cutOrderNotes: { type: 'string' },
+            slotFitNote: { type: 'string' },
+            recommendedClearanceMm: { type: 'number' },
+            layerReclassifications: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  pieceIndex: { type: 'integer' },
+                  panelLabel: { type: 'string' },
+                  targetScope: {
+                    type: 'string',
+                    enum: ['internal_paths', 'all_paths', 'non_cut_detail', 'open_paths'],
+                  },
+                  fromRole: { type: 'string', enum: ['cut', 'engrave', 'score', 'any'] },
+                  toRole: { type: 'string', enum: ['cut', 'engrave', 'score'] },
+                  reason: { type: 'string' },
+                },
+                required: ['targetScope', 'toRole', 'reason'],
+              },
+            },
           },
           required: ['verdict', 'summary', 'fitAnalysis', 'mechanicalRisks', 'recommendations'],
         },
@@ -298,11 +800,56 @@ Retorne um JSON estruturado rigoroso com veredito prático, riscos mecânicos re
 
     const rawText = interaction.output_text?.trim() || '{}';
     const parsed = JSON.parse(rawText);
-    return res.json(parsed);
+    const numOrUndef = (v: unknown, min: number, max: number): number | undefined => {
+      const n = typeof v === 'number' ? v : typeof v === 'string' ? parseFloat(v) : NaN;
+      if (!Number.isFinite(n) || n <= 0) return undefined;
+      return Number(Math.max(min, Math.min(max, n)).toFixed(3));
+    };
+    const passesRaw = numOrUndef(parsed?.suggestedCutPasses, 1, 10);
+    const sanitized = {
+      verdict:
+        parsed?.verdict === 'approved' || parsed?.verdict === 'caution' || parsed?.verdict === 'blocked'
+          ? parsed.verdict
+          : 'caution',
+      summary: typeof parsed?.summary === 'string' ? parsed.summary : 'Auditoria mecânica concluída.',
+      fitAnalysis: typeof parsed?.fitAnalysis === 'string' ? parsed.fitAnalysis : '',
+      photoAlignmentSummary:
+        typeof parsed?.photoAlignmentSummary === 'string' && parsed.photoAlignmentSummary.trim()
+          ? parsed.photoAlignmentSummary
+          : undefined,
+      missingOrMismatchAlerts: Array.isArray(parsed?.missingOrMismatchAlerts)
+        ? parsed.missingOrMismatchAlerts.slice(0, 10)
+        : undefined,
+      mechanicalRisks: Array.isArray(parsed?.mechanicalRisks) ? parsed.mechanicalRisks : [],
+      recommendations: Array.isArray(parsed?.recommendations) ? parsed.recommendations : [],
+      suggestedKerfMm: numOrUndef(parsed?.suggestedKerfMm, 0.05, 0.5),
+      suggestedCutSpeedMmMin: numOrUndef(parsed?.suggestedCutSpeedMmMin, 60, 6000),
+      suggestedCutPowerPct: numOrUndef(parsed?.suggestedCutPowerPct, 10, 100),
+      suggestedCutPasses: passesRaw ? Math.round(passesRaw) : undefined,
+      cutOrderNotes:
+        typeof parsed?.cutOrderNotes === 'string' && parsed.cutOrderNotes.trim()
+          ? parsed.cutOrderNotes
+          : undefined,
+      slotFitNote:
+        typeof parsed?.slotFitNote === 'string' && parsed.slotFitNote.trim()
+          ? parsed.slotFitNote
+          : undefined,
+      recommendedClearanceMm: numOrUndef(parsed?.recommendedClearanceMm, 0.06, 0.35),
+      layerReclassifications: Array.isArray(parsed?.layerReclassifications)
+        ? parsed.layerReclassifications
+            .filter(
+              (r: Record<string, unknown>) =>
+                (r?.toRole === 'cut' || r?.toRole === 'engrave' || r?.toRole === 'score') &&
+                typeof r?.targetScope === 'string'
+            )
+            .slice(0, 10)
+        : undefined,
+    };
+    return res.json(sanitized);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Erro interno na auditoria mecânica IA.';
-    console.error('[/api/ai/validate-audit]', message);
-    return res.status(500).json({ error: message });
+    const formatted = formatAiRouteError(err, 'Erro interno na auditoria mecânica IA.');
+    console.error('[/api/ai/validate-audit]', err instanceof Error ? err.message : err);
+    return res.status(formatted.status).json({ error: formatted.error });
   }
 });
 
@@ -1117,7 +1664,7 @@ app.post('/api/push/notify', requireFirebaseAuth, async (req: AuthedRequest, res
     body.type === 'alarm' || body.type === 'cancelled' || body.type === 'test'
       ? body.type
       : 'completed';
-  const rawUrl = typeof body.url === 'string' && body.url.startsWith('/') ? body.url.slice(0, 120) : '/?mode=iphone';
+  const rawUrl = typeof body.url === 'string' && body.url.startsWith('/') ? body.url.slice(0, 120) : '/?iphone=1';
 
   const result = await dispatchWebPushToUser(uid, {
     title,
@@ -1135,7 +1682,7 @@ app.post('/api/push/test', requireFirebaseAuth, async (req: AuthedRequest, res) 
     title: 'Push Ativo · Cut And Grave',
     body: 'Teste concluído! Você será avisado mesmo com a tela do celular bloqueada ao finalizar cada corte.',
     tag: `cag-test-${Date.now()}`,
-    url: '/?mode=iphone',
+    url: '/?iphone=1',
     type: 'test',
   });
   if (result.total === 0) {
@@ -1158,11 +1705,50 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+function getLatestMtimeMs(targetPath: string): number {
+  let latest = 0;
+  try {
+    const stat = fs.statSync(targetPath);
+    if (stat.isFile()) return stat.mtimeMs;
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+        const full = path.join(targetPath, entry.name);
+        if (entry.isDirectory()) {
+          latest = Math.max(latest, getLatestMtimeMs(full));
+        } else if (entry.isFile()) {
+          latest = Math.max(latest, fs.statSync(full).mtimeMs);
+        }
+      }
+    }
+  } catch {
+    // ignore missing paths
+  }
+  return latest;
+}
+
+function isFreshDistBuildAvailable(distPath: string): boolean {
+  const distIndex = path.join(distPath, 'index.html');
+  if (!fs.existsSync(distIndex)) return false;
+  try {
+    const distMtime = fs.statSync(distIndex).mtimeMs;
+    const srcMtime = Math.max(
+      getLatestMtimeMs(path.resolve(__dirname, 'src')),
+      getLatestMtimeMs(path.resolve(__dirname, 'index.html'))
+    );
+    return distMtime >= srcMtime - 2000;
+  } catch {
+    return false;
+  }
+}
+
 async function startServer() {
   const httpServer = http.createServer(app);
+  const distPath = path.resolve(__dirname, 'dist');
+  const hmrDisabled = process.env.DISABLE_HMR === 'true';
+  const serveBuiltDist =
+    process.env.NODE_ENV === 'production' || (hmrDisabled && isFreshDistBuildAvailable(distPath));
 
-  if (process.env.NODE_ENV !== 'production') {
-    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+  if (!serveBuiltDist) {
     if (hmrDisabled) {
       app.get('/@vite/client', (_req, res) => {
         res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
@@ -1223,15 +1809,28 @@ export class ErrorOverlay extends HTMLElement {}
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        index: false,
+        setHeaders(res, filePath) {
+          if (filePath.includes(`${path.sep}assets${path.sep}`) && !filePath.includes('aistudio')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Cut And Grave server listening on http://0.0.0.0:${PORT}`);
+    console.log(
+      `Cut And Grave server listening on http://0.0.0.0:${PORT} (${serveBuiltDist ? 'bundled-dist' : 'vite-dev'})`
+    );
   });
 }
 

@@ -1,21 +1,28 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
+  Eye,
   FileUp,
   Lasso,
   Loader2,
+  Unlock,
   Wrench,
 } from 'lucide-react';
 import {
   AiAuditReport,
+  AiChangeProposal,
   CadPanel,
   CostAndTimeMetrics,
   MachineProfile,
   MaterialPreset,
   PreCutGateReport,
+  ProjectReferenceContext,
   ValidationIssue,
 } from '../types/cad';
 import { parseSvgToPanels } from '../engine/cadParsers';
@@ -25,6 +32,13 @@ import {
   SUPPORTED_IMPORT_ACCEPT,
   UniversalImportResult,
 } from '../engine/universalImporter';
+import {
+  buildAuditChangeProposals,
+  EMPTY_PROJECT_REFERENCE_CONTEXT,
+  hasReferenceContextData,
+} from '../engine/hybridImportAiEngine';
+import { ProjectReferenceBriefCard } from './ProjectReferenceBriefCard';
+import { AiProposalsPreviewList } from './AiProposalsPreviewList';
 
 interface ValidatorPanelProps {
   panels: CadPanel[];
@@ -36,6 +50,8 @@ interface ValidatorPanelProps {
   aiAudit: AiAuditReport | null;
   preCutGate?: PreCutGateReport;
   lastFixDetails?: string[];
+  referenceContext?: ProjectReferenceContext;
+  onChangeReferenceContext?: (next: ProjectReferenceContext) => void;
   onFocusIssue: (id: string) => void;
   onAutoFix: () => void;
   onImportPanels: (panels: CadPanel[], name: string, rawSvg?: string) => void;
@@ -44,7 +60,11 @@ interface ValidatorPanelProps {
   onOpenExternalImportModal?: () => void;
   onOpenLassoAtIssue?: (issue: ValidationIssue) => void;
   onRunAiAudit: () => Promise<void>;
-  onApplyAiParams: (kerf?: number, speed?: number, power?: number) => void;
+  onApplyAiParams: (kerf?: number, speed?: number, power?: number, passes?: number) => void;
+  onApplyAuditProposals?: (proposals: AiChangeProposal[]) => string[];
+  onFocusAiRisk?: (risk: AiAuditReport['mechanicalRisks'][number]) => void;
+  manualCutOverride?: boolean;
+  onToggleManualCutOverride?: (next: boolean) => void;
 }
 
 const SAMPLE_FLAWED_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="140mm" height="90mm" viewBox="0 0 140 90">
@@ -71,6 +91,8 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
   aiAudit,
   preCutGate,
   lastFixDetails = [],
+  referenceContext = EMPTY_PROJECT_REFERENCE_CONTEXT,
+  onChangeReferenceContext,
   onFocusIssue,
   onAutoFix,
   onImportPanels,
@@ -80,12 +102,21 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
   onOpenLassoAtIssue,
   onRunAiAudit,
   onApplyAiParams,
+  onApplyAuditProposals,
+  onFocusAiRisk,
+  manualCutOverride = false,
+  onToggleManualCutOverride,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
   const [importErr, setImportErr] = useState<string | null>(null);
   const [importInfo, setImportInfo] = useState<string | null>(null);
   const [auditing, setAuditing] = useState(false);
   const [auditErr, setAuditErr] = useState<string | null>(null);
+  const [appliedLog, setAppliedLog] = useState<string[]>([]);
+  const [briefExpanded, setBriefExpanded] = useState<boolean>(() =>
+    hasReferenceContextData(referenceContext)
+  );
+  const [auditProposals, setAuditProposals] = useState<AiChangeProposal[]>([]);
 
   const criticalCount = issues.filter((i) => i.severity === 'critical').length;
   const warningCount = issues.filter((i) => i.severity === 'warning').length;
@@ -93,6 +124,21 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
   const openVectorCount = issues.filter((i) => i.ruleCode === 'OPEN_PATH').length;
 
   const [importingFile, setImportingFile] = useState(false);
+
+  // Rebuild Before -> After proposals whenever AI Audit or fixable count updates
+  useEffect(() => {
+    if (!aiAudit) {
+      setAuditProposals([]);
+      setAppliedLog([]);
+      return;
+    }
+    const nextProposals = buildAuditChangeProposals(aiAudit, {
+      fixableIssueCount: fixableCount,
+      material,
+      referenceContext,
+    });
+    setAuditProposals(nextProposals);
+  }, [aiAudit, fixableCount, material, referenceContext]);
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -135,6 +181,7 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
   const triggerAudit = async () => {
     setAuditing(true);
     setAuditErr(null);
+    setAppliedLog([]);
     try {
       await onRunAiAudit();
     } catch (err) {
@@ -144,13 +191,60 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
     }
   };
 
+  const handleToggleAuditProposal = (id: string) => {
+    setAuditProposals((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, selected: !p.selected } : p))
+    );
+  };
+
+  const handleApplySelectedAuditProposals = () => {
+    setAuditErr(null);
+    try {
+      if (onApplyAuditProposals) {
+        const log = onApplyAuditProposals(auditProposals);
+        setAppliedLog(log);
+        return;
+      }
+      // Fallback if parent handler isn't provided
+      const selected = auditProposals.filter((p) => p.selected);
+      const log: string[] = [];
+      for (const prop of selected) {
+        if (prop.category === 'geometry_fix') {
+          onAutoFix();
+          log.push('Auto-correção geométrica aplicada.');
+        } else if (prop.category === 'cam_params' && prop.payload) {
+          onApplyAiParams(
+            prop.payload.kerfMm,
+            prop.payload.cutSpeedMmMin,
+            prop.payload.cutPowerPct,
+            prop.payload.cutPasses
+          );
+          log.push('Parâmetros de corte sugeridos aplicados.');
+        }
+      }
+      setAppliedLog(log);
+    } catch (err) {
+      setAuditErr(
+        err instanceof Error ? err.message : 'Erro ao aplicar as correções selecionadas.'
+      );
+    }
+  };
+
+  const contextSummaryParts: string[] = [];
+  if (referenceContext.referencePhotoDataUrl) contextSummaryParts.push('Foto anexada');
+  if (referenceContext.caliperThicknessMm) {
+    contextSummaryParts.push(`Paquímetro ${referenceContext.caliperThicknessMm.toFixed(2)} mm`);
+  }
+  if (referenceContext.description.trim()) contextSummaryParts.push('Descrição');
+  if (referenceContext.mechanicalNotes.trim()) contextSummaryParts.push('Notas mecânicas');
+
   return (
     <div className="flex flex-col h-full overflow-y-auto p-3.5 space-y-4 text-xs">
       <div className="space-y-1">
-        <h3 className="font-display font-semibold text-sm">Validador Mecânico & Importador Universal</h3>
+        <h3 className="font-display font-semibold text-sm">Validador Híbrido & Importador</h3>
         <p className="text-muted leading-relaxed">
-          Importe e remonte <strong>SVG, DXF, LightBurn (.lbrn2), xTool (.xcs), PDF/AI/EPS, 3MF/STL/OBJ, .LAC, G-Code e ZIP</strong>.
-          O sistema separa peças, detecta vetores abertos, <strong>vazados sem sustentação</strong> e kerf.
+          Motor matemático exato (11 regras CAD) + revisão visual IA com <strong>foto do projeto pronto</strong>,
+          espessura real no paquímetro e prévia de mudanças em 1 clique.
         </p>
       </div>
 
@@ -252,27 +346,57 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
 
       {/* 4-Pillar Quality Shield Matrix */}
       {preCutGate && (
-        <div className="grid grid-cols-2 gap-1.5">
-          {preCutGate.pillars.map((pillar) => (
-            <div
-              key={pillar.id}
-              className={`p-2 rounded-lg border text-[10.5px] leading-snug ${
-                pillar.status === 'fail'
-                  ? 'border-red-500/50 bg-red-500/10 text-red-200'
-                  : pillar.status === 'warning'
-                    ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
-                    : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-1.5">
+            {preCutGate.pillars.map((pillar) => (
+              <div
+                key={pillar.id}
+                className={`p-2 rounded-lg border text-[10.5px] leading-snug ${
+                  pillar.status === 'fail'
+                    ? 'border-red-500/50 bg-red-500/10 text-red-200'
+                    : pillar.status === 'warning'
+                      ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                      : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                }`}
+              >
+                <div className="font-semibold flex items-center justify-between gap-1">
+                  <span className="truncate">{pillar.label}</span>
+                  <span className="font-mono">
+                    {pillar.status === 'fail' ? '✕' : pillar.status === 'warning' ? '!' : '✓'}
+                  </span>
+                </div>
+                <div className="text-[10px] opacity-85 mt-0.5">{pillar.detail}</div>
+              </div>
+            ))}
+          </div>
+
+          {!preCutGate.canCut && onToggleManualCutOverride && (
+            <label
+              className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                manualCutOverride
+                  ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:border-amber-400/70'
               }`}
             >
-              <div className="font-semibold flex items-center justify-between gap-1">
-                <span className="truncate">{pillar.label}</span>
-                <span className="font-mono">
-                  {pillar.status === 'fail' ? '✕' : pillar.status === 'warning' ? '!' : '✓'}
-                </span>
+              <input
+                type="checkbox"
+                checked={manualCutOverride}
+                onChange={(e) => onToggleManualCutOverride(e.target.checked)}
+                className="mt-0.5 accent-amber-400"
+              />
+              <div className="space-y-0.5 text-[11px] leading-snug">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <Unlock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  Liberar corte manualmente mesmo sabendo dos erros
+                </div>
+                <div className="text-[10px] opacity-85">
+                  {manualCutOverride
+                    ? 'Corte liberado sob sua responsabilidade. A trava volta automaticamente ao trocar de chapa ou projeto.'
+                    : 'Ative esta opção se você já revisou os avisos e deseja iniciar o corte mesmo com erros detectados.'}
+                </div>
               </div>
-              <div className="text-[10px] opacity-85 mt-0.5">{pillar.detail}</div>
-            </div>
-          ))}
+            </label>
+          )}
         </div>
       )}
 
@@ -305,33 +429,39 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
                 }}
                 className={`w-full text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
                   active
-                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-                    : 'border-hairline surface-elevated hover:border-[var(--border-strong)]'
+                    ? 'border-fuchsia-500 bg-fuchsia-500/15 ring-1 ring-fuchsia-500/40'
+                    : 'border-hairline surface-elevated hover:border-fuchsia-400/60'
                 }`}
               >
                 <div className="flex items-start gap-2">
                   {issue.severity === 'critical' ? (
-                    <AlertCircle className="w-3.5 h-3.5 text-[var(--danger)] shrink-0 mt-0.5" />
+                    <AlertCircle className="w-3.5 h-3.5 text-fuchsia-400 shrink-0 mt-0.5" />
                   ) : (
                     <AlertTriangle className="w-3.5 h-3.5 text-[var(--warning)] shrink-0 mt-0.5" />
                   )}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-1.5">
                       <span className="font-medium text-[var(--text-primary)]">{issue.title}</span>
-                      {issue.ruleCode === 'OPEN_PATH' && onOpenLassoAtIssue && (
-                        <button
-                          type="button"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            onOpenLassoAtIssue(issue);
-                          }}
-                          className="px-1.5 py-0.5 rounded border border-amber-500/45 text-amber-300 hover:bg-amber-500/15 text-[10px] flex items-center gap-1 shrink-0"
-                          title="Ir para esta abertura e ativar a ferramenta Laço Unir"
-                        >
-                          <Lasso className="w-2.5 h-2.5" />
-                          Laço
-                        </button>
-                      )}
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className="text-fuchsia-300 text-[10px] font-medium flex items-center gap-0.5">
+                          <Eye className="w-2.5 h-2.5" />
+                          Ver no 2D
+                        </span>
+                        {issue.ruleCode === 'OPEN_PATH' && onOpenLassoAtIssue && (
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onOpenLassoAtIssue(issue);
+                            }}
+                            className="px-1.5 py-0.5 rounded border border-amber-500/45 text-amber-300 hover:bg-amber-500/15 text-[10px] flex items-center gap-1 shrink-0"
+                            title="Ir para esta abertura e ativar a ferramenta Laço Unir"
+                          >
+                            <Lasso className="w-2.5 h-2.5" />
+                            Laço
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div className="text-[11px] text-muted mt-0.5 leading-snug">{issue.message}</div>
                     {issue.suggestedFix && (
@@ -347,7 +477,7 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
         )}
       </div>
 
-      {/* Cost & Time Workshop Estimator (CNC Craft + GRBL) */}
+      {/* Cost & Time Workshop Estimator */}
       <div className="p-3 rounded-lg border border-hairline surface-elevated space-y-1.5">
         <div className="font-medium text-[11px] text-muted">Estimativa Realista de Corte & Custo</div>
         <div className="grid grid-cols-2 gap-y-1 font-mono tabular-nums text-[11px]">
@@ -370,8 +500,46 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
         </div>
       </div>
 
-      {/* AI Mechanical Engineering Audit */}
+      {/* Hybrid AI Mechanical Engineering Audit + Reference Photo Context */}
       <div className="pt-2 border-t border-hairline space-y-2.5">
+        {onChangeReferenceContext && (
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => setBriefExpanded((prev) => !prev)}
+              className="w-full px-3 py-2 rounded-lg border border-hairline surface-elevated flex items-center justify-between gap-2 text-left hover:border-[var(--accent)]/60 transition-colors"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Camera className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11.5px] font-medium text-[var(--text-primary)] truncate">
+                    Foto & Ficha do Projeto Pronto
+                  </div>
+                  <div className="text-[10px] text-muted truncate font-mono tabular-nums">
+                    {contextSummaryParts.length > 0
+                      ? contextSummaryParts.join(' · ')
+                      : 'Anexe foto, paquímetro e finalidade para auditoria IA'}
+                  </div>
+                </div>
+              </div>
+              {briefExpanded ? (
+                <ChevronUp className="w-3.5 h-3.5 text-muted shrink-0" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-muted shrink-0" />
+              )}
+            </button>
+
+            {briefExpanded && (
+              <ProjectReferenceBriefCard
+                value={referenceContext}
+                onChange={onChangeReferenceContext}
+                currentMaterialThicknessMm={material.thicknessMm}
+                compact
+              />
+            )}
+          </div>
+        )}
+
         <button
           type="button"
           disabled={auditing}
@@ -379,70 +547,160 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
           className="w-full py-2 px-3 rounded-md border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] font-medium flex items-center justify-center gap-1.5 disabled:opacity-50"
         >
           {auditing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cpu className="w-3.5 h-3.5" />}
-          {auditing ? 'Analisando mecânica com IA...' : 'Executar Auditoria Mecânica IA'}
+          {auditing
+            ? 'Auditando geometria + foto com IA...'
+            : referenceContext.referencePhotoDataUrl
+              ? 'Executar Auditoria Híbrida IA (2D + Foto)'
+              : 'Executar Auditoria Mecânica IA'}
         </button>
 
         {auditErr && (
-          <div className="p-2.5 rounded-md border border-[var(--danger)] text-[var(--danger)]">{auditErr}</div>
+          <div className="p-2.5 rounded-lg border border-rose-500/50 bg-rose-500/12 text-rose-200 space-y-2">
+            <div className="leading-snug">{auditErr}</div>
+            <button
+              type="button"
+              disabled={auditing}
+              onClick={triggerAudit}
+              className="px-2.5 py-1 rounded border border-rose-400/50 text-rose-100 hover:bg-rose-500/20 text-[11px] font-medium"
+            >
+              Tentar novamente
+            </button>
+          </div>
         )}
 
         {aiAudit && (
-          <div className="p-3 rounded-lg border border-hairline surface-elevated space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="font-display font-semibold">Parecer de Engenharia IA</span>
-              <span
-                className={`font-mono text-[11px] font-semibold ${
-                  aiAudit.verdict === 'approved'
-                    ? 'text-[var(--success)]'
+          <div className="space-y-2.5">
+            <div className="p-3 rounded-lg border border-hairline surface-elevated space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-display font-semibold">Parecer de Engenharia IA</span>
+                <span
+                  className={`font-mono text-[11px] font-semibold ${
+                    aiAudit.verdict === 'approved'
+                      ? 'text-[var(--success)]'
+                      : aiAudit.verdict === 'caution'
+                        ? 'text-[var(--warning)]'
+                        : 'text-[var(--danger)]'
+                  }`}
+                >
+                  {aiAudit.verdict === 'approved'
+                    ? 'APROVADO'
                     : aiAudit.verdict === 'caution'
-                    ? 'text-[var(--warning)]'
-                    : 'text-[var(--danger)]'
-                }`}
-              >
-                {aiAudit.verdict === 'approved'
-                  ? 'APROVADO'
-                  : aiAudit.verdict === 'caution'
-                  ? 'ATENÇÃO'
-                  : 'BLOQUEADO'}
-              </span>
-            </div>
-
-            <p className="text-muted leading-relaxed">{aiAudit.summary}</p>
-            <div className="pt-1.5 border-t border-hairline">
-              <div className="text-[11px] font-medium mb-0.5">Análise de Encaixes & Kerf ({material.name})</div>
-              <p className="text-[11px] text-muted leading-relaxed">{aiAudit.fitAnalysis}</p>
-            </div>
-
-            {aiAudit.mechanicalRisks.length > 0 && (
-              <div className="space-y-1.5 pt-1.5 border-t border-hairline">
-                <div className="text-[11px] font-medium">Riscos Apontados</div>
-                {aiAudit.mechanicalRisks.map((r, idx) => (
-                  <div key={idx} className="text-[11px] text-muted">
-                    <span className="font-medium text-[var(--text-primary)]">{r.title}:</span> {r.detail}{' '}
-                    <span className="text-[var(--accent)]">Solução: {r.fix}</span>
-                  </div>
-                ))}
+                      ? 'ATENÇÃO'
+                      : 'BLOQUEADO'}
+                </span>
               </div>
-            )}
 
-            {(aiAudit.suggestedKerfMm || aiAudit.suggestedCutSpeedMmMin || aiAudit.suggestedCutPowerPct) && (
-              <button
-                type="button"
-                onClick={() =>
-                  onApplyAiParams(
-                    aiAudit.suggestedKerfMm,
-                    aiAudit.suggestedCutSpeedMmMin,
-                    aiAudit.suggestedCutPowerPct
-                  )
-                }
-                className="w-full py-1.5 px-2.5 rounded btn-accent font-medium text-[11px]"
-              >
-                Aplicar Calibração Sugerida (
-                {aiAudit.suggestedKerfMm ? `Kerf ${aiAudit.suggestedKerfMm}mm` : ''}{' '}
-                {aiAudit.suggestedCutSpeedMmMin ? `· ${aiAudit.suggestedCutSpeedMmMin}mm/min` : ''}{' '}
-                {aiAudit.suggestedCutPowerPct ? `· ${aiAudit.suggestedCutPowerPct}%` : ''})
-              </button>
-            )}
+              <p className="text-muted leading-relaxed">{aiAudit.summary}</p>
+
+              <div className="pt-1.5 border-t border-hairline">
+                <div className="text-[11px] font-medium mb-0.5">
+                  Análise de Encaixes & Kerf ({material.name})
+                </div>
+                <p className="text-[11px] text-muted leading-relaxed">{aiAudit.fitAnalysis}</p>
+              </div>
+
+              {aiAudit.photoAlignmentSummary && (
+                <div className="pt-1.5 border-t border-hairline space-y-1.5">
+                  <div className="text-[11px] font-medium">Conferência com Foto & Finalidade</div>
+                  <p className="text-[11px] text-muted leading-relaxed">
+                    {aiAudit.photoAlignmentSummary}
+                  </p>
+                  {aiAudit.missingOrMismatchAlerts && aiAudit.missingOrMismatchAlerts.length > 0 && (
+                    <div className="space-y-1">
+                      {aiAudit.missingOrMismatchAlerts.map((alert, i) => (
+                        <button
+                          key={i}
+                          type="button"
+                          onClick={() => {
+                            if (alert.panelLabel && onFocusAiRisk) {
+                              onFocusAiRisk({
+                                title: alert.title,
+                                severity: alert.status === 'ok' ? 'info' : 'warning',
+                                detail: alert.detail,
+                                fix: '',
+                                panelLabel: alert.panelLabel,
+                              });
+                            }
+                          }}
+                          className="w-full text-left flex items-start gap-1.5 text-[11px] py-1 hover:text-[var(--text-primary)]"
+                        >
+                          <span
+                            className={`font-mono font-semibold shrink-0 ${
+                              alert.status === 'ok'
+                                ? 'text-emerald-400'
+                                : alert.status === 'missing_part' || alert.status === 'fit_mismatch'
+                                  ? 'text-rose-400'
+                                  : 'text-amber-300'
+                            }`}
+                          >
+                            {alert.status === 'ok' ? '✓' : alert.status === 'missing_part' ? '✕' : '!'}
+                          </span>
+                          <span className="min-w-0 text-muted">
+                            <strong className="text-[var(--text-primary)]">{alert.title}</strong>
+                            {alert.panelLabel ? (
+                              <span className="ml-1 font-mono text-[10px] text-fuchsia-300">
+                                [{alert.panelLabel}]
+                              </span>
+                            ) : null}
+                            {' — '}
+                            {alert.detail}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {aiAudit.cutOrderNotes && (
+                <div className="pt-1.5 border-t border-hairline text-[11px] text-muted">
+                  <strong className="text-[var(--text-primary)]">Ordem de corte:</strong>{' '}
+                  {aiAudit.cutOrderNotes}
+                </div>
+              )}
+
+              {aiAudit.mechanicalRisks.length > 0 && (
+                <div className="space-y-1.5 pt-1.5 border-t border-hairline">
+                  <div className="text-[11px] font-medium">
+                    Riscos Apontados (clique para marcar no 2D)
+                  </div>
+                  {aiAudit.mechanicalRisks.map((r, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => onFocusAiRisk?.(r)}
+                      className="w-full text-left p-2 rounded-md border border-hairline bg-black/15 hover:border-fuchsia-400/70 hover:bg-fuchsia-500/10 transition-colors space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="font-medium text-[var(--text-primary)] text-[11px]">
+                          {r.title}
+                          {r.panelLabel ? (
+                            <span className="ml-1.5 font-mono text-[10px] text-fuchsia-300">[{r.panelLabel}]</span>
+                          ) : null}
+                        </span>
+                        <span className="text-fuchsia-300 text-[10px] font-medium flex items-center gap-0.5 shrink-0">
+                          <Eye className="w-2.5 h-2.5" />
+                          Ver no 2D
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-muted leading-snug">{r.detail}</div>
+                      <div className="text-[10.5px] text-[var(--accent)] leading-snug">
+                        <strong>Solução:</strong> {r.fix}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 1-Click Before -> After Audit Proposals */}
+            <AiProposalsPreviewList
+              proposals={auditProposals}
+              onToggleProposal={handleToggleAuditProposal}
+              onApplySelected={handleApplySelectedAuditProposals}
+              appliedLog={appliedLog}
+              applyButtonLabel={`Aplicar Selecionadas em 1 Clique (${auditProposals.filter((p) => p.selected).length})`}
+            />
           </div>
         )}
       </div>

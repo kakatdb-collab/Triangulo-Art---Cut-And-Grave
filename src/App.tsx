@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   Bell,
@@ -51,7 +51,9 @@ import {
   CameraOverlayConfig,
   CatalogCategory,
   ConsoleLogEntry,
+  CutErrorLogEntry,
   CutLayerConfig,
+  CutStopMarker,
   DecorativeTraySpec,
   DetectedHardwareInfo,
   DrawToolMode,
@@ -73,8 +75,10 @@ import {
   ParametricModelSpec,
   PatternOverlayConfig,
   Point2D,
+  AiChangeProposal,
   PostProcessorId,
   ProjectInfoMetadata,
+  ProjectReferenceContext,
   RemoteCameraCommand,
   RemoteControlCommand,
   RemoteCutJob,
@@ -132,19 +136,23 @@ import {
 } from './engine/validator';
 import { buildEditableProjectJson, exportToSvg, generateGCodeProgram } from './engine/exporters';
 import {
+  adjustSlotsForCaliperThickness,
+  applySelectedImportProposals,
+  EMPTY_PROJECT_REFERENCE_CONTEXT,
+  parseDataUrl,
+} from './engine/hybridImportAiEngine';
+import {
   applyRecommendationToLayers,
   computeLaserRecommendation,
   LaserJobContext,
 } from './engine/laserAdvisor';
 import { parseDxfToPanels, parseSvgToPanels } from './engine/cadParsers';
-import { LacImportResult } from './engine/lacParser';
+import type { LacImportResult } from './engine/lacParser';
 import { autoReassemblePanels3D, ReassemblyMode } from './engine/projectReassembler';
-import {
-  importExternalProjectBuffer,
-  importExternalProjectFile,
-  SUPPORTED_IMPORT_ACCEPT,
-  UniversalImportResult,
-} from './engine/universalImporter';
+import type { UniversalImportResult } from './engine/universalImporter';
+
+const SUPPORTED_IMPORT_ACCEPT =
+  '.svg,.dxf,.lbrn,.lbrn2,.xcs,.lac,.rlc,.ai,.eps,.cdr,.pdf,.png,.jpg,.jpeg,.webp,.bmp,.json,.nc,.gcode,.gc';
 import { weldOpenVectorsInLasso } from './engine/vectorRepair';
 import {
   alignPanels,
@@ -246,50 +254,124 @@ import {
 } from './lib/firebase';
 import { getInstanceId, getInstanceLabel, setInstanceLabel } from './lib/instanceIdentity';
 import { DriveAuthExpiredError, uploadReviewedProjectToDrive } from './lib/googleDrive';
-import { BatchReviewedItemReport } from './components/GoogleDriveLibraryTab';
+import {
+  isStationCurrentlyCutting,
+  isStationPcOnline,
+  mergeStationsWithLiveFeeds,
+  resolveInitialMobileMode,
+} from './lib/remoteStationMerge';
+import type { BatchReviewedItemReport } from './components/GoogleDriveLibraryTab';
 import { Canvas2DHandle, Canvas2DViewport } from './components/Canvas2DViewport';
 import { Viewport3D, Viewport3DHandle } from './components/Viewport3D';
-import { GCodeSimHandle, GCodeSimulatorViewport } from './components/GCodeSimulatorViewport';
+import type { GCodeSimHandle } from './components/GCodeSimulatorViewport';
 import { ActiveGeneratorKind, BoxGeneratorPanel } from './components/BoxGeneratorPanel';
-import { DesignStudioPanel } from './components/DesignStudioPanel';
-import { PatternPickerModal } from './components/PatternPickerModal';
-import { VectorizerPanel } from './components/VectorizerPanel';
-import { ValidatorPanel } from './components/ValidatorPanel';
-import { CopilotPanel } from './components/CopilotPanel';
-import { MachineControlPanel } from './components/MachineControlPanel';
-import { CameraMonitorPanel } from './components/CameraMonitorPanel';
-import { WebcamStudioViewport } from './components/WebcamStudioViewport';
-import { RemoteMonitorStandaloneView } from './components/RemoteMonitorStandaloneView';
-import { FloatingMonitorPip } from './components/FloatingMonitorPip';
-import { AccountAuthModal } from './components/AccountAuthModal';
-import { AdminDashboardView } from './components/AdminDashboardView';
-import { LoginGateScreen } from './components/LoginGateScreen';
 import { CutsLayersBar } from './components/CutsLayersBar';
-import { ExportModal } from './components/ExportModal';
-import { QuoteModal } from './components/QuoteModal';
-import { FirstCutSetupModal } from './components/FirstCutSetupModal';
-import { LibraryModal } from './components/LibraryModal';
-import { ShortcutsModal } from './components/ShortcutsModal';
 import { LeftToolRail } from './components/LeftToolRail';
 import { ContextualTransformBar } from './components/ContextualTransformBar';
 import { ObjectsBooleansPanel } from './components/ObjectsBooleansPanel';
-import { CodeGeneratorModal } from './components/CodeGeneratorModal';
-import { MaterialCalibrationModal } from './components/MaterialCalibrationModal';
-import { ProjectInfoModal } from './components/ProjectInfoModal';
-import {
-  ExternalImportCommitPayload,
-  ExternalImportModal,
-} from './components/ExternalImportModal';
-import { IphonePairModal } from './components/IphonePairModal';
-import { IphoneCompanionView } from './components/IphoneCompanionView';
-import { RemoteStationConnectModal } from './components/RemoteStationConnectModal';
-import { UnsavedProjectPromptModal } from './components/UnsavedProjectPromptModal';
-import { AutosaveRecoveryModal } from './components/AutosaveRecoveryModal';
+import type { ExternalImportCommitPayload } from './components/ExternalImportModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { FloatingModuleWindow } from './components/FloatingModuleWindow';
-import { DetachedModuleScreen } from './components/DetachedModuleScreen';
+
+const GCodeSimulatorViewport = lazy(() =>
+  import('./components/GCodeSimulatorViewport').then((m) => ({ default: m.GCodeSimulatorViewport }))
+);
+const DesignStudioPanel = lazy(() =>
+  import('./components/DesignStudioPanel').then((m) => ({ default: m.DesignStudioPanel }))
+);
+const PatternPickerModal = lazy(() =>
+  import('./components/PatternPickerModal').then((m) => ({ default: m.PatternPickerModal }))
+);
+const VectorizerPanel = lazy(() =>
+  import('./components/VectorizerPanel').then((m) => ({ default: m.VectorizerPanel }))
+);
+const ValidatorPanel = lazy(() =>
+  import('./components/ValidatorPanel').then((m) => ({ default: m.ValidatorPanel }))
+);
+const CopilotPanel = lazy(() =>
+  import('./components/CopilotPanel').then((m) => ({ default: m.CopilotPanel }))
+);
+const MachineControlPanel = lazy(() =>
+  import('./components/MachineControlPanel').then((m) => ({ default: m.MachineControlPanel }))
+);
+const CameraMonitorPanel = lazy(() =>
+  import('./components/CameraMonitorPanel').then((m) => ({ default: m.CameraMonitorPanel }))
+);
+const WebcamStudioViewport = lazy(() =>
+  import('./components/WebcamStudioViewport').then((m) => ({ default: m.WebcamStudioViewport }))
+);
+const RemoteMonitorStandaloneView = lazy(() =>
+  import('./components/RemoteMonitorStandaloneView').then((m) => ({
+    default: m.RemoteMonitorStandaloneView,
+  }))
+);
+const FloatingMonitorPip = lazy(() =>
+  import('./components/FloatingMonitorPip').then((m) => ({ default: m.FloatingMonitorPip }))
+);
+const AccountAuthModal = lazy(() =>
+  import('./components/AccountAuthModal').then((m) => ({ default: m.AccountAuthModal }))
+);
+const AdminDashboardView = lazy(() =>
+  import('./components/AdminDashboardView').then((m) => ({ default: m.AdminDashboardView }))
+);
+const LoginGateScreen = lazy(() =>
+  import('./components/LoginGateScreen').then((m) => ({ default: m.LoginGateScreen }))
+);
+const ExportModal = lazy(() =>
+  import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
+);
+const QuoteModal = lazy(() =>
+  import('./components/QuoteModal').then((m) => ({ default: m.QuoteModal }))
+);
+const FirstCutSetupModal = lazy(() =>
+  import('./components/FirstCutSetupModal').then((m) => ({ default: m.FirstCutSetupModal }))
+);
+const LibraryModal = lazy(() =>
+  import('./components/LibraryModal').then((m) => ({ default: m.LibraryModal }))
+);
+const ShortcutsModal = lazy(() =>
+  import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal }))
+);
+const CodeGeneratorModal = lazy(() =>
+  import('./components/CodeGeneratorModal').then((m) => ({ default: m.CodeGeneratorModal }))
+);
+const MaterialCalibrationModal = lazy(() =>
+  import('./components/MaterialCalibrationModal').then((m) => ({
+    default: m.MaterialCalibrationModal,
+  }))
+);
+const ProjectInfoModal = lazy(() =>
+  import('./components/ProjectInfoModal').then((m) => ({ default: m.ProjectInfoModal }))
+);
+const ExternalImportModal = lazy(() =>
+  import('./components/ExternalImportModal').then((m) => ({ default: m.ExternalImportModal }))
+);
+const IphonePairModal = lazy(() =>
+  import('./components/IphonePairModal').then((m) => ({ default: m.IphonePairModal }))
+);
+const IphoneCompanionView = lazy(() =>
+  import('./components/IphoneCompanionView').then((m) => ({ default: m.IphoneCompanionView }))
+);
+const RemoteStationConnectModal = lazy(() =>
+  import('./components/RemoteStationConnectModal').then((m) => ({
+    default: m.RemoteStationConnectModal,
+  }))
+);
+const UnsavedProjectPromptModal = lazy(() =>
+  import('./components/UnsavedProjectPromptModal').then((m) => ({
+    default: m.UnsavedProjectPromptModal,
+  }))
+);
+const AutosaveRecoveryModal = lazy(() =>
+  import('./components/AutosaveRecoveryModal').then((m) => ({ default: m.AutosaveRecoveryModal }))
+);
+const FloatingModuleWindow = lazy(() =>
+  import('./components/FloatingModuleWindow').then((m) => ({ default: m.FloatingModuleWindow }))
+);
+const DetachedModuleScreen = lazy(() =>
+  import('./components/DetachedModuleScreen').then((m) => ({ default: m.DetachedModuleScreen }))
+);
 import {
   buildDetachedModuleUrl,
   DETACHABLE_MODULES,
@@ -318,6 +400,16 @@ import {
   materializeClipboardPaste,
   multiplyPanelsForBatch,
 } from './engine/batchClipboardEngine';
+import {
+  appendCutErrorLog,
+  buildResumeGCodeProgram,
+  clearCutErrorLogs,
+  deleteCutErrorLog,
+  findSheetPointForGCodeLine,
+  formatCutErrorLogsAsText,
+  loadCutErrorLogs,
+  markCutErrorLogResumed,
+} from './engine/cutRecoveryEngine';
 
 const MACHINE_SETUP_STORAGE_KEY = 'cutandgrave_machine_setup_confirmed_v1';
 const HOST_STATION_STORAGE_KEY = 'cutandgrave_host_station_enabled_v1';
@@ -478,7 +570,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   // Validation, Unified Undo/Redo History & AI Audit
   const [focusedIssueId, setFocusedIssueId] = useState<string | null>(null);
+  const [focusedErrorPanelId, setFocusedErrorPanelId] = useState<string | null>(null);
+  const [focusedCutStopMarker, setFocusedCutStopMarker] = useState<CutStopMarker | null>(null);
+  const [manualCutOverride, setManualCutOverride] = useState<boolean>(false);
+  const [cutErrorLogs, setCutErrorLogs] = useState<CutErrorLogEntry[]>(() => loadCutErrorLogs());
+  const lastRecordedStopKeyRef = useRef<string>('');
   const [aiAudit, setAiAudit] = useState<AiAuditReport | null>(null);
+  const [projectReferenceContext, setProjectReferenceContext] = useState<ProjectReferenceContext>(
+    EMPTY_PROJECT_REFERENCE_CONTEXT
+  );
   const [undoStack, setUndoStack] = useState<WorkspaceSnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<WorkspaceSnapshot[]>([]);
   const [lastFixDetails, setLastFixDetails] = useState<string[]>([]);
@@ -590,12 +690,14 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [iphoneModalOpen, setIphoneModalOpen] = useState(false);
   const [hostStationEnabled, setHostStationEnabled] = useState<boolean>(() => {
     try {
-      return localStorage.getItem(HOST_STATION_STORAGE_KEY) === 'true';
+      // Default to ON so any logged-in PC connected to a laser is immediately reachable remotely
+      return localStorage.getItem(HOST_STATION_STORAGE_KEY) !== 'false';
     } catch {
-      return false;
+      return true;
     }
   });
   const [remoteStations, setRemoteStations] = useState<RemoteCutStation[]>([]);
+  const [allRelayLiveFeeds, setAllRelayLiveFeeds] = useState<RemoteLiveFeedDoc[]>([]);
   const [remoteJobs, setRemoteJobs] = useState<RemoteCutJob[]>([]);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [activeRemoteStationId, setActiveRemoteStationId] = useState<string | null>(null);
@@ -660,6 +762,12 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const notifiedCompletionIdsRef = useRef<Set<string>>(new Set());
   const prevRemoteJobStatusesRef = useRef<Record<string, string>>({});
 
+  // Unified list of ALL computers/stations signed into the same account (Firestore + Express Live Relay)
+  const mergedRemoteStations = useMemo(
+    () => mergeStationsWithLiveFeeds(remoteStations, allRelayLiveFeeds),
+    [remoteStations, allRelayLiveFeeds]
+  );
+
   // Strict remote control mode: while connected to another PC's station, 100% of machine commands
   // route to that remote Host PC. Exiting the remote station instantly restores local control.
   const isControllingRemote = Boolean(
@@ -668,9 +776,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const activeRemoteStation = useMemo(
     () =>
       isControllingRemote
-        ? remoteStations.find((s) => s.id === activeRemoteStationId) ?? null
+        ? mergedRemoteStations.find((s) => s.id === activeRemoteStationId) ?? null
         : null,
-    [isControllingRemote, remoteStations, activeRemoteStationId]
+    [isControllingRemote, mergedRemoteStations, activeRemoteStationId]
   );
 
   // Camera ALWAYS binds to the station physically connected to the laser machine!
@@ -679,7 +787,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (activeRemoteStation) return activeRemoteStation;
     if (!machineState.connected) {
       const now = Date.now();
-      const connectedOthers = remoteStations
+      const connectedOthers = mergedRemoteStations
         .filter((s) => s.id !== instanceId && s.connected)
         .sort((a, b) => {
           const aRun = a.machineStatus === 'Run' || a.machineStatus === 'Hold';
@@ -696,7 +804,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       return fresh ?? connectedOthers[0] ?? null;
     }
     return null;
-  }, [activeRemoteStation, machineState.connected, remoteStations, instanceId]);
+  }, [activeRemoteStation, machineState.connected, mergedRemoteStations, instanceId]);
 
   const subscribedLiveFeedStationId = isControllingRemote
     ? activeRemoteStationId
@@ -1028,7 +1136,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               title: `Lote ${nextCompleted}/${activeBatch.totalCopies} · Troque a Chapa`,
               body: bodyMsg,
               tag: eventId,
-              url: '/?mode=iphone',
+              url: '/?iphone=1',
               type: 'completed',
             });
             notify(bodyMsg);
@@ -1044,7 +1152,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               title: 'Lote Concluído · Cut And Grave',
               body: bodyMsg,
               tag: eventId,
-              url: '/?mode=iphone',
+              url: '/?iphone=1',
               type: 'completed',
             });
             notify(bodyMsg);
@@ -1059,7 +1167,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             title: 'Corte Finalizado · Cut And Grave',
             body: `"${doneProject}" (Chapa ${doneSheetIdx + 1}) concluído com segurança em ${doneMachine}!`,
             tag: eventId,
-            url: '/?mode=iphone',
+            url: '/?iphone=1',
             type: 'completed',
           });
           notify(`Corte finalizado com segurança! (Chapa ${doneSheetIdx + 1})`);
@@ -1086,17 +1194,34 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           title: 'Alarme na Máquina Laser',
           body: `Alarme GRBL detectado durante "${doneProject}" (Chapa ${doneSheetIdx + 1}). Verifique a máquina.`,
           tag: eventId,
-          url: '/?mode=iphone',
+          url: '/?iphone=1',
           type: 'alarm',
         });
         if (batchCutStateRef.current) {
           setBatchCutState((prev) => (prev ? { ...prev, awaitingNextCopy: true } : null));
         }
+        recordCutInterruptionLog(
+          grblController.getLastJobStopInfo()?.reason ||
+            `Alarme GRBL detectado durante "${doneProject}" (Chapa ${doneSheetIdx + 1}).`,
+          'alarm'
+        );
         setActiveCutSession(null);
         window.setTimeout(() => {
           void pushHostLiveFeedRef.current({ forceGcode: true, forceFirestore: true });
         }, 120);
       } else {
+        const stopInfo = grblController.getLastJobStopInfo();
+        const incomplete =
+          machineState.jobLineTotal > 0 && machineState.jobLineCurrent < machineState.jobLineTotal;
+        if (stopInfo || incomplete) {
+          recordCutInterruptionLog(
+            stopInfo?.reason ||
+              (!machineState.connected
+                ? 'Conexão com a máquina perdida durante o corte.'
+                : 'Corte interrompido antes da conclusão.'),
+            stopInfo?.severity ?? (!machineState.connected ? 'disconnected' : 'error')
+          );
+        }
         setActiveCutSession(null);
       }
     } else if (prevMachineStatusRef.current !== 'Alarm' && machineState.status === 'Alarm') {
@@ -1236,10 +1361,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     };
   }, [user]);
 
-  // Host Station Presence & Heartbeat Publisher (Firestore remoteStations/{instanceId})
+  // Account Presence & Heartbeat Publisher (Firestore remoteStations/{instanceId})
+  // Publishes EVERY logged-in desktop PC so other computers and the mobile app always see all machines in the account.
   useEffect(() => {
     if (!user) return;
-    if (!hostStationEnabled && !machineState.connected) return;
 
     const publishStation = () => {
       const pct =
@@ -1247,18 +1372,26 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           ? Math.min(100, Math.round((machineState.jobLineCurrent / machineState.jobLineTotal) * 100))
           : 0;
       const activeJob = activeRemoteJobRef.current;
+      const isActiveCut = Boolean(machineState.jobRunning || machineState.jobPaused);
+      const effectiveStatus: GrblMachineState['status'] = machineState.jobRunning
+        ? 'Run'
+        : machineState.jobPaused
+          ? 'Hold'
+          : machineState.connected
+            ? machineState.status
+            : 'Idle';
       void upsertRemoteStation({
         stationId: instanceId,
         stationName: instanceLabel,
         machineName: machine.name,
-        portLabel: machineState.portLabel,
+        portLabel: machineState.connected ? machineState.portLabel : 'Sem Laser USB',
         laserPowerWatts: machine.laserPowerWatts,
         connected: machineState.connected,
         acceptingRemoteJobs: hostStationEnabled && machineState.connected,
-        machineStatus: machineState.status,
+        machineStatus: effectiveStatus,
         activeJobId: activeJob?.id ?? null,
-        activeProjectName: activeJob?.projectName ?? (machineState.jobRunning ? projectName : null),
-        progressPct: machineState.jobRunning ? pct : 0,
+        activeProjectName: activeJob?.projectName ?? (projectName || null),
+        progressPct: isActiveCut ? pct : 0,
         bedWidthMm: machine.bedWidthMm,
         bedHeightMm: machine.bedHeightMm,
         sMax: machine.sMax,
@@ -1266,7 +1399,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         materialName: material.name,
         thicknessMm: material.thicknessMm,
         kerfMm: material.kerfMm,
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn('[RemoteStation] Falha ao registrar presença da estação:', err);
+      });
     };
 
     publishStation();
@@ -2404,13 +2539,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     notify('Transmissão remota encerrada.');
   };
 
-  // Broadcast live push loop (~1.1 FPS) when broadcasting is active
+  // Broadcast live push loop (~0.5 FPS, rate-limit safe) when broadcasting is active
   useEffect(() => {
     if (!broadcastInfo) return;
     let active = true;
+    let inFlight = false;
+    let cooldownUntil = 0;
 
     const pushFrameAndTelemetry = async () => {
-      if (!active) return;
+      if (!active || inFlight || Date.now() < cooldownUntil) return;
+      inFlight = true;
       const latest = latestTelemetryRef.current;
       const ms = latest.machineState;
       const progressPct =
@@ -2439,7 +2577,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             },
           }),
         });
-        if (resp.ok) {
+        if (resp.status === 429) {
+          cooldownUntil = Date.now() + 30_000;
+        } else if (resp.ok) {
           const data = await resp.json();
           if (active && typeof data.viewers === 'number') {
             setBroadcastViewers(data.viewers);
@@ -2447,6 +2587,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         }
       } catch {
         // retry on next tick
+      } finally {
+        inFlight = false;
       }
 
       // Sync lightweight Firestore metadata ONLY when status/project/sheet changes
@@ -2474,7 +2616,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     void pushFrameAndTelemetry();
     const timer = window.setInterval(() => {
       void pushFrameAndTelemetry();
-    }, 950);
+    }, 2000);
 
     return () => {
       active = false;
@@ -2601,11 +2743,158 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     [validationIssues, gcodeProgram, activeSheetIndex, material, machine]
   );
 
+  // Reset manual safety override whenever switching project or sheet so old overrides never leak
+  useEffect(() => {
+    setManualCutOverride(false);
+  }, [projectId, activeSheetIndex]);
+
+  const recordCutInterruptionLog = (
+    reason: string,
+    severity: CutErrorLogEntry['severity'],
+    explicitStop?: ReturnType<typeof grblController.getLastJobStopInfo>
+  ) => {
+    const snap = activeCutSessionRef.current;
+    const stop = explicitStop ?? grblController.getLastJobStopInfo();
+    const lines = snap?.program?.lines ?? gcodeProgram.lines;
+    const totalLines = lines.length;
+    const stoppedLineIdx = Math.max(
+      0,
+      Math.min(
+        Math.max(0, totalLines - 1),
+        stop?.sourceLineIndex ??
+          (machineState.activeLineIndex >= 0 ? machineState.activeLineIndex : machineState.jobLineCurrent)
+      )
+    );
+    const dedupKey = `${snap?.startedAtMs ?? 0}:${stoppedLineIdx}:${severity}`;
+    if (lastRecordedStopKeyRef.current === dedupKey) return;
+    lastRecordedStopKeyRef.current = dedupKey;
+
+    const stoppedExecIdx = stop?.execLineIndex ?? machineState.jobLineCurrent;
+    const totalExec = Math.max(1, stop?.totalExecLines || machineState.jobLineTotal || totalLines);
+    const progressPct = Math.max(0, Math.min(99, Math.round((stoppedExecIdx / totalExec) * 100)));
+    const sheetIdx = snap?.sheetIndex ?? activeSheetIndex;
+    const stoppedLineText = stop?.lineText || lines[stoppedLineIdx] || '';
+    const sheetPos =
+      lines.length > 0
+        ? findSheetPointForGCodeLine(lines, stoppedLineIdx, sheetConfig.heightMm)
+        : stop?.wposMm ?? { x: machineState.wpos.x, y: machineState.wpos.y };
+
+    setCutErrorLogs((prev) =>
+      appendCutErrorLog(prev, {
+        projectName: snap?.projectName || projectName || 'Projeto Laser',
+        sheetIndex: sheetIdx,
+        machineName: snap?.machineName || machine.name,
+        materialName: snap?.materialName || material.name,
+        severity,
+        reason,
+        stoppedLineIndex: stoppedLineIdx,
+        stoppedExecIndex: stoppedExecIdx,
+        totalLines,
+        progressPct,
+        stoppedLineText,
+        stoppedPosMm: sheetPos,
+        gcodeLines: lines.length > 0 ? [...lines] : undefined,
+      })
+    );
+
+    void logUserActivity({
+      category: 'machine',
+      action: 'machine.cut_interrupted',
+      summary: `Corte interrompido na linha L${stoppedLineIdx + 1}/${totalLines} (${progressPct}%): ${reason}`,
+      instanceId,
+    });
+  };
+
   const focusValidationIssueOnCanvas = (id: string) => {
+    setFocusedCutStopMarker(null);
     setFocusedIssueId(id);
     const found = validationIssues.find((i) => i.id === id);
+    setFocusedErrorPanelId(found?.panelId ?? null);
     if (found?.sheetIndex !== undefined) setActiveSheetIndex(found.sheetIndex);
-    if (viewportMode === '3d' || viewportMode === 'gcode') setViewportMode('2d');
+    if (viewportMode === '3d' || viewportMode === 'gcode' || viewportMode === 'webcam') {
+      setViewportMode('2d');
+    }
+    if (found?.locationMm) {
+      const targetPt = found.locationMm;
+      window.setTimeout(() => {
+        canvas2DRef.current?.focusPoint(targetPt);
+      }, 60);
+    }
+  };
+
+  const focusAiRiskOnCanvas = (risk: AiAuditReport['mechanicalRisks'][number]) => {
+    setFocusedCutStopMarker(null);
+    const needle = `${risk.panelLabel ?? ''} ${risk.title} ${risk.detail}`.toLowerCase();
+
+    // 1. Try matching an existing deterministic ValidationIssue by panel label or rule keywords
+    const matchedIssue = validationIssues.find((iss) => {
+      const p = effectivePanelsFull.find((pn) => pn.id === iss.panelId);
+      if (risk.panelLabel && p && p.label.toLowerCase().includes(risk.panelLabel.toLowerCase())) {
+        return true;
+      }
+      if (p && needle.includes(p.label.toLowerCase())) return true;
+      if (needle.includes('aberto') && iss.ruleCode === 'OPEN_PATH') return true;
+      if ((needle.includes('rasgo') || needle.includes('furo') || needle.includes('kerf')) && iss.ruleCode === 'SLOT_KERF_MISMATCH') return true;
+      if ((needle.includes('ilha') || needle.includes('miolo') || needle.includes('vazado')) && iss.ruleCode === 'FLOATING_ISLAND') return true;
+      if (needle.includes('sobrepost') && (iss.ruleCode === 'PANEL_OVERLAP' || iss.ruleCode === 'DUPLICATE_SEGMENT')) return true;
+      return false;
+    });
+
+    if (matchedIssue) {
+      focusValidationIssueOnCanvas(matchedIssue.id);
+      notify(`Erro destacado no projeto 2D: ${matchedIssue.title}`);
+      return;
+    }
+
+    // 2. Match panel by explicit panelLabel or substring in detail/title
+    const matchedPanel =
+      (risk.panelLabel
+        ? effectivePanelsFull.find((p) =>
+            p.label.toLowerCase().includes(risk.panelLabel!.toLowerCase())
+          )
+        : undefined) ??
+      effectivePanelsFull.find((p) => p.label.length >= 3 && needle.includes(p.label.toLowerCase())) ??
+      effectivePanelsFull.find((p) => (p.sheetIndex ?? 0) === activeSheetIndex) ??
+      effectivePanelsFull[0];
+
+    if (matchedPanel) {
+      setFocusedIssueId(null);
+      setFocusedErrorPanelId(matchedPanel.id);
+      setActiveSheetIndex(matchedPanel.sheetIndex ?? 0);
+      if (viewportMode === '3d' || viewportMode === 'gcode' || viewportMode === 'webcam') {
+        setViewportMode('2d');
+      }
+      const centerPt = {
+        x: matchedPanel.nestedX + matchedPanel.widthMm / 2,
+        y: matchedPanel.nestedY + matchedPanel.heightMm / 2,
+      };
+      window.setTimeout(() => {
+        canvas2DRef.current?.focusPoint(centerPt);
+      }, 60);
+      notify(`Peça "${matchedPanel.label}" destacada em magenta no projeto 2D: ${risk.title}`);
+    }
+  };
+
+  const focusCutStopOnCanvas = (log: CutErrorLogEntry) => {
+    setFocusedIssueId(null);
+    setFocusedErrorPanelId(null);
+    setActiveSheetIndex(log.sheetIndex);
+    if (viewportMode === '3d' || viewportMode === 'gcode' || viewportMode === 'webcam') {
+      setViewportMode('2d');
+    }
+    setFocusedCutStopMarker({
+      x: log.stoppedPosMm.x,
+      y: log.stoppedPosMm.y,
+      sheetIndex: log.sheetIndex,
+      lineNumber: log.stoppedLineIndex + 1,
+      label: `PAROU AQUI · L${log.stoppedLineIndex + 1} (${log.progressPct}%)`,
+    });
+    window.setTimeout(() => {
+      canvas2DRef.current?.focusPoint(log.stoppedPosMm);
+    }, 60);
+    notify(
+      `Ponto exato da parada destacado no 2D: Linha L${log.stoppedLineIndex + 1} (X=${log.stoppedPosMm.x.toFixed(1)}, Y=${log.stoppedPosMm.y.toFixed(1)} mm).`
+    );
   };
 
   // Build exact GCodeProgram from raw G-Code lines (used when Host runs a remote job or Remote PC renders live feed)
@@ -3167,6 +3456,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           // Fall through to universal importer
         }
       }
+      const { importExternalProjectFile } = await import('./engine/universalImporter');
       const res = await importExternalProjectFile(file);
       handleImportUniversalResult(res, res.panels.length > 1 ? 'split' : '2d');
     } catch (err) {
@@ -3861,7 +4151,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       notify('Não é possível excluir a estação do computador atual.');
       return;
     }
-    const target = remoteStations.find((s) => s.id === stationId);
+    const target = mergedRemoteStations.find((s) => s.id === stationId);
     if (activeRemoteStationId === stationId) {
       setActiveRemoteStationId(null);
       lastSyncedRevisionRef.current = 0;
@@ -3874,11 +4164,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   const handleCleanupOfflineStations = async () => {
     const now = Date.now();
-    const offline = remoteStations.filter((st) => {
+    const offline = mergedRemoteStations.filter((st) => {
       if (st.id === instanceId) return false;
-      const ms = Date.parse(st.updatedAt || '');
-      const ageSec = Number.isFinite(ms) ? (now - ms) / 1000 : 9999;
-      return !st.connected || ageSec >= 180;
+      return !isStationPcOnline(st, now);
     });
     if (offline.length === 0) {
       notify('Nenhuma estação offline para remover.');
@@ -3941,16 +4229,30 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   const handleRequestStartCut = (
     linesToRun: string[],
-    opts?: { batchCopies?: number; resumeBatch?: boolean }
+    opts?: {
+      batchCopies?: number;
+      resumeBatch?: boolean;
+      bypassPreCutGate?: boolean;
+      customProjectLabel?: string;
+    }
   ) => {
-    if (!preCutGate.canCut) {
+    const canBypass = Boolean(opts?.bypassPreCutGate || manualCutOverride);
+    if (!preCutGate.canCut && !canBypass) {
       const firstBlocker = preCutGate.blockers[0];
       if (firstBlocker?.issueId) focusValidationIssueOnCanvas(firstBlocker.issueId);
       setActiveTab('validator');
       notify(
-        `Corte bloqueado pelo Escudo Pré-Corte (${preCutGate.blockers.length} falha(s) crítica(s)): ${firstBlocker?.title || 'verifique fechamentos e encaixes'}. ${firstBlocker?.suggestedFix || ''}`
+        `Corte bloqueado pelo Escudo Pré-Corte (${preCutGate.blockers.length} falha(s) crítica(s)): ${firstBlocker?.title || 'verifique fechamentos e encaixes'}. Você pode clicar em Auto-Corrigir ou liberar o corte manualmente.`
       );
       return;
+    }
+    if (!preCutGate.canCut && manualCutOverride && !opts?.bypassPreCutGate) {
+      void logUserActivity({
+        category: 'machine',
+        action: 'machine.manual_override_cut',
+        summary: `Operador liberou corte manualmente ignorando ${preCutGate.blockers.length} alerta(s) em "${projectName}"`,
+        instanceId,
+      });
     }
     const existingBatch = batchCutStateRef.current;
     const totalCopies = opts?.resumeBatch && existingBatch
@@ -3960,7 +4262,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     const copyNumber = completedBefore + 1;
     const copyLabelSuffix = totalCopies > 1 ? ` [Lote ${copyNumber}/${totalCopies}]` : '';
     const batchTargetSheet = opts?.resumeBatch && existingBatch ? existingBatch.sheetIndex : activeSheetIndex;
-    const batchProjectName = opts?.resumeBatch && existingBatch ? existingBatch.projectName : projectName;
+    const batchProjectName =
+      opts?.customProjectLabel ?? (opts?.resumeBatch && existingBatch ? existingBatch.projectName : projectName);
 
     const activateBatchIfNeeded = () => {
       if (totalCopies > 1) {
@@ -4037,15 +4340,24 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         materialName: material.name,
         machineName: machine.name,
       });
-      void grblController.startJob(linesToRun, { machine, startFrom }).then((res) => {
-        if (!res.ok && res.error) {
-          setActiveCutSession(null);
-          if (totalCopies > 1) {
-            setBatchCutState((prev) => (prev ? { ...prev, awaitingNextCopy: true } : null));
+      void grblController
+        .startJob(linesToRun, {
+          machine,
+          startFrom,
+          allowOutOfBounds: canBypass,
+        })
+        .then((res) => {
+          if (!res.ok && res.error) {
+            if (res.stopInfo) {
+              recordCutInterruptionLog(res.error, res.stopInfo.severity, res.stopInfo);
+            }
+            setActiveCutSession(null);
+            if (totalCopies > 1) {
+              setBatchCutState((prev) => (prev ? { ...prev, awaitingNextCopy: true } : null));
+            }
+            notify(res.error);
           }
-          notify(res.error);
-        }
-      });
+        });
     };
     // If logged in and Host Station mode is active, queue via remoteJobs so the iPhone app tracks progress & alerts on completion automatically!
     if (user && hostStationEnabled && machineState.connected && !activeRemoteJobRef.current) {
@@ -4285,27 +4597,84 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   const handleCommitExternalImport = (payload: ExternalImportCommitPayload) => {
     pushHistory();
-    const { result, panels: importedPanels, projectName: nextName, reassemblyReport, applyDetectedThicknessMm, autoNest2D, targetViewport } = payload;
+    const {
+      result,
+      panels: importedPanels,
+      projectName: nextName,
+      reassemblyReport,
+      applyDetectedThicknessMm,
+      autoNest2D,
+      targetViewport,
+      referenceContext,
+      appliedCamParams,
+    } = payload;
     const targetSheet = result.sheetConfig ?? sheetConfig;
     if (result.sheetConfig) setSheetConfig(result.sheetConfig);
-    if (result.material) {
-      setMaterial(result.material);
-    } else if (applyDetectedThicknessMm) {
+
+    let nextMat: MaterialPreset = result.material ?? material;
+    if (!result.material && applyDetectedThicknessMm) {
       const matchingPreset = materials.find(
-        (m) => m.category === material.category && Math.abs(m.thicknessMm - applyDetectedThicknessMm) < 0.25
+        (m) =>
+          m.category === material.category &&
+          Math.abs(m.thicknessMm - applyDetectedThicknessMm) < 0.04
       );
       if (matchingPreset) {
-        setMaterial(matchingPreset);
+        nextMat = matchingPreset;
       } else {
-        setMaterial((prev) => ({
-          ...prev,
-          thicknessMm: applyDetectedThicknessMm,
-          name: `${prev.name.replace(/\s*\d+(\.\d+)?\s*mm/i, '')} ${applyDetectedThicknessMm.toFixed(1)}mm`,
-        }));
+        nextMat = {
+          ...material,
+          thicknessMm: Number(applyDetectedThicknessMm.toFixed(2)),
+          name: `${material.name.replace(/\s*\d+(\.\d+)?\s*mm/i, '')} ${applyDetectedThicknessMm.toFixed(2)}mm`,
+        };
       }
     }
+
+    if (appliedCamParams) {
+      nextMat = {
+        ...nextMat,
+        kerfMm:
+          typeof appliedCamParams.kerfMm === 'number' && appliedCamParams.kerfMm > 0
+            ? Number(Math.max(0.05, Math.min(0.5, appliedCamParams.kerfMm)).toFixed(3))
+            : nextMat.kerfMm,
+        cutSpeedMmMin:
+          typeof appliedCamParams.cutSpeedMmMin === 'number' && appliedCamParams.cutSpeedMmMin > 0
+            ? Math.round(Math.max(60, Math.min(6000, appliedCamParams.cutSpeedMmMin)))
+            : nextMat.cutSpeedMmMin,
+        cutPowerPct:
+          typeof appliedCamParams.cutPowerPct === 'number' && appliedCamParams.cutPowerPct > 0
+            ? Math.round(Math.max(10, Math.min(100, appliedCamParams.cutPowerPct)))
+            : nextMat.cutPowerPct,
+        cutPasses:
+          typeof appliedCamParams.cutPasses === 'number' && appliedCamParams.cutPasses > 0
+            ? Math.round(Math.max(1, Math.min(10, appliedCamParams.cutPasses)))
+            : nextMat.cutPasses,
+      };
+    }
+
+    if (result.material || applyDetectedThicknessMm || appliedCamParams) {
+      setMaterial(nextMat);
+    }
     if (result.machine) setMachine(result.machine);
-    if (result.layers && result.layers.length > 0) setLayers(result.layers);
+
+    const baseLayers = result.layers && result.layers.length > 0 ? result.layers : layers;
+    if (appliedCamParams) {
+      setLayers(
+        baseLayers.map((l) =>
+          l.role === 'cut'
+            ? {
+                ...l,
+                kerfOffsetMm: nextMat.kerfMm,
+                speedMmMin: nextMat.cutSpeedMmMin,
+                powerPct: nextMat.cutPowerPct,
+                passes: nextMat.cutPasses,
+              }
+            : l
+        )
+      );
+    } else if (result.layers && result.layers.length > 0) {
+      setLayers(result.layers);
+    }
+
     if (result.patternConfig) setPatternConfig(result.patternConfig);
     if (result.textElements) setTextElements(result.textElements);
     if (result.artworkElements) setArtworkElements(result.artworkElements);
@@ -4314,6 +4683,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setSourceType('parametric-box');
     } else {
       setSourceType('imported-cad');
+    }
+
+    if (referenceContext) {
+      setProjectReferenceContext(referenceContext);
     }
 
     const finalPanels = autoNest2D
@@ -4463,31 +4836,96 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     }
   };
 
-  const handleAutoFix = () => {
-    const { panels: fixed, fixedCount, fixDetails } = autoFixPanels(
-      panels,
+  const handleResumeFromCutLog = (log: CutErrorLogEntry, rewindLines: number) => {
+    if (!log.gcodeLines || log.gcodeLines.length === 0) {
+      notify('Este registro antigo não possui o G-Code completo salvo — gere o corte novamente.');
+      return;
+    }
+    if (!effectiveMachineState.connected) {
+      notify('Conecte a máquina laser (USB ou GRBL Virtual) antes de continuar o corte.');
+      return;
+    }
+    if (effectiveMachineState.status === 'Alarm') {
+      notify('A máquina está em ALARME — clique em "Destravar Alarme ($X)" antes de continuar o corte.');
+      return;
+    }
+    const plan = buildResumeGCodeProgram({
+      originalLines: log.gcodeLines,
+      stoppedLineIndex: log.stoppedLineIndex,
+      rewindLines,
       machine,
-      sheetConfig,
-      material
+      sheetHeightMm: sheetConfig.heightMm,
+    });
+    if (plan.resumedCommandCount === 0) {
+      notify('Não há comandos restantes após essa linha.');
+      return;
+    }
+    setCutErrorLogs((prev) => markCutErrorLogResumed(prev, log.id));
+    setFocusedCutStopMarker(null);
+    notify(
+      `Retomando "${log.projectName}" a partir da linha L${plan.resumeSourceLineNumber}${
+        plan.actualRewindCommands > 0 ? ` (voltou ${plan.actualRewindCommands} linha(s) atrás)` : ''
+      } com posicionamento seguro (M5 → G0).`
     );
-    if (fixedCount > 0) {
-      pushHistory();
-      setPanels(fixed);
-      setLastFixDetails(fixDetails);
-      notify(
-        fixDetails.length > 0
-          ? `Auto-Corrigir: ${fixDetails.join(' · ')}.`
-          : `Auto-correção aplicou ${fixedCount} ajuste(s) geométrico(s).`
+    handleRequestStartCut(plan.lines, {
+      batchCopies: 1,
+      bypassPreCutGate: true,
+      customProjectLabel: `${log.projectName} [Retomada L${plan.resumeSourceLineNumber}]`,
+    });
+  };
+
+  const handleExportCutErrorLogs = () => {
+    if (cutErrorLogs.length === 0) {
+      notify('Nenhum log de erro de corte gravado.');
+      return;
+    }
+    const text = formatCutErrorLogsAsText(cutErrorLogs);
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `logs-erros-corte-${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify('Logs de erros de corte exportados (.txt).');
+  };
+
+  const handleAutoFix = () => {
+    try {
+      const { panels: fixed, fixedCount, fixDetails } = autoFixPanels(
+        panels,
+        machine,
+        sheetConfig,
+        material
       );
-      void logUserActivity({
-        category: 'validator',
-        action: 'validator.auto_fix',
-        summary: `Auto-correção aplicou ${fixedCount} ajuste(s) em "${projectName}"`,
-        details: fixDetails.join('; '),
-        instanceId,
-      });
-    } else {
-      notify('Nenhuma correção automática pendente.');
+      if (fixedCount > 0) {
+        pushHistory();
+        setPanels(fixed);
+        setLastFixDetails(fixDetails);
+        setFocusedIssueId(null);
+        setFocusedErrorPanelId(null);
+        notify(
+          fixDetails.length > 0
+            ? `Auto-Corrigir: ${fixDetails.join(' · ')}.`
+            : `Auto-correção aplicou ${fixedCount} ajuste(s) geométrico(s).`
+        );
+        void logUserActivity({
+          category: 'validator',
+          action: 'validator.auto_fix',
+          summary: `Auto-correção aplicou ${fixedCount} ajuste(s) em "${projectName}"`,
+          details: fixDetails.join('; '),
+          instanceId,
+        });
+      } else {
+        notify(
+          'Os alertas restantes exigem ajuste manual (ou você pode liberar o corte manualmente na aba Máquina/Validador).'
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha inesperada na correção automática.';
+      notify(`Erro ao auto-corrigir: ${msg} — você pode corrigir manualmente ou liberar o corte mesmo assim.`);
     }
   };
 
@@ -5124,6 +5562,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   const handleRunAiAudit = async () => {
     const pngBase64 = canvas2DRef.current?.capturePngBase64() ?? undefined;
+    const parsedRefPhoto = parseDataUrl(projectReferenceContext.referencePhotoDataUrl);
     const resp = await fetch('/api/ai/validate-audit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -5154,20 +5593,175 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           focalLengthMm: machine.focalLengthMm,
         },
         canvasImageBase64: pngBase64,
+        referenceContext: {
+          description: projectReferenceContext.description,
+          caliperThicknessMm: projectReferenceContext.caliperThicknessMm,
+          targetWidthMm: projectReferenceContext.targetWidthMm,
+          targetDepthMm: projectReferenceContext.targetDepthMm,
+          targetHeightMm: projectReferenceContext.targetHeightMm,
+          mechanicalNotes: projectReferenceContext.mechanicalNotes,
+        },
+        referencePhotoBase64: parsedRefPhoto?.base64,
+        referencePhotoMimeType: parsedRefPhoto?.mimeType,
       }),
     });
-    const data = await resp.json();
+    const rawText = await resp.text();
+    let data: any = {};
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      data = {};
+    }
+    if (resp.status === 429) {
+      throw new Error(
+        'Muitas requisições simultâneas no servidor (limite temporário). Aguarde 10 segundos e clique em tentar novamente.'
+      );
+    }
     if (!resp.ok) {
       throw new Error(data.error || 'Erro ao executar auditoria IA.');
     }
     setAiAudit(data);
-    notify('Auditoria mecânica por IA concluída.');
+    notify('Auditoria híbrida IA concluída.');
     void logUserActivity({
       category: 'validator',
       action: 'validator.ai_audit',
       summary: `Auditoria IA executada em "${projectName}"`,
       instanceId,
     });
+  };
+
+  const handleApplyAuditProposals = (proposals: AiChangeProposal[]): string[] => {
+    const selected = proposals.filter((p) => p.selected);
+    if (selected.length === 0) return [];
+
+    pushHistory();
+    let workingPanels = panels;
+    let nextMat: MaterialPreset = { ...material };
+    let panelsChanged = false;
+    let matChanged = false;
+    const appliedLog: string[] = [];
+
+    // 1. Deterministic geometric auto-fix
+    if (selected.some((p) => p.category === 'geometry_fix' && p.payload?.runAutoFix)) {
+      const { panels: fixed, fixedCount, fixDetails } = autoFixPanels(
+        workingPanels,
+        machine,
+        sheetConfig,
+        nextMat
+      );
+      if (fixedCount > 0) {
+        workingPanels = fixed;
+        panelsChanged = true;
+        setLastFixDetails(fixDetails);
+        appliedLog.push(
+          fixDetails.length > 0
+            ? `Motor CAD corrigiu: ${fixDetails.join(' · ')}`
+            : `Motor CAD corrigiu ${fixedCount} falha(s) geométrica(s).`
+        );
+      }
+    }
+
+    // 2. Layer reclassifications
+    const layerProps = selected.filter((p) => p.category === 'layers');
+    if (layerProps.length > 0) {
+      const res = applySelectedImportProposals(workingPanels, layerProps, nextMat.thicknessMm);
+      workingPanels = res.panels;
+      panelsChanged = true;
+      appliedLog.push(...res.appliedLog);
+    }
+
+    // 3. Caliper thickness & safe positive slot fit (never shrinks holes below caliper + clearance)
+    for (const prop of selected) {
+      if (prop.category === 'thickness_fit' && prop.payload?.caliperThicknessMm) {
+        const caliperMm = prop.payload.caliperThicknessMm;
+        const clearanceMm = prop.payload.extraClearanceMm ?? 0.08;
+        const { panels: fitted, adjustedSlotCount, targetSlotMm } = adjustSlotsForCaliperThickness(
+          workingPanels,
+          nextMat.thicknessMm,
+          caliperMm,
+          clearanceMm
+        );
+        workingPanels = fitted;
+        panelsChanged = true;
+        nextMat = {
+          ...nextMat,
+          thicknessMm: Number(caliperMm.toFixed(2)),
+          name: `${nextMat.name.replace(/\s*\d+(\.\d+)?\s*mm/i, '')} ${caliperMm.toFixed(2)}mm`,
+        };
+        matChanged = true;
+        appliedLog.push(
+          adjustedSlotCount > 0
+            ? `${adjustedSlotCount} rasgo(s) calibrado(s) >= ${targetSlotMm.toFixed(2)} mm (madeira ${caliperMm.toFixed(2)} mm).`
+            : `Espessura real ${caliperMm.toFixed(2)} mm aplicada (rasgos já respeitam folga segura >= ${targetSlotMm.toFixed(2)} mm).`
+        );
+      }
+    }
+
+    // 4. CAM parameters
+    for (const prop of selected) {
+      if (prop.category === 'cam_params' && prop.payload) {
+        if (typeof prop.payload.kerfMm === 'number' && prop.payload.kerfMm > 0) {
+          nextMat.kerfMm = Number(Math.max(0.05, Math.min(0.5, prop.payload.kerfMm)).toFixed(3));
+          matChanged = true;
+        }
+        if (typeof prop.payload.cutSpeedMmMin === 'number' && prop.payload.cutSpeedMmMin > 0) {
+          nextMat.cutSpeedMmMin = Math.round(Math.max(60, Math.min(6000, prop.payload.cutSpeedMmMin)));
+          matChanged = true;
+        }
+        if (typeof prop.payload.cutPowerPct === 'number' && prop.payload.cutPowerPct > 0) {
+          nextMat.cutPowerPct = Math.round(Math.max(10, Math.min(100, prop.payload.cutPowerPct)));
+          matChanged = true;
+        }
+        if (typeof prop.payload.cutPasses === 'number' && prop.payload.cutPasses > 0) {
+          nextMat.cutPasses = Math.round(Math.max(1, Math.min(10, prop.payload.cutPasses)));
+          matChanged = true;
+        }
+        appliedLog.push(
+          `CAM calibrado: Kerf ${nextMat.kerfMm}mm · ${nextMat.cutSpeedMmMin}mm/min · ${nextMat.cutPowerPct}% · ${nextMat.cutPasses}x.`
+        );
+      }
+    }
+
+    if (matChanged) {
+      setMaterial(nextMat);
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.role === 'cut'
+            ? {
+                ...l,
+                kerfOffsetMm: nextMat.kerfMm,
+                speedMmMin: nextMat.cutSpeedMmMin,
+                powerPct: nextMat.cutPowerPct,
+                passes: nextMat.cutPasses,
+              }
+            : l
+        )
+      );
+      if (sourceType === 'parametric-box' && !panelsChanged) {
+        workingPanels = generateParametricBoxPanels(boxSpec, nextMat, machine, sheetConfig);
+        panelsChanged = true;
+      }
+    }
+
+    if (panelsChanged) {
+      setPanels(workingPanels);
+      setFocusedIssueId(null);
+      setFocusedErrorPanelId(null);
+    }
+
+    notify(
+      appliedLog.length > 0
+        ? `Mudanças aplicadas: ${appliedLog[0]}`
+        : 'Ajustes selecionados aplicados com sucesso.'
+    );
+    void logUserActivity({
+      category: 'validator',
+      action: 'validator.apply_proposals',
+      summary: `${selected.length} ajuste(s) híbrido(s) aplicados em "${projectName}"`,
+      details: appliedLog.join('; '),
+      instanceId,
+    });
+    return appliedLog;
   };
 
   const handleApplyCalibrationNumbers = (
@@ -5177,37 +5771,56 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     passes?: number,
     zStep?: number
   ) => {
-    const nextMat: MaterialPreset = {
-      ...material,
-      kerfMm: kerf ?? material.kerfMm,
-      cutSpeedMmMin: speed ?? material.cutSpeedMmMin,
-      cutPowerPct: power ?? material.cutPowerPct,
-      cutPasses: passes ?? material.cutPasses,
-      zStepMm: zStep ?? material.zStepMm,
-    };
-    setMaterial(nextMat);
-    setLayers((prev) =>
-      prev.map((l) =>
-        l.role === 'cut'
-          ? {
-              ...l,
-              kerfOffsetMm: nextMat.kerfMm,
-              speedMmMin: nextMat.cutSpeedMmMin,
-              powerPct: nextMat.cutPowerPct,
-              passes: nextMat.cutPasses,
-              zStepMm: nextMat.zStepMm,
-            }
-          : l
-      )
-    );
-    if (sourceType === 'parametric-box') {
-      setPanels(generateParametricBoxPanels(boxSpec, nextMat, machine, sheetConfig));
-    } else if (sourceType === 'decorative-tray') {
-      runGenerateDecorativeTray(decorativeTraySpec, nextMat, machine, sheetConfig, 0);
-    } else if (sourceType === 'parametric-model') {
-      setPanels(generateParametricModelPanels(parametricModelSpec, nextMat, machine, sheetConfig));
+    try {
+      const safeNum = (val: unknown, fallback: number, min: number, max: number): number => {
+        const n = typeof val === 'number' ? val : typeof val === 'string' ? parseFloat(val) : NaN;
+        if (!Number.isFinite(n) || n <= 0) return fallback;
+        return Number(Math.max(min, Math.min(max, n)).toFixed(3));
+      };
+      const nextMat: MaterialPreset = {
+        ...material,
+        kerfMm: safeNum(kerf, material.kerfMm, 0.05, 0.5),
+        cutSpeedMmMin: Math.round(safeNum(speed, material.cutSpeedMmMin, 60, 6000)),
+        cutPowerPct: Math.round(safeNum(power, material.cutPowerPct, 10, 100)),
+        cutPasses: Math.round(safeNum(passes, material.cutPasses, 1, 10)),
+        zStepMm: zStep !== undefined && Number.isFinite(Number(zStep)) ? Math.max(0, Math.min(10, Number(zStep))) : material.zStepMm,
+      };
+      pushHistory();
+      setMaterial(nextMat);
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.role === 'cut'
+            ? {
+                ...l,
+                kerfOffsetMm: nextMat.kerfMm,
+                speedMmMin: nextMat.cutSpeedMmMin,
+                powerPct: nextMat.cutPowerPct,
+                passes: nextMat.cutPasses,
+                zStepMm: nextMat.zStepMm,
+              }
+            : l
+        )
+      );
+      if (sourceType === 'parametric-box') {
+        setPanels(generateParametricBoxPanels(boxSpec, nextMat, machine, sheetConfig));
+      } else if (sourceType === 'decorative-tray') {
+        runGenerateDecorativeTray(decorativeTraySpec, nextMat, machine, sheetConfig, 0);
+      } else if (sourceType === 'parametric-model') {
+        setPanels(generateParametricModelPanels(parametricModelSpec, nextMat, machine, sheetConfig));
+      } else {
+        // For imported SVG/DXF/AI projects, also auto-calibrate slots & fixable vector issues safely!
+        const { panels: fixed, fixedCount } = autoFixPanels(panels, machine, sheetConfig, nextMat);
+        if (fixedCount > 0) {
+          setPanels(fixed);
+        }
+      }
+      notify(
+        `Calibração aplicada com sucesso: Kerf ${nextMat.kerfMm} mm · ${nextMat.cutSpeedMmMin} mm/min · ${nextMat.cutPowerPct}% (Ctrl+Z para desfazer).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao aplicar calibração sugerida.';
+      notify(`Não foi possível aplicar calibração: ${msg}`);
     }
-    notify('Parâmetros recomendados aplicados ao material e camada de corte.');
   };
 
   const buildCurrentSavedSnapshot = (
@@ -5365,14 +5978,20 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     [currentWorkspaceSnapshot]
   );
 
-  // Initialize baseline clean fingerprint once on mount
+  // Initialize baseline clean fingerprint once initial mount calibration settles
+  const baselineLockedRef = useRef(false);
   useEffect(() => {
-    setLastSavedFingerprint((prev) => (prev ? prev : currentWorkspaceFingerprint));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const timer = window.setTimeout(() => {
+      baselineLockedRef.current = true;
+      setLastSavedFingerprint(latestFingerprintRef.current);
+    }, 600);
+    return () => window.clearTimeout(timer);
   }, []);
 
   const hasUnsavedChanges =
-    Boolean(lastSavedFingerprint) && currentWorkspaceFingerprint !== lastSavedFingerprint;
+    baselineLockedRef.current &&
+    Boolean(lastSavedFingerprint) &&
+    currentWorkspaceFingerprint !== lastSavedFingerprint;
 
   const latestWorkspaceSnapshotRef = useRef(currentWorkspaceSnapshot);
   latestWorkspaceSnapshotRef.current = currentWorkspaceSnapshot;
@@ -5996,17 +6615,22 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       }
     });
 
-    // 2) SECONDARY METADATA CHECKPOINT: Write ONLY lightweight state metadata (<1 KB, NEVER webcam images!) on explicit state transitions
-    const shouldWriteFirestore = Boolean(opts?.forceFirestore || opts?.clearCameraCommand);
+    // 2) SECONDARY METADATA CHECKPOINT: Write ONLY lightweight state metadata (<1 KB, NEVER webcam images!)
+    //    on explicit transitions, initial registration, or every 4s while actively cutting (guarantees cross-instance mobile sync!)
+    const nowMs = Date.now();
+    const activeCutCheckpointDue =
+      (s.machineState.jobRunning || s.machineState.jobPaused) &&
+      nowMs - lastFirestoreLivePushAtRef.current >= 4000;
+    const initialCheckpointDue = lastFirestoreLivePushAtRef.current === 0;
+    const shouldWriteFirestore = Boolean(
+      opts?.forceFirestore || opts?.clearCameraCommand || activeCutCheckpointDue || initialCheckpointDue
+    );
     if (!shouldWriteFirestore) return;
-    lastFirestoreLivePushAtRef.current = Date.now();
+    lastFirestoreLivePushAtRef.current = nowMs;
 
-    // Only write compact G-Code to Firestore on project/sheet change if host station is active (never write JPEG frames to Firestore!)
+    // Only write compact G-Code to Firestore on project/sheet change (never write JPEG frames to Firestore!)
     let simGcodeCompact: string | undefined;
-    if (
-      (hostStationEnabled || s.machineState.connected) &&
-      (opts?.forceGcode || gcodeSig !== lastPublishedLiveGcodeSigRef.current)
-    ) {
+    if (opts?.forceGcode || gcodeSig !== lastPublishedLiveGcodeSigRef.current) {
       simGcodeCompact = compactGcodeForLiveFeed(sourceLines, freshMeta);
       lastPublishedLiveGcodeSigRef.current = gcodeSig;
     }
@@ -6040,6 +6664,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   // Subscribe to Express High-Capacity Live Relay SSE for instant webcam frames, G-Code, viewer counts & camera commands (zero Firestore read cost)
   useEffect(() => {
     if (!user) {
+      setAllRelayLiveFeeds([]);
       setRelayLiveFeedForRemote(null);
       remoteRelayViewerCountRef.current = 0;
       setRemoteRelayViewerCount(0);
@@ -6047,6 +6672,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     }
     const unsub = subscribeLiveRelayFeeds(
       (feeds) => {
+        setAllRelayLiveFeeds(feeds);
         if (subscribedLiveFeedStationId && subscribedLiveFeedStationId !== instanceId) {
           const match = feeds.find((f) => f.stationId === subscribedLiveFeedStationId) ?? null;
           setRelayLiveFeedForRemote(match);
@@ -6182,7 +6808,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         forceFrame: webcamActive && remoteRelayViewerCountRef.current > 0,
         forceFirestore: isActingAsLiveHost,
       });
-    }, 300);
+    }, 1800);
     return () => window.clearTimeout(t);
   }, [
     isPublishingDesktopStation,
@@ -6204,21 +6830,22 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     completedSheetIndices.length,
   ]);
 
-  // Desktop Station: exact 1 FPS (1,000 ms) live relay loop ONLY while cutting OR while webcam is ON with >=1 remote viewer watching (0 Firestore writes!)
+  // Desktop Station: rate-limit-safe 0.5 FPS (2,000 ms) live relay loop ONLY while cutting OR while webcam is ON with >=1 remote viewer watching
   useEffect(() => {
     if (!isPublishingDesktopStation) return;
     const activeCut = Boolean(machineState.jobRunning || machineState.jobPaused);
     const activeWatchedWebcam = Boolean(webcamActive && remoteRelayViewerCount > 0);
     if (!activeCut && !activeWatchedWebcam) {
-      // Gentle 25s presence keepalive on Express Relay (0 Firestore writes) so mobile sees this PC online
+      // Gentle 45s presence keepalive on Express Relay (0 Firestore writes) so mobile sees this PC online
       const keepalive = window.setInterval(() => {
+        if (document.visibilityState === 'hidden') return;
         void pushHostLiveFeedRef.current();
-      }, 25_000);
+      }, 45_000);
       return () => window.clearInterval(keepalive);
     }
     const timer = window.setInterval(() => {
       void pushHostLiveFeedRef.current();
-    }, 1000);
+    }, 2000);
     return () => window.clearInterval(timer);
   }, [
     isPublishingDesktopStation,
@@ -6857,7 +7484,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   // Enforce Admin-configured mandatory login before opening the program
   if (accessConfig.requireLoginToOpen && !user) {
     return (
-      <>
+      <Suspense fallback={<div className="h-screen w-screen surface-app flex items-center justify-center text-xs text-muted">Carregando...</div>}>
         <LoginGateScreen accessConfig={accessConfig} onAuthSuccess={notify} />
         {toast && (
           <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-lg border border-[var(--accent)] surface-panel shadow-lg text-xs flex items-center gap-2">
@@ -6865,23 +7492,25 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             <span>{toast}</span>
           </div>
         )}
-      </>
+      </Suspense>
     );
   }
 
   // Block suspended accounts when mandatory login gate is active (never blocks admin)
   if (accessConfig.requireLoginToOpen && user && !isAdmin && userProfile?.accountStatus === 'suspended') {
     return (
-      <LoginGateScreen
-        accessConfig={accessConfig}
-        suspendedUserEmail={user.email || userProfile.email}
-        onAuthSuccess={notify}
-        onSignOut={async () => {
-          await signOutGoogle();
-          setDriveAccessToken(null);
-          notify('Sessão encerrada.');
-        }}
-      />
+      <Suspense fallback={<div className="h-screen w-screen surface-app flex items-center justify-center text-xs text-muted">Carregando...</div>}>
+        <LoginGateScreen
+          accessConfig={accessConfig}
+          suspendedUserEmail={user.email || userProfile.email}
+          onAuthSuccess={notify}
+          onSignOut={async () => {
+            await signOutGoogle();
+            setDriveAccessToken(null);
+            notify('Sessão encerrada.');
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -7028,30 +7657,46 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
           {/* Remote PC Trigger */}
           {(() => {
-            const activeRemote = remoteStations.find((s) => s.id === activeRemoteStationId) ?? null;
-            const onlineOtherCount = remoteStations.filter((s) => {
-              const ms = Date.parse(s.updatedAt || '');
-              const ageSec = Number.isFinite(ms) ? (Date.now() - ms) / 1000 : 9999;
-              return s.id !== instanceId && s.connected && ageSec < 180;
-            }).length;
+            const activeRemote =
+              mergedRemoteStations.find((s) => s.id === activeRemoteStationId) ?? null;
+            const now = Date.now();
+            const otherOnlineStations = mergedRemoteStations.filter(
+              (s) => s.id !== instanceId && isStationPcOnline(s, now)
+            );
+            const cuttingOther = otherOnlineStations.find((s) =>
+              isStationCurrentlyCutting(s, now)
+            );
+            const onlineOtherCount = otherOnlineStations.length;
             return (
               <button
                 type="button"
                 onClick={() => setRemoteModalOpen(true)}
                 className={`h-8 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                  activeRemote
-                    ? 'border-cyan-500/50 bg-cyan-500/12 text-cyan-200'
-                    : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]'
+                  cuttingOther
+                    ? 'border-orange-500/60 bg-orange-500/15 text-orange-200'
+                    : activeRemote
+                      ? 'border-cyan-500/50 bg-cyan-500/12 text-cyan-200'
+                      : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]'
                 }`}
-                title="Gerenciar PCs remotos, assumir controle ou remover máquinas offline"
+                title="Gerenciar PCs remotos na mesma conta, acompanhar cortes ativos ou assumir controle"
               >
-                <Laptop className={`w-3.5 h-3.5 shrink-0 ${activeRemote || onlineOtherCount > 0 ? 'text-cyan-400' : 'text-muted'}`} />
-                <span className="text-[11px] font-semibold max-w-[110px] truncate hidden sm:inline">
-                  {activeRemote
-                    ? activeRemote.stationName
-                    : onlineOtherCount > 0
-                      ? `Remoto (${onlineOtherCount})`
-                      : 'Remoto'}
+                <Laptop
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    cuttingOther
+                      ? 'text-orange-400 animate-pulse'
+                      : activeRemote || onlineOtherCount > 0
+                        ? 'text-cyan-400'
+                        : 'text-muted'
+                  }`}
+                />
+                <span className="text-[11px] font-semibold max-w-[140px] truncate hidden sm:inline">
+                  {cuttingOther
+                    ? `Cortando · ${cuttingOther.stationName}`
+                    : activeRemote
+                      ? activeRemote.stationName
+                      : onlineOtherCount > 0
+                        ? `Remoto (${onlineOtherCount})`
+                        : 'Remoto'}
                 </span>
               </button>
             );
@@ -7645,7 +8290,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       </div>
 
       {activeRemoteStationId && (() => {
-        const activeSt = remoteStations.find((s) => s.id === activeRemoteStationId);
+        const activeSt = mergedRemoteStations.find((s) => s.id === activeRemoteStationId);
         return (
           <div className="px-4 py-1.5 bg-cyan-500/12 border-b border-cyan-500/35 text-cyan-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
@@ -7704,16 +8349,19 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
       {/* Main Workspace: Full-Width Admin Dashboard OR Split CAD Workspace */}
       {activeTab === 'admin' && isAdmin && user ? (
-        <AdminDashboardView
-          currentAdminUid={user.uid}
-          instanceId={instanceId}
-          plans={saasPlans}
-          onPlansUpdated={setSaasPlans}
-          accessConfig={accessConfig}
-          onSaveAccessConfig={saveAppAccessConfig}
-          onNotify={notify}
-        />
+        <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-muted">Carregando painel administrativo...</div>}>
+          <AdminDashboardView
+            currentAdminUid={user.uid}
+            instanceId={instanceId}
+            plans={saasPlans}
+            onPlansUpdated={setSaasPlans}
+            accessConfig={accessConfig}
+            onSaveAccessConfig={saveAppAccessConfig}
+            onNotify={notify}
+          />
+        </Suspense>
       ) : (
+      <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-muted">Carregando módulo...</div>}>
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Resizable & Collapsible Left Inspector Sidebar */}
         {!sidebarCollapsed && !zenMode && (
@@ -7817,6 +8465,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               aiAudit={aiAudit}
               preCutGate={preCutGate}
               lastFixDetails={lastFixDetails}
+              referenceContext={projectReferenceContext}
+              onChangeReferenceContext={setProjectReferenceContext}
               onFocusIssue={focusValidationIssueOnCanvas}
               onAutoFix={handleAutoFix}
               onImportPanels={handleImportPanels}
@@ -7825,7 +8475,18 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onOpenExternalImportModal={() => setExternalImportModalOpen(true)}
               onOpenLassoAtIssue={handleOpenLassoAtIssue}
               onRunAiAudit={handleRunAiAudit}
-              onApplyAiParams={(k, s, p) => handleApplyCalibrationNumbers(k, s, p)}
+              onApplyAiParams={(k, s, p, passes) => handleApplyCalibrationNumbers(k, s, p, passes)}
+              onApplyAuditProposals={handleApplyAuditProposals}
+              onFocusAiRisk={focusAiRiskOnCanvas}
+              manualCutOverride={manualCutOverride}
+              onToggleManualCutOverride={(next) => {
+                setManualCutOverride(next);
+                notify(
+                  next
+                    ? 'Corte liberado manualmente (atenção: erros críticos ignorados por sua conta e risco).'
+                    : 'Bloqueio de segurança pré-corte reativado.'
+                );
+              }}
             />
           )}
           {activeTab === 'copilot' && (
@@ -7909,7 +8570,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onChangeStationName={(next) => setInstanceLabelState(setInstanceLabel(next))}
               hostStationEnabled={hostStationEnabled}
               onToggleHostStation={handleToggleHostStation}
-              remoteStations={remoteStations}
+              remoteStations={mergedRemoteStations}
               remoteJobs={remoteJobs}
               onDispatchRemoteJob={handleDispatchRemoteJob}
               onSendRemoteJobCommand={handleSendRemoteJobCommand}
@@ -7931,6 +8592,25 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               batchCutState={batchCutState}
               onStartNextBatchCopy={handleStartNextBatchCopy}
               onCancelBatchQueue={handleCancelBatchQueue}
+              manualCutOverride={manualCutOverride}
+              onToggleManualCutOverride={(next) => {
+                setManualCutOverride(next);
+                notify(
+                  next
+                    ? 'Corte liberado manualmente — você assumiu o risco e pode iniciar mesmo com alertas.'
+                    : 'Bloqueio de segurança pré-corte reativado.'
+                );
+              }}
+              cutErrorLogs={cutErrorLogs}
+              onResumeFromCutLog={handleResumeFromCutLog}
+              onFocusCutStopOnCanvas={focusCutStopOnCanvas}
+              onDeleteCutErrorLog={(id) => setCutErrorLogs((prev) => deleteCutErrorLog(prev, id))}
+              onClearCutErrorLogs={() => {
+                setCutErrorLogs(clearCutErrorLogs());
+                setFocusedCutStopMarker(null);
+                notify('Histórico de logs de erro de corte limpo.');
+              }}
+              onExportCutErrorLogs={handleExportCutErrorLogs}
             />
           )}
           {activeTab === 'camera' && (
@@ -8165,6 +8845,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     onRepackSheets={handleRepackSheets}
                     issues={validationIssues}
                     focusedIssueId={focusedIssueId}
+                    focusedErrorPanelId={focusedErrorPanelId}
+                    cutStopMarker={focusedCutStopMarker}
                     lightweightMode={lightweightMode}
                     theme={theme}
                     machineState={effectiveMachineState}
@@ -8391,10 +9073,12 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           )}
         </main>
       </div>
+      </Suspense>
       )}
 
-      {/* Modals */}
-      <PatternPickerModal
+      {/* Modals (lazy-loaded & mounted ONLY when open to minimize initial HTTP requests) */}
+      <Suspense fallback={null}>
+      {patternPickerOpen && <PatternPickerModal
         open={patternPickerOpen}
         selectedPatternId={patternConfig.patternId}
         onSelect={(patId) => {
@@ -8423,26 +9107,26 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           });
         }}
         onClose={() => setPatternPickerOpen(false)}
-      />
+      />}
 
-      <ShortcutsModal
+      {shortcutsOpen && <ShortcutsModal
         open={shortcutsOpen}
         onClose={() => setShortcutsOpen(false)}
         shortcutMap={shortcutMap}
         onUpdateShortcutMap={handleUpdateShortcutMap}
         onExecuteAction={executeShortcutAction}
-      />
+      />}
 
-      <CodeGeneratorModal
+      {qrModalOpen && <CodeGeneratorModal
         open={qrModalOpen}
         onClose={() => setQrModalOpen(false)}
         activeSheetIndex={activeSheetIndex}
         defaultX={Math.max(12, Math.min(sheetConfig.widthMm - 60, 24 + (panels.length % 5) * 10))}
         defaultY={Math.max(12, Math.min(sheetConfig.heightMm - 60, 24 + (panels.length % 5) * 10))}
         onInsertPanel={(pnl) => handleInsertStudioPanel(pnl, `${pnl.label} adicionado na chapa.`)}
-      />
+      />}
 
-      <MaterialCalibrationModal
+      {calibrationModalOpen && <MaterialCalibrationModal
         open={calibrationModalOpen}
         onClose={() => setCalibrationModalOpen(false)}
         activeMaterial={material}
@@ -8456,9 +9140,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             `Matriz "${pnl.label}" gerada com potência e velocidade individuais no G-Code!`
           );
         }}
-      />
+      />}
 
-      <ProjectInfoModal
+      {projectInfoOpen && <ProjectInfoModal
         open={projectInfoOpen}
         onClose={() => setProjectInfoOpen(false)}
         projectName={projectName}
@@ -8471,9 +9155,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         metrics={costMetrics}
         panelLabels={panels.map((p) => p.label)}
         previewDataUrl={projectInfoPreview}
-      />
+      />}
 
-      <FirstCutSetupModal
+      {firstCutModalOpen && <FirstCutSetupModal
         open={firstCutModalOpen}
         isFirstCutTrigger={firstCutTriggerMode}
         currentMachine={machine}
@@ -8488,9 +9172,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           setPendingStartCutAfterSetup(false);
         }}
         onConfirm={handleConfirmMachineSetup}
-      />
+      />}
 
-      <ExportModal
+      {exportOpen && <ExportModal
         open={exportOpen}
         onClose={() => setExportOpen(false)}
         projectName={projectName}
@@ -8513,9 +9197,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         validationIssues={validationIssues}
         onAutoFixIssues={handleAutoFix}
         onFocusIssue={focusValidationIssueOnCanvas}
-      />
+      />}
 
-      <QuoteModal
+      {quoteOpen && <QuoteModal
         open={quoteOpen}
         projectName={projectName}
         material={material}
@@ -8523,9 +9207,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         sheet={sheetConfig}
         metrics={costMetrics}
         onClose={() => setQuoteOpen(false)}
-      />
+      />}
 
-      <LibraryModal
+      {libraryOpen && <LibraryModal
         open={libraryOpen}
         onClose={() => setLibraryOpen(false)}
         user={user}
@@ -8586,6 +9270,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         onImportEditableJson={handleImportEditableJson}
         onImportLacFile={async (buf, fileName) => {
           try {
+            const { importExternalProjectBuffer } = await import('./engine/universalImporter');
             const res = await importExternalProjectBuffer(buf, fileName);
             handleImportUniversalResult(res, res.panels.length > 1 ? 'split' : '2d');
           } catch (err) {
@@ -8597,16 +9282,18 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           setMaterials([...updatedCustom, ...DEFAULT_MATERIALS]);
           handleSelectMaterial(newMat);
         }}
-      />
+      />}
 
-      <ExternalImportModal
+      {externalImportModalOpen && <ExternalImportModal
         open={externalImportModalOpen}
         currentThicknessMm={material.thicknessMm}
+        material={material}
+        machine={machine}
         onClose={() => setExternalImportModalOpen(false)}
         onCommitImport={handleCommitExternalImport}
-      />
+      />}
 
-      <AccountAuthModal
+      {accountOpen && <AccountAuthModal
         open={accountOpen}
         onClose={() => setAccountOpen(false)}
         user={user}
@@ -8622,18 +9309,18 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           notify('Sessão encerrada.');
         }}
         onOpenAdminPanel={() => setActiveTab('admin')}
-      />
+      />}
 
-      <IphonePairModal
+      {iphoneModalOpen && <IphonePairModal
         open={iphoneModalOpen}
         onClose={() => setIphoneModalOpen(false)}
         onOpenIphonePreviewHere={() => {
           setIphoneModalOpen(false);
           onEnterIphoneMode();
         }}
-      />
+      />}
 
-      <RemoteStationConnectModal
+      {remoteModalOpen && <RemoteStationConnectModal
         open={remoteModalOpen}
         onClose={() => setRemoteModalOpen(false)}
         isLoggedIn={Boolean(user)}
@@ -8645,7 +9332,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         localMachineConnected={machineState.connected}
         hostStationEnabled={hostStationEnabled}
         onToggleHostStation={handleToggleHostStation}
-        remoteStations={remoteStations}
+        remoteStations={mergedRemoteStations}
         remoteJobs={remoteJobs}
         activeRemoteStationId={activeRemoteStationId}
         onAssumeRemoteStation={handleAssumeRemoteStation}
@@ -8662,9 +9349,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         onDeleteRemoteJob={handleDeleteRemoteJob}
         projectName={projectName}
         gcodeLineCount={gcodeProgram.lines.length}
-      />
+      />}
 
-      <UnsavedProjectPromptModal
+      {Boolean(unsavedPrompt) && <UnsavedProjectPromptModal
         open={Boolean(unsavedPrompt)}
         projectName={projectName}
         panelCount={panels.length}
@@ -8686,9 +9373,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           if (proceed) void proceed();
         }}
         onCancel={() => setUnsavedPrompt(null)}
-      />
+      />}
 
-      <AutosaveRecoveryModal
+      {autosaveModalOpen && <AutosaveRecoveryModal
         open={autosaveModalOpen}
         isCrashPrompt={autosaveCrashPrompt}
         entries={autosaveHistory}
@@ -8717,9 +9404,11 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           setAutosaveModalOpen(false);
           setAutosaveCrashPrompt(false);
         }}
-      />
+      />}
+      </Suspense>
 
       {/* Modular Floating Panels (draggable, resizable, or pop-out to 2nd Monitor) */}
+      <Suspense fallback={null}>
       {floatingModules.map((modId, idx) => {
         const zRank = Math.max(0, floatingZOrder.indexOf(modId));
         return (
@@ -8852,6 +9541,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           onClose={() => setWatchingSession(null)}
         />
       )}
+      </Suspense>
 
       {/* Quiet completion toast */}
       {toast && (
@@ -8883,24 +9573,40 @@ export default function App() {
   });
 
   const [iphoneMode, setIphoneMode] = useState<boolean>(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('iphone') === '1' || params.get('mobile') === '1') {
-      return true;
-    }
-    // Auto-launch the iPhone Companion View when opened as an installed PWA on a phone viewport
     const isStandalone =
       window.matchMedia('(display-mode: standalone)').matches ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;
-    if (isStandalone && window.innerWidth < 768) {
-      return true;
+    const hasCoarsePointer = window.matchMedia('(pointer: coarse)').matches;
+    let storedPref: string | null = null;
+    try {
+      storedPref = localStorage.getItem('cag_preferred_view_mode');
+    } catch {
+      storedPref = null;
     }
-    return false;
+    const resolved = resolveInitialMobileMode({
+      search: window.location.search,
+      innerWidth: window.innerWidth,
+      isStandalone,
+      hasCoarsePointer,
+      userAgent: window.navigator.userAgent || '',
+      storedPreference: storedPref,
+    });
+    if (resolved && (isStandalone || hasCoarsePointer || window.innerWidth < 900)) {
+      try {
+        localStorage.setItem('cag_preferred_view_mode', 'mobile');
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return resolved;
   });
 
   if (detachedModule) {
     return (
       <ErrorBoundary>
-        <DetachedModuleScreen moduleId={detachedModule} />
+        <Suspense fallback={<div className="h-screen w-screen surface-app flex items-center justify-center text-xs text-muted">Carregando módulo...</div>}>
+          <DetachedModuleScreen moduleId={detachedModule} />
+        </Suspense>
         <OfflineIndicator />
       </ErrorBoundary>
     );
@@ -8909,14 +9615,16 @@ export default function App() {
   if (remoteMonitorParams) {
     return (
       <ErrorBoundary>
-        <RemoteMonitorStandaloneView
-          sessionId={remoteMonitorParams.sessionId}
-          shareToken={remoteMonitorParams.shareToken}
-          onExitMonitor={() => {
-            window.history.replaceState({}, '', window.location.pathname);
-            setRemoteMonitorParams(null);
-          }}
-        />
+        <Suspense fallback={<div className="h-screen w-screen surface-app flex items-center justify-center text-xs text-muted">Carregando monitor remoto...</div>}>
+          <RemoteMonitorStandaloneView
+            sessionId={remoteMonitorParams.sessionId}
+            shareToken={remoteMonitorParams.shareToken}
+            onExitMonitor={() => {
+              window.history.replaceState({}, '', window.location.pathname);
+              setRemoteMonitorParams(null);
+            }}
+          />
+        </Suspense>
         <OfflineIndicator />
       </ErrorBoundary>
     );
@@ -8925,12 +9633,19 @@ export default function App() {
   if (iphoneMode) {
     return (
       <ErrorBoundary>
-        <IphoneCompanionView
-          onOpenDesktopStudio={() => {
-            window.history.replaceState({}, '', window.location.pathname);
-            setIphoneMode(false);
-          }}
-        />
+        <Suspense fallback={<div className="h-screen w-screen surface-app flex items-center justify-center text-xs text-muted">Carregando modo mobile...</div>}>
+          <IphoneCompanionView
+            onOpenDesktopStudio={() => {
+              try {
+                localStorage.setItem('cag_preferred_view_mode', 'desktop');
+              } catch {
+                // ignore
+              }
+              window.history.replaceState({}, '', window.location.pathname);
+              setIphoneMode(false);
+            }}
+          />
+        </Suspense>
         <OfflineIndicator />
       </ErrorBoundary>
     );
@@ -8940,6 +9655,11 @@ export default function App() {
     <ErrorBoundary>
       <CutAndGraveWorkspace
         onEnterIphoneMode={() => {
+          try {
+            localStorage.setItem('cag_preferred_view_mode', 'mobile');
+          } catch {
+            // ignore
+          }
           window.history.replaceState({}, '', `${window.location.pathname}?iphone=1`);
           setIphoneMode(true);
         }}

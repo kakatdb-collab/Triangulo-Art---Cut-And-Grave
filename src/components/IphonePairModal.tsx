@@ -105,14 +105,16 @@ export const IphonePairModal: React.FC<IphonePairModalProps> = ({
             </button>
           </div>
 
-          {/* 3-Step iPhone Home Screen Guide */}
+          {/* 3-Step Single-Icon Home Screen Guide */}
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5 space-y-2 text-[11px]">
             <div className="font-semibold text-emerald-300 flex items-center gap-1.5">
               <BellRing className="w-3.5 h-3.5" />
-              Como instalar como App no iPhone (iOS):
+              Instale apenas 1 vez (não precisa criar novo ícone!):
             </div>
             <ol className="space-y-1 text-muted list-decimal list-inside leading-relaxed">
-              <li>Escaneie o QR Code acima no <strong>Safari</strong> do iPhone.</li>
+              <li>
+                Escaneie o QR Code acima no <strong>Safari</strong> (iPhone) ou <strong>Chrome</strong> (Android) uma única vez.
+              </li>
               <li>
                 Toque em{' '}
                 <span className="inline-flex items-center gap-0.5 text-[var(--text-primary)] font-medium">
@@ -121,8 +123,7 @@ export const IphonePairModal: React.FC<IphonePairModalProps> = ({
                 → <strong>Adicionar à Tela de Início</strong>.
               </li>
               <li>
-                Abra o ícone <strong>CutAndGrave</strong> na tela inicial e toque em{' '}
-                <strong>Ativar Aviso de Fim de Corte</strong>.
+                Pronto! O ícone <strong>CutAndGrave</strong> atualiza sozinho a cada melhoria e mostra <strong>todos os computadores da sua conta</strong> para você escolher a qual conectar.
               </li>
             </ol>
           </div>

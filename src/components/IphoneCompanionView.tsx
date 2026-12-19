@@ -23,6 +23,7 @@ import {
   Pause,
   Play,
   Radio,
+  RefreshCw,
   Share,
   Smartphone,
   Square,
@@ -59,12 +60,14 @@ import {
 } from '../lib/firebase';
 import {
   deleteStationFromRelay,
+  fetchStationLiveRelayList,
   mergeLiveFeeds,
   sendRelayCameraCommand,
   sendTestServerWebPush,
   subscribeDeviceToWebPush,
   subscribeLiveRelayFeeds,
 } from '../lib/liveRelay';
+import { isTimestampFresh } from '../lib/remoteStationMerge';
 import { IphoneLiveCutSim } from './IphoneLiveCutSim';
 import { IphoneWebcamFeed } from './IphoneWebcamFeed';
 import {
@@ -102,9 +105,7 @@ function formatTimeShort(iso?: string): string {
 }
 
 function isStationFresh(updatedAt: string): boolean {
-  if (!updatedAt) return false;
-  const diffMs = Date.now() - new Date(updatedAt).getTime();
-  return diffMs < 90_000;
+  return isTimestampFresh(updatedAt);
 }
 
 export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
@@ -138,7 +139,8 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
       return '';
     }
   });
-  const [machinePickerOpen, setMachinePickerOpen] = useState(false);
+  const [machinePickerOpen, setMachinePickerOpen] = useState(true);
+  const [refreshingMachines, setRefreshingMachines] = useState(false);
   const [relayConnected, setRelayConnected] = useState(false);
   const [muted, setMuted] = useState(() => isSoundMuted());
   const [alertsArmed, setAlertsArmed] = useState(false);
@@ -328,6 +330,13 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
 
     const unsubStations = subscribeMyRemoteStations(user.uid, setStations);
     const unsubMonitors = subscribeMyActiveMonitorSessions(user.uid, setMonitorSessions);
+    // Fetch an immediate relay snapshot on login so mobile never waits for the next SSE push
+    void fetchStationLiveRelayList().then((initialFeeds) => {
+      if (initialFeeds.length > 0) {
+        setRelayLiveFeeds(initialFeeds);
+        processIncomingFeeds(initialFeeds);
+      }
+    });
     const unsubRelay = subscribeLiveRelayFeeds(
       (nextRelayFeeds) => {
         setRelayLiveFeeds(nextRelayFeeds);
@@ -379,6 +388,19 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     };
   }, [user, isIOS]);
 
+  const handleRefreshMachines = async () => {
+    if (!user || refreshingMachines) return;
+    setRefreshingMachines(true);
+    try {
+      const latest = await fetchStationLiveRelayList();
+      if (latest.length > 0) {
+        setRelayLiveFeeds(latest);
+      }
+    } finally {
+      setRefreshingMachines(false);
+    }
+  };
+
   const handleSelectMachine = (stationId: string) => {
     setSelectedStationId(stationId);
     setPreviewJobId(null);
@@ -389,6 +411,7 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     } catch {
       // ignore storage errors
     }
+    void handleRefreshMachines();
   };
 
   // Unified list of ALL computers/stations signed into the same account (combining Express Relay + Firestore)
@@ -1016,13 +1039,13 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
           </div>
         )}
 
-        {/* iPhone Home Screen Install Tip */}
+        {/* Single-Icon Home Screen Install Tip */}
         {!isInstalled && (
           <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
                 <Smartphone className="w-4 h-4" />
-                Instale na Tela de Início do iPhone
+                Instale 1 única vez na Tela de Início
               </span>
               {canInstallNatively && (
                 <button
@@ -1037,15 +1060,15 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
             <p className="text-[11px] text-slate-400 leading-relaxed">
               {isIOS ? (
                 <>
-                  No Safari, toque no ícone{' '}
+                  No Safari, toque em{' '}
                   <span className="inline-flex items-center gap-0.5 text-slate-200 font-semibold">
                     <Share className="w-3 h-3" /> Compartilhar
                   </span>{' '}
-                  e escolha <strong className="text-slate-200">Adicionar à Tela de Início</strong> para abrir em
-                  tela cheia e receber notificações iOS.
+                  → <strong className="text-slate-200">Adicionar à Tela de Início</strong>. Você só precisa fazer isso{' '}
+                  <strong className="text-emerald-300">uma vez</strong> — o ícone atualiza sozinho e funciona para todos os seus computadores.
                 </>
               ) : (
-                'Adicione este painel à tela inicial do seu iPhone pelo Safari (Compartilhar → Adicionar à Tela de Início) para usar como aplicativo nativo.'
+                'Adicione este app à tela inicial apenas uma vez — ele atualiza automaticamente em todas as melhorias e mostra todos os computadores da sua conta.'
               )}
             </p>
           </div>
@@ -1168,14 +1191,71 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
               )}
             </div>
 
+            {/* Prominent Active Cutting Machine Spotlight (Always shows WHICH machine is working on a cut right now!) */}
+            {(() => {
+              const cuttingMachines = accountMachines.filter((m) => m.isCutting);
+              if (cuttingMachines.length === 0) return null;
+              return (
+                <div className="rounded-2xl bg-gradient-to-r from-orange-950/85 via-amber-950/70 to-orange-950/85 border border-orange-400/60 p-3.5 space-y-2.5 shadow-xl">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-2.5 h-2.5 rounded-full bg-orange-400 shadow-[0_0_10px_#fb923c] animate-pulse shrink-0" />
+                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-orange-200 truncate">
+                        {cuttingMachines.length === 1
+                          ? 'Máquina Trabalhando em um Corte Agora'
+                          : `${cuttingMachines.length} Máquinas Trabalhando Agora`}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    {cuttingMachines.map((cm) => {
+                      const isWatching = connectedMachine?.stationId === cm.stationId;
+                      return (
+                        <div
+                          key={cm.stationId}
+                          className="rounded-xl bg-black/35 border border-orange-400/35 px-3 py-2.5 flex items-center justify-between gap-2.5"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-1.5">
+                              <Flame className="w-3.5 h-3.5 text-orange-400 animate-pulse shrink-0" />
+                              <span className="text-xs font-bold text-white truncate">
+                                {cm.stationName}
+                              </span>
+                              <span className="font-mono text-xs font-extrabold text-orange-300 shrink-0">
+                                {cm.isPaused ? 'PAUSADO' : `${Math.round(cm.progressPct)}%`}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-orange-100/85 truncate">
+                              {cm.projectName || cm.machineName}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleSelectMachine(cm.stationId)}
+                            className={`px-3 py-1.5 rounded-xl text-[11px] font-bold shrink-0 active:scale-95 ${
+                              isWatching
+                                ? 'bg-emerald-500 text-slate-950'
+                                : 'bg-orange-400 text-slate-950'
+                            }`}
+                          >
+                            {isWatching ? 'Acompanhando' : 'Acompanhar'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Explicit Machine Selector Card: Lists ALL PCs signed into this account & lets user connect to the exact laser PC */}
             <div className="rounded-2xl bg-[#11192a] border border-slate-700/85 overflow-hidden shadow-lg">
-              <button
-                type="button"
-                onClick={() => setMachinePickerOpen((v) => !v)}
-                className="w-full px-3.5 py-3 flex items-center justify-between gap-2.5 text-left active:bg-slate-800/40"
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
+              <div className="px-3.5 py-3 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMachinePickerOpen((v) => !v)}
+                  className="flex-1 flex items-center gap-2.5 text-left min-w-0 active:opacity-80"
+                >
                   <div
                     className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
                       connectedMachine?.isCutting
@@ -1214,33 +1294,44 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                           ? 'Toque para selecionar um computador'
                           : 'Nenhum computador online nesta conta'}
                     </div>
-                    {connectedMachine && (
-                      <div className="text-[11px] text-slate-400 truncate">
-                        {connectedMachine.projectName
-                          ? `Projeto: ${connectedMachine.projectName}`
-                          : `${connectedMachine.machineName} · ${connectedMachine.laserPowerWatts}W`}
-                      </div>
-                    )}
+                    <div className="text-[10px] text-slate-400 truncate">
+                      {connectedMachine?.projectName
+                        ? `Projeto: ${connectedMachine.projectName}`
+                        : `Conta: ${user.email || 'conectada'}`}
+                    </div>
                   </div>
-                </div>
+                </button>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[10px] font-bold text-cyan-300">
-                    {accountMachines.length > 1 ? `Trocar (${accountMachines.length})` : 'Máquinas'}
-                  </span>
-                  <ChevronDown
-                    className={`w-4 h-4 text-slate-400 transition-transform ${
-                      machinePickerOpen ? 'rotate-180' : ''
-                    }`}
-                  />
+                  <button
+                    type="button"
+                    disabled={refreshingMachines}
+                    onClick={() => void handleRefreshMachines()}
+                    className="p-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-300 hover:text-emerald-300 active:scale-95 disabled:opacity-50"
+                    title="Atualizar lista de máquinas"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshingMachines ? 'animate-spin text-emerald-400' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMachinePickerOpen((v) => !v)}
+                    className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[10px] font-bold text-cyan-300 flex items-center gap-1"
+                  >
+                    {accountMachines.length > 1 ? `Trocar (${accountMachines.length})` : `Máquinas (${accountMachines.length})`}
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                        machinePickerOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
                 </div>
-              </button>
+              </div>
 
               {(machinePickerOpen || !connectedMachine) && (
                 <div className="border-t border-slate-800/90 p-2.5 space-y-2 bg-[#0b111e]">
                   {accountMachines.length === 0 ? (
                     <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 text-[11px] text-slate-400 leading-relaxed">
                       Abra o <strong className="text-slate-200">Cut And Grave</strong> no computador com o{' '}
-                      <strong className="text-emerald-300">mesmo login ({user.email || 'sua conta'})</strong>. Assim que ele abrir, aparecerá aqui para você escolher e conectar!
+                      <strong className="text-emerald-300">mesmo login ({user.email || 'sua conta'})</strong>. Assim que ele abrir, aparecerá aqui automaticamente para você escolher e conectar!
                     </div>
                   ) : (
                     accountMachines.map((m) => {

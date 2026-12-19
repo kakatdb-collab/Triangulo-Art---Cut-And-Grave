@@ -50,9 +50,21 @@ export interface StartJobOptions {
   allowOutOfBounds?: boolean;
 }
 
+export interface LastJobStopInfo {
+  sourceLineIndex: number;
+  execLineIndex: number;
+  totalExecLines: number;
+  lineText: string;
+  wposMm: Point2D;
+  reason: string;
+  severity: 'alarm' | 'error' | 'cancelled' | 'disconnected';
+  timestampIso: string;
+}
+
 export interface StartJobResult {
   ok: boolean;
   error?: string;
+  stopInfo?: LastJobStopInfo;
 }
 
 interface SerialPortFilter {
@@ -195,11 +207,39 @@ export class GrblController {
   private lastRxTimestamp = 0;
   private jobAborted = false;
   private jobAbortReason: string | null = null;
+  private lastJobStopInfo: LastJobStopInfo | null = null;
   private framingAbortRequested = false;
   private framingInProgress = false;
   private virtualJobTimer: number | null = null;
   private virtualWorkOffset = { x: 0, y: 0, z: 0 };
   private virtualLimits = { x: 460, y: 460, z: 80 };
+
+  public getLastJobStopInfo(): LastJobStopInfo | null {
+    return this.lastJobStopInfo ? { ...this.lastJobStopInfo, wposMm: { ...this.lastJobStopInfo.wposMm } } : null;
+  }
+
+  public clearLastJobStopInfo(): void {
+    this.lastJobStopInfo = null;
+  }
+
+  private recordJobStopSnapshot(reason: string, severity: LastJobStopInfo['severity'], lineIdxOverride?: number, lineTextOverride?: string): void {
+    const srcIdx = lineIdxOverride !== undefined && lineIdxOverride >= 0
+      ? lineIdxOverride
+      : this.state.activeLineIndex >= 0
+        ? this.state.activeLineIndex
+        : Math.max(0, this.state.jobLineCurrent);
+    const lineTxt = lineTextOverride || this.state.activeLineText || '';
+    this.lastJobStopInfo = {
+      sourceLineIndex: srcIdx,
+      execLineIndex: this.state.jobLineCurrent,
+      totalExecLines: this.state.jobLineTotal,
+      lineText: lineTxt,
+      wposMm: { x: this.state.wpos.x, y: this.state.wpos.y },
+      reason,
+      severity,
+      timestampIso: new Date().toISOString(),
+    };
+  }
 
   public isWebSerialSupported(): boolean {
     return typeof navigator !== 'undefined' && Boolean((navigator as NavigatorWithSerial).serial);
@@ -788,6 +828,9 @@ export class GrblController {
   }
 
   public async disconnect() {
+    if (this.state.jobRunning && !this.lastJobStopInfo) {
+      this.recordJobStopSnapshot('Conexão USB/serial desconectada durante o corte.', 'disconnected');
+    }
     this.jobAborted = true;
     this.readLoopActive = false;
     this.pollPaused = true;
@@ -930,7 +973,10 @@ export class GrblController {
         );
         // Critical protection: abort active job immediately on any motion/G-code error so laser NEVER cuts randomly!
         if (this.state.jobRunning) {
-          this.abortActiveJobWithSafety(`Erro GRBL #${errCode} na linha "${doneItem?.cmd ?? '?'}" — corte interrompido por segurança.`);
+          const errDetail = translateGrblResponse(line);
+          const msg = `Erro GRBL #${errCode} na linha "${doneItem?.cmd ?? '?'}"${errDetail ? ` (${errDetail})` : ''} — corte interrompido por segurança.`;
+          this.recordJobStopSnapshot(msg, 'error', doneItem?.sourceLineIdx, doneItem?.cmd);
+          this.abortActiveJobWithSafety(msg, 'error');
         }
       }
       this.wakeBufferWaiters();
@@ -971,7 +1017,10 @@ export class GrblController {
       this.state.alarmCode = alarmCode;
       this.pushLog('err', line, translateGrblResponse(line));
       if (this.state.jobRunning) {
-        this.abortActiveJobWithSafety(`ALARME GRBL #${alarmCode} detectado — laser desligado imediatamente (M5).`);
+        const alarmDetail = translateGrblResponse(line);
+        const msg = `ALARME GRBL #${alarmCode}${alarmDetail ? ` (${alarmDetail})` : ''} — laser desligado imediatamente (M5).`;
+        this.recordJobStopSnapshot(msg, 'alarm');
+        this.abortActiveJobWithSafety(msg, 'alarm');
       } else {
         this.emitState();
       }
@@ -981,7 +1030,10 @@ export class GrblController {
     this.pushLog('rx', line);
   }
 
-  private abortActiveJobWithSafety(reason: string) {
+  private abortActiveJobWithSafety(reason: string, severity: LastJobStopInfo['severity'] = 'error') {
+    if (!this.lastJobStopInfo) {
+      this.recordJobStopSnapshot(reason, severity);
+    }
     this.jobAborted = true;
     this.jobAbortReason = reason;
     this.state.jobRunning = false;
@@ -1736,6 +1788,7 @@ export class GrblController {
     const executable = prep.items;
     this.jobAborted = false;
     this.jobAbortReason = null;
+    this.lastJobStopInfo = null;
     this.state.jobRunning = true;
     this.state.jobPaused = false;
     this.state.status = 'Run';
@@ -1827,7 +1880,11 @@ export class GrblController {
 
       this.finishJob();
       return this.jobAborted
-        ? { ok: false, error: this.jobAbortReason || 'Corte interrompido.' }
+        ? {
+            ok: false,
+            error: this.jobAbortReason || 'Corte interrompido.',
+            stopInfo: this.getLastJobStopInfo() ?? undefined,
+          }
         : { ok: true };
     }
 
@@ -1914,6 +1971,9 @@ export class GrblController {
    * and returns the controller cleanly to Idle so the next cut can start immediately.
    */
   public async cancelJob(reason = 'Corte cancelado pelo operador.'): Promise<void> {
+    if (this.state.jobRunning && !this.lastJobStopInfo) {
+      this.recordJobStopSnapshot(reason, 'cancelled');
+    }
     this.jobAborted = true;
     this.jobAbortReason = reason;
     this.framingAbortRequested = true;
@@ -1966,6 +2026,9 @@ export class GrblController {
   }
 
   public async emergencyStop() {
+    if (this.state.jobRunning && !this.lastJobStopInfo) {
+      this.recordJobStopSnapshot('Parada de emergência acionada pelo operador.', 'alarm');
+    }
     this.jobAborted = true;
     this.jobAbortReason = 'Parada de emergência acionada pelo operador.';
     this.framingAbortRequested = true;

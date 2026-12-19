@@ -105,9 +105,45 @@ function parseRgbChannels(colorRaw: string): [number, number, number] | null {
   return null;
 }
 
+function isDarkOrBlackColor(colorRaw: string | null | undefined): boolean {
+  const rgb = parseRgbChannels(colorRaw || '');
+  if (!rgb) return false;
+  const [r, g, b] = rgb;
+  // Matches pure RGB black (#000000) and CorelDRAW/Illustrator CMYK black (#2B2A29, #1F1A17, #231F20, #373435)
+  return r <= 70 && g <= 70 && b <= 70;
+}
+
+function isVisibleNonWhiteFill(fillRaw: string | null | undefined): boolean {
+  const f = (fillRaw || '').trim().toLowerCase();
+  if (!f || f === 'none' || f === 'transparent' || f === 'white' || f === '#fff' || f === '#ffffff') {
+    return false;
+  }
+  const rgb = parseRgbChannels(f);
+  if (rgb && rgb[0] >= 245 && rgb[1] >= 245 && rgb[2] >= 245) {
+    return false;
+  }
+  return true;
+}
+
+function isExplicitCutStroke(strokeRaw: string | null | undefined): boolean {
+  const rgb = parseRgbChannels(strokeRaw || '');
+  if (!rgb) return false;
+  const [r, g, b] = rgb;
+  // Explicit red / magenta / orange cut stroke
+  return r >= 150 && r > g + 50;
+}
+
 export function classifyColorToRole(stroke: string | null, fill: string | null): LayerRole {
   const s = (stroke || '').toLowerCase().trim();
   const f = (fill || '').toLowerCase().trim();
+
+  // Solid black / dark fill ("preto chapado") -> always Engrave unless paired with an explicit red cut stroke
+  if (isDarkOrBlackColor(f)) {
+    if (isExplicitCutStroke(s)) {
+      return 'cut';
+    }
+    return 'engrave';
+  }
 
   const rgb = parseRgbChannels(s);
   if (rgb) {
@@ -120,11 +156,11 @@ export function classifyColorToRole(stroke: string | null, fill: string | null):
     if (g >= 100 && g > r + 35 && g > b + 20) {
       return 'score';
     }
-    // Red / Black / Magenta / Orange -> Cut
+    // Red / Black hairline / Magenta / Orange -> Cut
     return 'cut';
   }
 
-  if ((s === 'none' || !s) && f && f !== 'none' && f !== 'transparent') {
+  if ((s === 'none' || !s) && isVisibleNonWhiteFill(f)) {
     return 'engrave';
   }
   return 'cut';
@@ -134,6 +170,113 @@ export function roleToLayerId(role: LayerRole): string {
   if (role === 'engrave') return 'layer-engrave';
   if (role === 'score') return 'layer-score';
   return 'layer-cut';
+}
+
+/**
+ * Generates serpentine horizontal engraving fill scanlines inside one or more closed polygons
+ * using the even-odd fill rule (automatically preserving interior holes like in letters O, A, B, 8).
+ */
+export function generateSolidFillHatchPaths(
+  polygonsMm: Point2D[][],
+  idPrefix: string,
+  label?: string,
+  spacingMm = 0.35
+): VectorPath[] {
+  const closedPolys = polygonsMm.filter((pts) => pts.length >= 3);
+  if (closedPolys.length === 0) return [];
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const poly of closedPolys) {
+    for (const pt of poly) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+  }
+  const height = maxY - minY;
+  const width = maxX - minX;
+  if (!Number.isFinite(height) || height < 0.25 || width < 0.25) return [];
+
+  // Keep engraving crisp while bounding scanline count for fast canvas/G-Code performance
+  const stepY = Math.max(spacingMm, height / 220);
+  const hatchPaths: VectorPath[] = [];
+  let rowIdx = 0;
+
+  for (let y = minY + stepY * 0.5; y < maxY - stepY * 0.15; y += stepY) {
+    const xs: number[] = [];
+    for (const poly of closedPolys) {
+      const n = poly.length;
+      for (let i = 0; i < n; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % n];
+        if (Math.abs(a.y - b.y) < 1e-7) continue;
+        const yMin = Math.min(a.y, b.y);
+        const yMax = Math.max(a.y, b.y);
+        if (y >= yMin && y < yMax) {
+          const t = (y - a.y) / (b.y - a.y);
+          xs.push(a.x + t * (b.x - a.x));
+        }
+      }
+    }
+
+    if (xs.length < 2) {
+      rowIdx++;
+      continue;
+    }
+
+    xs.sort((a, b) => a - b);
+    const reverse = rowIdx % 2 === 1;
+    const pairs: Array<[number, number]> = [];
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const x0 = xs[k];
+      const x1 = xs[k + 1];
+      if (x1 - x0 >= 0.12) {
+        pairs.push([x0, x1]);
+      }
+    }
+    if (reverse) pairs.reverse();
+
+    for (let s = 0; s < pairs.length; s++) {
+      const [x0, x1] = pairs[s];
+      const pStart = reverse ? { x: Number(x1.toFixed(3)), y: Number(y.toFixed(3)) } : { x: Number(x0.toFixed(3)), y: Number(y.toFixed(3)) };
+      const pEnd = reverse ? { x: Number(x0.toFixed(3)), y: Number(y.toFixed(3)) } : { x: Number(x1.toFixed(3)), y: Number(y.toFixed(3)) };
+      hatchPaths.push({
+        id: `${idPrefix}-h-${rowIdx}-${s}`,
+        layerId: 'layer-engrave',
+        role: 'engrave',
+        closed: false,
+        source: 'artwork',
+        label: label ? `${label} (Gravação)` : undefined,
+        points: [pStart, pEnd],
+      });
+    }
+    rowIdx++;
+  }
+
+  return hatchPaths;
+}
+
+function parseSvgCssStyleBlocks(doc: Document): Map<string, Record<string, string>> {
+  const ruleMap = new Map<string, Record<string, string>>();
+  doc.querySelectorAll('style').forEach((styleEl) => {
+    const css = (styleEl.textContent || '').replace(/\/\*[\s\S]*?\*\//g, '');
+    const ruleRegex = /([^{}]+)\{([^{}]+)\}/g;
+    let m: RegExpExecArray | null;
+    while ((m = ruleRegex.exec(css)) !== null) {
+      const selectors = m[1].split(',').map((s) => s.trim()).filter(Boolean);
+      const decls = parseStyleMap(m[2]);
+      if (Object.keys(decls).length === 0) continue;
+      for (const sel of selectors) {
+        const key = sel.toLowerCase();
+        ruleMap.set(key, { ...(ruleMap.get(key) ?? {}), ...decls });
+      }
+    }
+  });
+  return ruleMap;
 }
 
 function parseStyleMap(styleRaw: string | null): Record<string, string> {
@@ -863,6 +1006,9 @@ export function parseSvgToPanels(
     scaleY = factor;
   }
 
+  // Parse CorelDRAW / Illustrator <style> CSS classes (.fil0, .str0, etc.)
+  const cssRules = parseSvgCssStyleBlocks(doc);
+
   // Index elements by id for <use href="#id"> support
   const elementsById = new Map<string, Element>();
   doc.querySelectorAll('[id]').forEach((el) => {
@@ -872,12 +1018,84 @@ export function parseSvgToPanels(
 
   const paths: VectorPath[] = [];
   let seq = 0;
+  const MAX_TOTAL_HATCH_PATHS = 2200;
+  let totalHatchPaths = 0;
 
   interface InheritedPaint {
     stroke: string | null;
     fill: string | null;
     groupLabel?: string;
   }
+
+  const shouldEmitSolidFillHatch = (paint: InheritedPaint): boolean => {
+    if (isDarkOrBlackColor(paint.fill)) return true;
+    const s = (paint.stroke || '').trim().toLowerCase();
+    return (!s || s === 'none') && isVisibleNonWhiteFill(paint.fill);
+  };
+
+  const transformPtsToMm = (pts: Point2D[], mat: Mat2D): Point2D[] =>
+    pts.map((p) => {
+      const tp = applyMat2D(p, mat);
+      return {
+        x: Number((tp.x * scaleX).toFixed(3)),
+        y: Number((tp.y * scaleY).toFixed(3)),
+      };
+    });
+
+  const pushShapeSubpaths = (
+    subpaths: Array<{ points: Point2D[]; closed: boolean }>,
+    mat: Mat2D,
+    paint: InheritedPaint,
+    elLabel?: string
+  ) => {
+    const role = classifyColorToRole(paint.stroke, paint.fill);
+    const emitHatch = shouldEmitSolidFillHatch(paint);
+    const closedPolysForHatch: Point2D[][] = [];
+
+    for (const sp of subpaths) {
+      if (sp.points.length < 2) continue;
+      const transformed = transformPtsToMm(sp.points, mat);
+      const effectiveClosed =
+        sp.closed ||
+        (emitHatch &&
+          transformed.length >= 3 &&
+          Math.hypot(
+            transformed[0].x - transformed[transformed.length - 1].x,
+            transformed[0].y - transformed[transformed.length - 1].y
+          ) <= 1.0);
+
+      paths.push({
+        id: `svg-p-${seq++}`,
+        layerId: roleToLayerId(role),
+        role,
+        closed: effectiveClosed,
+        label: elLabel || paint.groupLabel,
+        points: transformed,
+      });
+
+      if (emitHatch && (effectiveClosed || transformed.length >= 3)) {
+        closedPolysForHatch.push(transformed);
+      }
+    }
+
+    if (emitHatch && closedPolysForHatch.length > 0 && totalHatchPaths < MAX_TOTAL_HATCH_PATHS) {
+      const remainingBudget = MAX_TOTAL_HATCH_PATHS - totalHatchPaths;
+      const adaptiveSpacing = remainingBudget < 400 ? 0.9 : remainingBudget < 1000 ? 0.6 : 0.35;
+      const hatchPaths = generateSolidFillHatchPaths(
+        closedPolysForHatch,
+        `svg-fill-${seq++}`,
+        elLabel || paint.groupLabel,
+        adaptiveSpacing
+      );
+      if (hatchPaths.length > remainingBudget) {
+        paths.push(...hatchPaths.slice(0, remainingBudget));
+        totalHatchPaths = MAX_TOTAL_HATCH_PATHS;
+      } else {
+        paths.push(...hatchPaths);
+        totalHatchPaths += hatchPaths.length;
+      }
+    }
+  };
 
   const pushPath = (
     pts: Point2D[],
@@ -886,29 +1104,30 @@ export function parseSvgToPanels(
     paint: InheritedPaint,
     elLabel?: string
   ) => {
-    if (pts.length < 2) return;
-    const role = classifyColorToRole(paint.stroke, paint.fill);
-    const transformed = pts.map((p) => {
-      const tp = applyMat2D(p, mat);
-      return {
-        x: Number((tp.x * scaleX).toFixed(3)),
-        y: Number((tp.y * scaleY).toFixed(3)),
-      };
-    });
-    paths.push({
-      id: `svg-p-${seq++}`,
-      layerId: roleToLayerId(role),
-      role,
-      closed,
-      label: elLabel || paint.groupLabel,
-      points: transformed,
-    });
+    pushShapeSubpaths([{ points: pts, closed }], mat, paint, elLabel);
   };
 
   const resolvePaint = (el: Element, parent: InheritedPaint): InheritedPaint => {
+    const tag = el.tagName.toLowerCase().replace(/^.*:/, '');
+    const cssMerged: Record<string, string> = {};
+    const tagRule = cssRules.get(tag);
+    if (tagRule) Object.assign(cssMerged, tagRule);
+
+    const classAttr = el.getAttribute('class') || '';
+    for (const cls of classAttr.trim().split(/\s+/).filter(Boolean)) {
+      const clsRule = cssRules.get(`.${cls.toLowerCase()}`);
+      if (clsRule) Object.assign(cssMerged, clsRule);
+    }
+
+    const idAttr = el.getAttribute('id');
+    if (idAttr) {
+      const idRule = cssRules.get(`#${idAttr.toLowerCase()}`);
+      if (idRule) Object.assign(cssMerged, idRule);
+    }
+
     const style = parseStyleMap(el.getAttribute('style'));
-    const stroke = style.stroke ?? el.getAttribute('stroke') ?? parent.stroke;
-    const fill = style.fill ?? el.getAttribute('fill') ?? parent.fill;
+    const stroke = style.stroke ?? el.getAttribute('stroke') ?? cssMerged.stroke ?? parent.stroke;
+    const fill = style.fill ?? el.getAttribute('fill') ?? cssMerged.fill ?? parent.fill;
     const rawLabel =
       el.getAttribute('inkscape:label') ||
       el.getAttribute('data-name') ||
@@ -945,9 +1164,7 @@ export function parseSvgToPanels(
     if (tag === 'path') {
       const d = el.getAttribute('d');
       if (d) {
-        for (const sp of parseSvgPathData(d)) {
-          pushPath(sp.points, sp.closed, mat, paint, elLabel);
-        }
+        pushShapeSubpaths(parseSvgPathData(d), mat, paint, elLabel);
       }
       return;
     }
@@ -1088,6 +1305,9 @@ interface DxfRawEntity {
   closed: boolean;
   layer: string;
   aciColor: number | null;
+  trueColor24?: number | null;
+  isSolidFill?: boolean;
+  hatchLoops?: Point2D[][];
 }
 
 function sampleBulgeArc(p1: Point2D, p2: Point2D, bulge: number): Point2D[] {
@@ -1191,13 +1411,39 @@ function evaluateSplineControlPoints(ctrlPts: Point2D[], degree = 3, closed = fa
   return out;
 }
 
-function mapDxfRole(layerName: string, aciColor: number | null): LayerRole {
+function mapDxfRole(
+  layerName: string,
+  aciColor: number | null,
+  trueColor24?: number | null,
+  isSolidFill?: boolean
+): LayerRole {
+  // DXF SOLID / HATCH entities (preto chapado / preenchimento) are ALWAYS engraved
+  if (isSolidFill) {
+    return 'engrave';
+  }
   const u = layerName.toUpperCase();
-  if (u.includes('ENGRAV') || u.includes('GRAV') || u.includes('FILL') || u.includes('ETCH')) {
+  if (
+    u.includes('ENGRAV') ||
+    u.includes('GRAV') ||
+    u.includes('FILL') ||
+    u.includes('ETCH') ||
+    u.includes('PRETO') ||
+    u.includes('BLACK') ||
+    u.includes('SOLID') ||
+    u.includes('HATCH') ||
+    u.includes('HACHURA')
+  ) {
     return 'engrave';
   }
   if (u.includes('SCORE') || u.includes('MARK') || u.includes('MARC') || u.includes('FOLD') || u.includes('CREASE')) {
     return 'score';
+  }
+  if (typeof trueColor24 === 'number' && Number.isFinite(trueColor24) && trueColor24 >= 0) {
+    const r = (trueColor24 >> 16) & 255;
+    const g = (trueColor24 >> 8) & 255;
+    const b = trueColor24 & 255;
+    if (b >= 120 && b > r + 40 && b >= g) return 'engrave';
+    if (g >= 100 && g > r + 35 && g > b + 20) return 'score';
   }
   if (aciColor === 5 || aciColor === 4 || aciColor === 150 || aciColor === 170) return 'engrave';
   if (aciColor === 3 || aciColor === 90 || aciColor === 92) return 'score';
@@ -1459,6 +1705,8 @@ function parseDxfEntityStream(
           entities.push({
             layer: ent.layer === '0' ? layer : ent.layer,
             aciColor: ent.aciColor ?? aciColor,
+            trueColor24: ent.trueColor24,
+            isSolidFill: ent.isSolidFill,
             closed: ent.closed,
             points: ent.points.map((pt) => {
               const px = pt.x * sx;
@@ -1468,8 +1716,216 @@ function parseDxfEntityStream(
                 y: iy + px * sinR + py * cosR,
               };
             }),
+            hatchLoops: ent.hatchLoops?.map((loop) =>
+              loop.map((pt) => {
+                const px = pt.x * sx;
+                const py = pt.y * sy;
+                return {
+                  x: ix + px * cosR - py * sinR,
+                  y: iy + px * sinR + py * cosR,
+                };
+              })
+            ),
           });
         }
+      }
+    } else if (value === 'SOLID' || value === 'TRACE') {
+      // DXF SOLID / TRACE filled 3- or 4-corner polygon (bow-tie order: p0, p1, p3, p2)
+      let x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3: number | null = null, y3: number | null = null;
+      let layer = 'ENGRAVE';
+      let aciColor: number | null = null;
+      let trueColor24: number | null = null;
+      while (i < lines.length - 1 && lines[i] !== '0') {
+        const c = lines[i];
+        const v = lines[i + 1];
+        i += 2;
+        if (c === '8') layer = v;
+        if (c === '62') aciColor = parseInt(v, 10);
+        if (c === '420') trueColor24 = parseInt(v, 10);
+        if (c === '10') x0 = parseFloat(v);
+        if (c === '20') y0 = parseFloat(v);
+        if (c === '11') x1 = parseFloat(v);
+        if (c === '21') y1 = parseFloat(v);
+        if (c === '12') x2 = parseFloat(v);
+        if (c === '22') y2 = parseFloat(v);
+        if (c === '13') x3 = parseFloat(v);
+        if (c === '23') y3 = parseFloat(v);
+      }
+      const p0 = { x: x0, y: y0 };
+      const p1 = { x: x1, y: y1 };
+      const p2 = { x: x2, y: y2 };
+      const p3 = x3 !== null && y3 !== null ? { x: x3, y: y3 } : p2;
+      const isTri = Math.hypot(p3.x - p2.x, p3.y - p2.y) < 1e-5;
+      const loop = isTri ? [p0, p1, p2, p0] : [p0, p1, p3, p2, p0];
+      entities.push({
+        layer,
+        aciColor,
+        trueColor24,
+        isSolidFill: true,
+        closed: true,
+        points: loop,
+        hatchLoops: [loop],
+      });
+    } else if (value === 'HATCH') {
+      // DXF HATCH solid/pattern fill emitted by CorelDRAW, AutoCAD, Fusion 360, QCAD
+      let layer = 'ENGRAVE';
+      let aciColor: number | null = null;
+      let trueColor24: number | null = null;
+      const loops: Point2D[][] = [];
+      let loopCountExpected = 0;
+
+      const pairs: Array<[string, string]> = [];
+      while (i < lines.length - 1 && lines[i] !== '0') {
+        pairs.push([lines[i], lines[i + 1]]);
+        i += 2;
+      }
+
+      let idxP = 0;
+      while (idxP < pairs.length) {
+        const [c, v] = pairs[idxP++];
+        if (c === '8') layer = v;
+        else if (c === '62') aciColor = parseInt(v, 10);
+        else if (c === '420') trueColor24 = parseInt(v, 10);
+        else if (c === '91') {
+          loopCountExpected = parseInt(v, 10) || 0;
+          break;
+        }
+      }
+
+      for (let li = 0; li < loopCountExpected && idxP < pairs.length; li++) {
+        // Advance to boundary path type flag (code 92)
+        while (idxP < pairs.length && pairs[idxP][0] !== '92') idxP++;
+        if (idxP >= pairs.length) break;
+        const loopFlags = parseInt(pairs[idxP++][1], 10) || 0;
+        const isPolylineLoop = (loopFlags & 2) !== 0;
+
+        if (isPolylineLoop) {
+          let polyClosed = true;
+          let vertCount = 0;
+          while (idxP < pairs.length) {
+            const [c, v] = pairs[idxP];
+            if (c === '72') {
+              idxP++;
+            } else if (c === '73') {
+              polyClosed = parseInt(v, 10) !== 0;
+              idxP++;
+            } else if (c === '93') {
+              vertCount = parseInt(v, 10) || 0;
+              idxP++;
+              break;
+            } else if (c === '92' || c === '97' || c === '75') {
+              break;
+            } else {
+              idxP++;
+            }
+          }
+          const verts: Array<{ x: number; y: number; bulge: number }> = [];
+          let curX: number | null = null;
+          while (idxP < pairs.length && verts.length < vertCount) {
+            const [c, v] = pairs[idxP];
+            if (c === '97' || c === '92' || c === '75') break;
+            idxP++;
+            if (c === '10') {
+              curX = parseFloat(v);
+            } else if (c === '20' && curX !== null) {
+              verts.push({ x: curX, y: parseFloat(v), bulge: 0 });
+              curX = null;
+              if (idxP < pairs.length && pairs[idxP][0] === '42') {
+                verts[verts.length - 1].bulge = parseFloat(pairs[idxP][1]) || 0;
+                idxP++;
+              }
+            } else if (c === '42' && verts.length > 0) {
+              verts[verts.length - 1].bulge = parseFloat(v) || 0;
+            }
+          }
+          if (verts.length >= 3) {
+            loops.push(expandBulgeVertices(verts, polyClosed || true));
+          }
+        } else {
+          // Edge boundary loop: read edge count (code 93), then edge type (code 72)
+          let edgeCount = 0;
+          while (idxP < pairs.length) {
+            const [c, v] = pairs[idxP];
+            if (c === '93') {
+              edgeCount = parseInt(v, 10) || 0;
+              idxP++;
+              break;
+            }
+            if (c === '92' || c === '97' || c === '75') break;
+            idxP++;
+          }
+          const loopPts: Point2D[] = [];
+          for (let ei = 0; ei < edgeCount && idxP < pairs.length; ei++) {
+            while (idxP < pairs.length && pairs[idxP][0] !== '72' && pairs[idxP][0] !== '92' && pairs[idxP][0] !== '97') {
+              idxP++;
+            }
+            if (idxP >= pairs.length || pairs[idxP][0] !== '72') break;
+            const edgeType = parseInt(pairs[idxP++][1], 10);
+
+            if (edgeType === 1) {
+              // Line edge
+              let lx1 = 0, ly1 = 0, lx2 = 0, ly2 = 0;
+              while (idxP < pairs.length && !['72', '97', '92', '75'].includes(pairs[idxP][0])) {
+                const [ec, ev] = pairs[idxP++];
+                if (ec === '10') lx1 = parseFloat(ev);
+                if (ec === '20') ly1 = parseFloat(ev);
+                if (ec === '11') lx2 = parseFloat(ev);
+                if (ec === '21') ly2 = parseFloat(ev);
+              }
+              if (loopPts.length === 0 || Math.hypot(loopPts[loopPts.length - 1].x - lx1, loopPts[loopPts.length - 1].y - ly1) > 1e-4) {
+                loopPts.push({ x: lx1, y: ly1 });
+              }
+              loopPts.push({ x: lx2, y: ly2 });
+            } else if (edgeType === 2) {
+              // Circular arc edge
+              let cx = 0, cy = 0, r = 0, sa = 0, ea = 360, ccw = 1;
+              while (idxP < pairs.length && !['72', '97', '92', '75'].includes(pairs[idxP][0])) {
+                const [ec, ev] = pairs[idxP++];
+                if (ec === '10') cx = parseFloat(ev);
+                if (ec === '20') cy = parseFloat(ev);
+                if (ec === '40') r = parseFloat(ev);
+                if (ec === '50') sa = parseFloat(ev);
+                if (ec === '51') ea = parseFloat(ev);
+                if (ec === '73') ccw = parseInt(ev, 10);
+              }
+              if (r > 0) {
+                let sweep = ccw ? ea - sa : sa - ea;
+                if (sweep <= 0) sweep += 360;
+                const steps = Math.max(8, Math.round((sweep / 360) * 36));
+                for (let s = 0; s <= steps; s++) {
+                  const deg = ccw ? sa + (sweep * s) / steps : sa - (sweep * s) / steps;
+                  const rad = (deg * Math.PI) / 180;
+                  loopPts.push({ x: cx + Math.cos(rad) * r, y: cy + Math.sin(rad) * r });
+                }
+              }
+            } else {
+              // Skip unsupported spline/ellipse edge body until next edge or boundary end
+              while (idxP < pairs.length && !['72', '97', '92', '75'].includes(pairs[idxP][0])) {
+                idxP++;
+              }
+            }
+          }
+          if (loopPts.length >= 3) {
+            const first = loopPts[0];
+            const last = loopPts[loopPts.length - 1];
+            if (Math.hypot(first.x - last.x, first.y - last.y) > 1e-4) {
+              loopPts.push({ ...first });
+            }
+            loops.push(loopPts);
+          }
+        }
+      }
+
+      if (loops.length > 0) {
+        entities.push({
+          layer,
+          aciColor,
+          trueColor24,
+          isSolidFill: true,
+          closed: true,
+          points: loops[0],
+          hatchLoops: loops,
+        });
       }
     }
   }
@@ -1550,20 +2006,55 @@ export function parseDxfToPanels(
   if (mainEntities.length === 0) return [];
 
   let seq = 0;
-  const paths: VectorPath[] = mainEntities.map((ent) => {
-    const role = mapDxfRole(ent.layer, ent.aciColor);
-    return {
-      id: `dxf-p-${seq++}`,
-      layerId: roleToLayerId(role),
-      role,
-      closed: ent.closed,
+  const paths: VectorPath[] = [];
+  const MAX_DXF_HATCH_PATHS = 2200;
+  let totalDxfHatchPaths = 0;
+  const scaleDxfPts = (pts: Point2D[]): Point2D[] =>
+    pts.map((pt) => ({
+      x: Number((pt.x * unitScale).toFixed(3)),
       // Flip Y from Cartesian DXF (Y-up) to screen CAD (Y-down) and apply unitScale
-      points: ent.points.map((pt) => ({
-        x: Number((pt.x * unitScale).toFixed(3)),
-        y: Number((-pt.y * unitScale).toFixed(3)),
-      })),
-    };
-  });
+      y: Number((-pt.y * unitScale).toFixed(3)),
+    }));
+
+  for (const ent of mainEntities) {
+    const role = mapDxfRole(ent.layer, ent.aciColor, ent.trueColor24, ent.isSolidFill);
+    if (ent.isSolidFill) {
+      const scaledLoops = (ent.hatchLoops && ent.hatchLoops.length > 0 ? ent.hatchLoops : [ent.points]).map(
+        scaleDxfPts
+      );
+      for (const loop of scaledLoops) {
+        if (loop.length < 3) continue;
+        paths.push({
+          id: `dxf-p-${seq++}`,
+          layerId: 'layer-engrave',
+          role: 'engrave',
+          closed: true,
+          points: loop,
+        });
+      }
+      if (totalDxfHatchPaths < MAX_DXF_HATCH_PATHS) {
+        const remaining = MAX_DXF_HATCH_PATHS - totalDxfHatchPaths;
+        const adaptiveSpacing = remaining < 400 ? 0.9 : remaining < 1000 ? 0.6 : 0.35;
+        const hatchPaths = generateSolidFillHatchPaths(
+          scaledLoops,
+          `dxf-fill-${seq++}`,
+          undefined,
+          adaptiveSpacing
+        );
+        const clipped = hatchPaths.length > remaining ? hatchPaths.slice(0, remaining) : hatchPaths;
+        paths.push(...clipped);
+        totalDxfHatchPaths += clipped.length;
+      }
+    } else {
+      paths.push({
+        id: `dxf-p-${seq++}`,
+        layerId: roleToLayerId(role),
+        role,
+        closed: ent.closed,
+        points: scaleDxfPts(ent.points),
+      });
+    }
+  }
 
   return decomposePathsIntoPanels(paths, label, options);
 }

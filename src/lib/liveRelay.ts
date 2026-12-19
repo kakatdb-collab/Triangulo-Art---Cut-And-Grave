@@ -12,6 +12,17 @@ import type { RemoteCameraCommand, RemoteLiveFeedDoc } from '../types/cad';
 export const MAX_RELAY_GCODE_CHARS = 1_100_000;
 export const MAX_RELAY_FRAME_CHARS = 520_000;
 
+let rateLimitCooldownUntilMs = 0;
+let pushInFlight = false;
+
+function triggerRateLimitCooldown(ms = 30_000) {
+  rateLimitCooldownUntilMs = Math.max(rateLimitCooldownUntilMs, Date.now() + ms);
+}
+
+function isRateLimitedNow(): boolean {
+  return Date.now() < rateLimitCooldownUntilMs;
+}
+
 async function getAuthHeaders(): Promise<Record<string, string> | null> {
   const user = auth.currentUser;
   if (!user) return null;
@@ -53,14 +64,20 @@ export async function pushStationLiveRelay(input: {
   sheetHeightMm: number;
   simGcodeCompact?: string;
 }): Promise<{ ok: boolean; remoteViewerCount?: number }> {
+  if (isRateLimitedNow() || pushInFlight) return { ok: false };
   const headers = await getAuthHeaders();
   if (!headers) return { ok: false };
+  pushInFlight = true;
   try {
     const res = await fetch(`/api/live/station/${encodeURIComponent(input.stationId)}`, {
       method: 'POST',
       headers,
       body: JSON.stringify(input),
     });
+    if (res.status === 429) {
+      triggerRateLimitCooldown(30_000);
+      return { ok: false };
+    }
     if (!res.ok) return { ok: false };
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
@@ -73,6 +90,8 @@ export async function pushStationLiveRelay(input: {
     };
   } catch {
     return { ok: false };
+  } finally {
+    pushInFlight = false;
   }
 }
 
@@ -80,6 +99,7 @@ export async function sendRelayCameraCommand(
   stationId: string,
   cameraCommand: RemoteCameraCommand
 ): Promise<boolean> {
+  if (isRateLimitedNow()) return false;
   const headers = await getAuthHeaders();
   if (!headers) return false;
   try {
@@ -88,6 +108,10 @@ export async function sendRelayCameraCommand(
       headers,
       body: JSON.stringify({ cameraCommand }),
     });
+    if (res.status === 429) {
+      triggerRateLimitCooldown(30_000);
+      return false;
+    }
     return res.ok;
   } catch {
     return false;
@@ -95,23 +119,30 @@ export async function sendRelayCameraCommand(
 }
 
 export async function deleteStationFromRelay(stationId: string): Promise<void> {
+  if (isRateLimitedNow()) return;
   const headers = await getAuthHeaders();
   if (!headers) return;
   try {
-    await fetch(`/api/live/station/${encodeURIComponent(stationId)}`, {
+    const res = await fetch(`/api/live/station/${encodeURIComponent(stationId)}`, {
       method: 'DELETE',
       headers,
     });
+    if (res.status === 429) triggerRateLimitCooldown(30_000);
   } catch {
     // non-fatal
   }
 }
 
 export async function fetchStationLiveRelayList(): Promise<RemoteLiveFeedDoc[]> {
+  if (isRateLimitedNow()) return [];
   const headers = await getAuthHeaders();
   if (!headers) return [];
   try {
     const res = await fetch('/api/live/stations', { headers });
+    if (res.status === 429) {
+      triggerRateLimitCooldown(30_000);
+      return [];
+    }
     if (!res.ok) return [];
     const data = (await res.json()) as { feeds?: RemoteLiveFeedDoc[] };
     return Array.isArray(data.feeds) ? data.feeds : [];
@@ -129,7 +160,7 @@ export interface LiveRelaySubscribeOptions {
 
 /**
  * Subscribe to real-time SSE live station updates (webcam frames, G-Code, cutting progress, camera commands)
- * for the signed-in user with automatic ticket refresh, viewer-count awareness & exponential backoff reconnection.
+ * for the signed-in user with automatic ticket refresh, viewer-count awareness & rate-limit-safe backoff.
  */
 export function subscribeLiveRelayFeeds(
   onFeeds: (feeds: RemoteLiveFeedDoc[]) => void,
@@ -143,14 +174,30 @@ export function subscribeLiveRelayFeeds(
   let closed = false;
   let es: EventSource | null = null;
   let reconnectTimer: number | null = null;
-  let backoffMs = 1200;
+  let backoffMs = 3_000;
+
+  const scheduleReconnect = (delayMs: number) => {
+    if (closed) return;
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    reconnectTimer = window.setTimeout(connect, delayMs);
+  };
 
   const connect = async () => {
     if (closed) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      scheduleReconnect(10_000);
+      return;
+    }
+    if (isRateLimitedNow()) {
+      opts.onConnectionChange?.(false);
+      scheduleReconnect(Math.max(15_000, rateLimitCooldownUntilMs - Date.now() + 1000));
+      return;
+    }
+
     const headers = await getAuthHeaders();
     if (!headers || closed) {
       opts.onConnectionChange?.(false);
-      reconnectTimer = window.setTimeout(connect, 3500);
+      scheduleReconnect(5_000);
       return;
     }
 
@@ -163,6 +210,13 @@ export function subscribeLiveRelayFeeds(
           clientStationId: opts.clientStationId ?? '',
         }),
       });
+      if (ticketRes.status === 429) {
+        triggerRateLimitCooldown(30_000);
+        opts.onConnectionChange?.(false);
+        backoffMs = Math.min(60_000, Math.max(30_000, backoffMs * 2));
+        scheduleReconnect(backoffMs);
+        return;
+      }
       if (!ticketRes.ok || closed) {
         throw new Error('ticket failed');
       }
@@ -172,7 +226,7 @@ export function subscribeLiveRelayFeeds(
       es = new EventSource(`/api/live/stream?ticket=${encodeURIComponent(ticket)}`);
 
       es.onopen = () => {
-        backoffMs = 1200;
+        backoffMs = 3_000;
         opts.onConnectionChange?.(true);
       };
 
@@ -203,20 +257,21 @@ export function subscribeLiveRelayFeeds(
         es?.close();
         es = null;
         if (!closed) {
-          reconnectTimer = window.setTimeout(connect, backoffMs);
-          backoffMs = Math.min(10000, Math.round(backoffMs * 1.5));
+          scheduleReconnect(backoffMs);
+          backoffMs = Math.min(60_000, Math.round(backoffMs * 2));
         }
       };
     } catch {
       opts.onConnectionChange?.(false);
       if (!closed) {
-        reconnectTimer = window.setTimeout(connect, backoffMs);
-        backoffMs = Math.min(10000, Math.round(backoffMs * 1.5));
+        scheduleReconnect(backoffMs);
+        backoffMs = Math.min(60_000, Math.round(backoffMs * 2));
       }
     }
   };
 
-  void connect();
+  // Small initial jitter so SSE ticket doesn't compete with initial module boot burst
+  scheduleReconnect(1200);
 
   return () => {
     closed = true;

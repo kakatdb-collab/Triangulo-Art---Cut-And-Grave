@@ -119,7 +119,18 @@ export const CopilotPanel: React.FC<CopilotPanelProps> = ({
         }),
       });
 
-      const data = await resp.json();
+      const rawText = await resp.text();
+      let data: Record<string, any> = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = {};
+      }
+      if (resp.status === 429) {
+        throw new Error(
+          'Muitas requisições simultâneas no servidor. Aguarde alguns segundos e tente novamente.'
+        );
+      }
       if (!resp.ok) {
         throw new Error(data.error || 'Falha ao consultar o Co-Piloto IA.');
       }

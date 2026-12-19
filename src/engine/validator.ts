@@ -788,30 +788,33 @@ export function autoFixPanels(
   const seenClosedSigs = new Set<string>();
 
   let cleaned = panels.map((panel) => {
-    const pSheet = panel.sheetIndex ?? 0;
+    try {
+      const pSheet = panel.sheetIndex ?? 0;
 
-    // 1. Drop exact duplicate single-segment cut lines & identical closed cut loops (scoped per sheet),
-    //    and remove micro-segments (< 0.16 mm) while preserving exact closure
-    let workingPaths = panel.paths
-      .map((path) => {
-        const pts = [...path.points];
-        if (pts.length < 2) return null;
+      // 1. Drop exact duplicate single-segment cut lines & identical closed cut loops (scoped per sheet),
+      //    sanitize non-finite points, and remove micro-segments (< 0.16 mm) while preserving exact closure
+      let workingPaths = (panel.paths ?? [])
+        .map((path) => {
+          const pts = (path.points ?? []).filter(
+            (pt) => pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)
+          );
+          if (pts.length < 2) return null;
 
-        // Drop exact duplicate single-segment paths
-        if (path.role === 'cut' && pts.length === 2) {
-          const key = `s${pSheet}:${segKey(
-            panel.nestedX + pts[0].x,
-            panel.nestedY + pts[0].y,
-            panel.nestedX + pts[1].x,
-            panel.nestedY + pts[1].y
-          )}`;
-          if (seenGlobal.has(key)) {
-            fixedCount++;
-            duplicatesRemovedCount++;
-            return null;
+          // Drop exact duplicate single-segment paths
+          if (path.role === 'cut' && pts.length === 2) {
+            const key = `s${pSheet}:${segKey(
+              panel.nestedX + pts[0].x,
+              panel.nestedY + pts[0].y,
+              panel.nestedX + pts[1].x,
+              panel.nestedY + pts[1].y
+            )}`;
+            if (seenGlobal.has(key)) {
+              fixedCount++;
+              duplicatesRemovedCount++;
+              return null;
+            }
+            seenGlobal.add(key);
           }
-          seenGlobal.add(key);
-        }
 
         // Drop exact duplicate closed cut paths
         if (path.role === 'cut' && path.closed && pts.length >= 3) {
@@ -879,12 +882,12 @@ export function autoFixPanels(
       workingPaths = stitched;
     }
 
-    // 3. Close single remaining open cut contours with gap <= 15.0 mm (guaranteeing 0.000 mm closure)
+    // 3. Close single remaining open cut contours with gap <= 20.0 mm (guaranteeing 0.000 mm closure)
     workingPaths = workingPaths.map((path) => {
       if (path.role === 'cut' && path.points.length >= 3 && isOpenCutPath(path)) {
         const pts = [...path.points];
         const gap = Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y);
-        if (gap <= 15.0) {
+        if (gap <= 20.0) {
           if (gap <= 0.6) {
             pts[pts.length - 1] = { x: pts[0].x, y: pts[0].y };
           } else {
@@ -1006,6 +1009,9 @@ export function autoFixPanels(
     }
 
     return tempPanel;
+    } catch {
+      return panel;
+    }
   });
 
   // 7. Auto re-nest across sheets if any panel exceeds sheet/bed bounds OR collides with another panel
