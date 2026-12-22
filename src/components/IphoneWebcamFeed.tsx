@@ -271,6 +271,25 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
     ? customUrl || null
     : activeFeed?.frameDataUrl || sseFrameDataUrl || null;
 
+  const lastAutoDemandRef = React.useRef<{ stationId: string; at: number }>({ stationId: '', at: 0 });
+  useEffect(() => {
+    if (useCustomMode || !activeChoice || !onRequestRemoteCamera) return;
+    if (activeImgSrc) return;
+    if (!activeFeed?.cameraActive) return;
+    const now = Date.now();
+    if (
+      lastAutoDemandRef.current.stationId === activeChoice.stationId &&
+      now - lastAutoDemandRef.current.at < 15_000
+    ) {
+      return;
+    }
+    lastAutoDemandRef.current = { stationId: activeChoice.stationId, at: now };
+    onRequestRemoteCamera(activeChoice.stationId, 'start', {
+      stationName: activeChoice.stationName,
+      machineName: activeChoice.machineName,
+    });
+  }, [useCustomMode, activeChoice, activeFeed?.cameraActive, activeImgSrc, onRequestRemoteCamera]);
+
   const isCloudLive = !useCustomMode && Boolean(activeFeed?.cameraActive && activeFeed?.frameDataUrl);
   const isSseLive = !useCustomMode && !isCloudLive && streamState === 'live' && Boolean(sseFrameDataUrl);
   const frameAgeSec =
@@ -331,15 +350,32 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
           />
         ) : activeChoice && !useCustomMode ? (
           <div className="text-center px-5 space-y-2.5">
-            {activeFeed?.cameraCommand === 'start' ? (
+            {activeFeed?.cameraCommand === 'start' || activeFeed?.cameraActive ? (
               <>
                 <Radio className="w-8 h-8 mx-auto text-emerald-400 animate-pulse" />
                 <div className="text-xs font-semibold text-slate-200">
-                  Ligando webcam de <strong>{activeChoice.stationName}</strong>...
+                  {activeFeed?.cameraActive
+                    ? <>Recebendo vídeo de <strong>{activeChoice.stationName}</strong>...</>
+                    : <>Ligando webcam de <strong>{activeChoice.stationName}</strong>...</>}
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Aguardando o computador conectado à laser iniciar a câmera e enviar o primeiro quadro.
+                  Aguardando o computador conectado à laser enviar o próximo quadro.
                 </p>
+                {onRequestRemoteCamera && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onRequestRemoteCamera(activeChoice.stationId, 'start', {
+                        stationName: activeChoice.stationName,
+                        machineName: activeChoice.machineName,
+                      })
+                    }
+                    className="px-3.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-200 inline-flex items-center gap-1.5 active:scale-95"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Solicitar Quadro Agora
+                  </button>
+                )}
               </>
             ) : (
               <>

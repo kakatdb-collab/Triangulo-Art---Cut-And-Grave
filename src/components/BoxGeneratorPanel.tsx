@@ -16,6 +16,7 @@ import {
   Ruler,
   Smartphone,
   Sparkles,
+  Wine,
 } from 'lucide-react';
 import {
   CalibrationSpec,
@@ -418,6 +419,7 @@ const ModelGlyph: React.FC<{ entryKey: string; active: boolean }> = ({ entryKey,
   if (entryKey === 'model:desk-organizer') return <LayoutGrid className={cls} />;
   if (entryKey === 'model:table-lamp') return <Lamp className={cls} />;
   if (entryKey === 'model:key-holder') return <KeyRound className={cls} />;
+  if (entryKey === 'model:wine-bottle-carrier') return <Wine className={cls} />;
   return <Coffee className={cls} />;
 };
 
@@ -538,9 +540,10 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
   };
 
   const applyModelProportionScale = (factor: number) => {
+    const maxH = modelSpec.modelId === 'wine-bottle-carrier' ? 390 : 310;
     const nextW = Math.max(70, Math.min(340, Math.round(modelSpec.widthMm * factor)));
     const nextD = Math.max(40, Math.min(240, Math.round(modelSpec.depthMm * factor)));
-    const nextH = Math.max(85, Math.min(310, Math.round(modelSpec.heightMm * factor)));
+    const nextH = Math.max(85, Math.min(maxH, Math.round(modelSpec.heightMm * factor)));
     const nextFrontH = modelSpec.frontHeightMm
       ? Math.max(36, Math.min(nextH - 22, Math.round(modelSpec.frontHeightMm * factor)))
       : modelSpec.frontHeightMm;
@@ -1535,8 +1538,8 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                   <EditableNumberInput
                     ariaLabel="Altura do modelo em mm"
                     value={modelSpec.heightMm}
-                    min={85}
-                    max={310}
+                    min={modelSpec.modelId === 'wine-bottle-carrier' ? 255 : 85}
+                    max={modelSpec.modelId === 'wine-bottle-carrier' ? 390 : 310}
                     step={5}
                     integer
                     onCommit={(val) => updateModel({ heightMm: val })}
@@ -1826,6 +1829,101 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                 </div>
               </>
             )}
+
+            {modelSpec.modelId === 'wine-bottle-carrier' && (() => {
+              const tMat = Math.max(1.5, material.thicknessMm);
+              const insetMm = Math.max(4.5, tMat * 1.45);
+              const innerW = Math.max(0, Math.round(modelSpec.widthMm - 2 * insetMm - 2 * tMat));
+              const innerD = Math.max(0, Math.round(modelSpec.depthMm - 2 * tMat));
+              return (
+                <>
+                  <div>
+                    <span className="block text-[10.5px] text-muted mb-1">
+                      Tipo de Garrafa (Preset Rápido)
+                    </span>
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {[
+                        { label: 'Vinho 750ml Padrão', w: 112, d: 104, h: 355, fh: 72, info: 'Ø até 92mm' },
+                        { label: 'Espumante / Champagne', w: 120, d: 112, h: 365, fh: 78, info: 'Ø até 100mm' },
+                        { label: 'Garrafa Compacta / Azeite', w: 98, d: 92, h: 295, fh: 64, info: 'Ø até 80mm' },
+                      ].map((preset) => {
+                        const active =
+                          modelSpec.widthMm === preset.w &&
+                          modelSpec.depthMm === preset.d &&
+                          modelSpec.heightMm === preset.h;
+                        return (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() =>
+                              updateModel({
+                                widthMm: preset.w,
+                                depthMm: preset.d,
+                                heightMm: preset.h,
+                                frontHeightMm: preset.fh,
+                              })
+                            }
+                            className={`py-1.5 px-2.5 rounded border text-left transition-colors flex items-center justify-between ${
+                              active
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                                : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            <span className="text-[11px] font-medium">{preset.label}</span>
+                            <span className="text-[9.5px] font-mono opacity-80">{preset.info}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="block text-[10.5px] text-muted mb-1">
+                      Padrão Vazado Decorativo
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {LAMP_PATTERN_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateModel({ lampPattern: opt.id as LampPatternStyle })}
+                          className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                            modelSpec.lampPattern === opt.id
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="block text-[10.5px] text-muted mb-1">
+                      Altura das Laterais do Berço (mm)
+                    </span>
+                    <EditableNumberInput
+                      ariaLabel="Altura das laterais do berço"
+                      value={modelSpec.frontHeightMm}
+                      min={54}
+                      max={Math.min(125, Math.round(modelSpec.heightMm * 0.34))}
+                      step={2}
+                      integer
+                      onCommit={(val) => updateModel({ frontHeightMm: val })}
+                      className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+
+                  <div className="px-2.5 py-2 rounded-md border border-hairline surface-elevated text-[10.5px] text-muted flex items-center justify-between">
+                    <span>Vão interno livre p/ garrafa</span>
+                    <span className="font-mono font-semibold text-emerald-400 tabular-nums">
+                      {innerW} × {innerD} mm
+                    </span>
+                  </div>
+                </>
+              );
+            })()}
 
             {/* Engraved text field for all models except lamp */}
             {modelSpec.modelId !== 'table-lamp' && (

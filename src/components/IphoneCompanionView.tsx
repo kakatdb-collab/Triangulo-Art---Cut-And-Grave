@@ -388,6 +388,25 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     };
   }, [user, isIOS]);
 
+  // Mobile Webcam Safety Net: while user is looking at the webcam view, poll Express Relay every 2.5s
+  // so iPhone Safari/PWA receives fresh frames even if iOS suspends or drops the SSE EventSource connection.
+  useEffect(() => {
+    if (!user) return;
+    const watchingCam = layoutMode === 'stacked' || heroView === 'webcam';
+    if (!watchingCam) return;
+    const pull = () => {
+      if (document.visibilityState === 'hidden') return;
+      void fetchStationLiveRelayList().then((latest) => {
+        if (latest.length > 0) {
+          setRelayLiveFeeds(latest);
+        }
+      });
+    };
+    pull();
+    const id = window.setInterval(pull, 2500);
+    return () => window.clearInterval(id);
+  }, [user, layoutMode, heroView]);
+
   const handleRefreshMachines = async () => {
     if (!user || refreshingMachines) return;
     setRefreshingMachines(true);

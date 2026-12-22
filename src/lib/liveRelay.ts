@@ -14,30 +14,7 @@ export const MAX_RELAY_FRAME_CHARS = 520_000;
 
 let rateLimitCooldownUntilMs = 0;
 let pushInFlight = false;
-
-function triggerRateLimitCooldown(ms = 30_000) {
-  rateLimitCooldownUntilMs = Math.max(rateLimitCooldownUntilMs, Date.now() + ms);
-}
-
-function isRateLimitedNow(): boolean {
-  return Date.now() < rateLimitCooldownUntilMs;
-}
-
-async function getAuthHeaders(): Promise<Record<string, string> | null> {
-  const user = auth.currentUser;
-  if (!user) return null;
-  try {
-    const token = await user.getIdToken();
-    return {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    };
-  } catch {
-    return null;
-  }
-}
-
-export async function pushStationLiveRelay(input: {
+type LiveRelayPushInput = {
   stationId: string;
   stationName: string;
   cameraActive: boolean;
@@ -63,11 +40,58 @@ export async function pushStationLiveRelay(input: {
   sheetWidthMm: number;
   sheetHeightMm: number;
   simGcodeCompact?: string;
-}): Promise<{ ok: boolean; remoteViewerCount?: number }> {
-  if (isRateLimitedNow() || pushInFlight) return { ok: false };
+};
+let pendingRelayPush: LiveRelayPushInput | null = null;
+
+function triggerRateLimitCooldown(ms = 30_000) {
+  rateLimitCooldownUntilMs = Math.max(rateLimitCooldownUntilMs, Date.now() + ms);
+}
+
+function isRateLimitedNow(): boolean {
+  return Date.now() < rateLimitCooldownUntilMs;
+}
+
+async function getAuthHeaders(): Promise<Record<string, string> | null> {
+  const user = auth.currentUser;
+  if (!user) return null;
+  try {
+    const token = await user.getIdToken();
+    return {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function pushStationLiveRelay(
+  input: LiveRelayPushInput
+): Promise<{ ok: boolean; remoteViewerCount?: number }> {
+  if (isRateLimitedNow()) return { ok: false };
+  if (pushInFlight) {
+    // Coalesce latest state while preserving any non-empty frame, G-Code, or clearCameraCommand flag
+    pendingRelayPush = {
+      ...(pendingRelayPush ?? input),
+      ...input,
+      frameDataUrl:
+        input.frameDataUrl !== undefined
+          ? input.frameDataUrl
+          : pendingRelayPush?.frameDataUrl,
+      simGcodeCompact:
+        input.simGcodeCompact !== undefined
+          ? input.simGcodeCompact
+          : pendingRelayPush?.simGcodeCompact,
+      clearCameraCommand: Boolean(
+        input.clearCameraCommand || pendingRelayPush?.clearCameraCommand
+      ),
+    };
+    return { ok: false };
+  }
   const headers = await getAuthHeaders();
   if (!headers) return { ok: false };
   pushInFlight = true;
+  let result: { ok: boolean; remoteViewerCount?: number } = { ok: false };
   try {
     const res = await fetch(`/api/live/station/${encodeURIComponent(input.stationId)}`, {
       method: 'POST',
@@ -83,15 +107,21 @@ export async function pushStationLiveRelay(input: {
       ok?: boolean;
       remoteViewerCount?: number;
     };
-    return {
+    result = {
       ok: true,
       remoteViewerCount:
         typeof data.remoteViewerCount === 'number' ? data.remoteViewerCount : undefined,
     };
+    return result;
   } catch {
     return { ok: false };
   } finally {
     pushInFlight = false;
+    const next = pendingRelayPush;
+    pendingRelayPush = null;
+    if (next && !isRateLimitedNow()) {
+      void pushStationLiveRelay(next);
+    }
   }
 }
 

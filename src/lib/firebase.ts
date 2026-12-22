@@ -804,6 +804,9 @@ export async function deleteCloudProject(projectId: string): Promise<void> {
 // Immutable Append-Only Activity Audit Logs (Admin Panel Visibility)
 // ============================================================================
 
+const recentAuditLogTimestamps = new Map<string, number>();
+const AUDIT_LOG_DEDUPE_MS = 15_000;
+
 export async function logUserActivity(input: {
   category: AuditLogCategory;
   action: string;
@@ -814,15 +817,30 @@ export async function logUserActivity(input: {
   const user = auth.currentUser;
   if (!user) return;
   try {
+    const cleanAction = input.action.trim().slice(0, 64) || 'action';
+    const cleanSummary = input.summary.trim().slice(0, 240) || 'Ação registrada';
+    const dedupeKey = `${input.category}:${cleanAction}:${cleanSummary}`;
+    const now = Date.now();
+    const prevAt = recentAuditLogTimestamps.get(dedupeKey) ?? 0;
+    if (now - prevAt < AUDIT_LOG_DEDUPE_MS) {
+      return;
+    }
+    recentAuditLogTimestamps.set(dedupeKey, now);
+    if (recentAuditLogTimestamps.size > 120) {
+      for (const [k, ts] of recentAuditLogTimestamps.entries()) {
+        if (now - ts >= AUDIT_LOG_DEDUPE_MS) recentAuditLogTimestamps.delete(k);
+      }
+    }
+
     const rand = Math.random().toString(36).slice(2, 8);
-    const logId = sanitizeId(`log_${Date.now()}_${rand}`);
+    const logId = sanitizeId(`log_${now}_${rand}`);
     const payload: Record<string, unknown> = {
       userId: user.uid,
       userEmail: (user.email || `${user.uid}@local.user`).trim().slice(0, 160),
       userName: (user.displayName || user.email?.split('@')[0] || 'Usuário').trim().slice(0, 100),
       category: input.category,
-      action: input.action.trim().slice(0, 64) || 'action',
-      summary: input.summary.trim().slice(0, 240) || 'Ação registrada',
+      action: cleanAction,
+      summary: cleanSummary,
       instanceId: (input.instanceId || 'inst_local').trim().slice(0, 80),
       createdAt: serverTimestamp(),
     };

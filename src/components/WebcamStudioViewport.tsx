@@ -302,7 +302,7 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
     initialPanY?: number;
   } | null>(null);
 
-  // Load remote live webcam frame into HTMLImageElement whenever Firestore pushes a fresh frame
+  // Load remote live webcam frame into HTMLImageElement whenever Relay or Firestore pushes a fresh frame
   useEffect(() => {
     const frameUrl = remoteLiveFeed?.frameDataUrl;
     if (!frameUrl) {
@@ -317,6 +317,22 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
     };
     img.src = frameUrl;
   }, [remoteLiveFeed?.frameDataUrl]);
+
+  const lastRemoteCamDemandRef = useRef<{ stationId: string; at: number }>({ stationId: '', at: 0 });
+  useEffect(() => {
+    if (!isRemoteMode || !activeRemoteStation?.id || !onRequestRemoteCamera) return;
+    if (remoteLiveFeed?.frameDataUrl) return;
+    if (!remoteLiveFeed?.cameraActive) return;
+    const now = Date.now();
+    if (
+      lastRemoteCamDemandRef.current.stationId === activeRemoteStation.id &&
+      now - lastRemoteCamDemandRef.current.at < 15_000
+    ) {
+      return;
+    }
+    lastRemoteCamDemandRef.current = { stationId: activeRemoteStation.id, at: now };
+    onRequestRemoteCamera('start');
+  }, [isRemoteMode, activeRemoteStation?.id, remoteLiveFeed?.cameraActive, remoteLiveFeed?.frameDataUrl, onRequestRemoteCamera]);
 
   // Load snapshot image element when snapshotDataUrl changes
   useEffect(() => {

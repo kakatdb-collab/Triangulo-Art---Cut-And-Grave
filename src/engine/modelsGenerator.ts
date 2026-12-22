@@ -38,6 +38,7 @@ export const COFFEE_POD_PRESETS: Record<
 };
 
 export const LAMP_PATTERN_OPTIONS: Array<{ id: LampPatternStyle; label: string }> = [
+  { id: 'snowflakes', label: 'Flocos de Neve (Natal)' },
   { id: 'diamonds', label: 'Losangos Geométricos' },
   { id: 'stars', label: 'Estrelas Vazadas' },
   { id: 'arches', label: 'Arcos Modernos' },
@@ -213,6 +214,34 @@ export const PARAMETRIC_MODELS_CATALOG: ParametricModelMeta[] = [
       partSpacingMm: 5,
     },
   },
+  {
+    id: 'wine-bottle-carrier',
+    title: 'Porta-Garrafa Vinho & Espumante',
+    shortTitle: 'Porta-Garrafa',
+    category: 'Decoração & Brindes',
+    description:
+      'Embalagem presenteável para garrafa de vinho ou espumante com coroa escalonada, alça para laço, janela vazada decorativa, faixa gravada e berço encaixado.',
+    partsBadge: '5 peças',
+    defaultSpec: {
+      modelId: 'wine-bottle-carrier',
+      name: 'Porta-Garrafa Vinho · Feliz Natal',
+      widthMm: 112,
+      depthMm: 104,
+      heightMm: 355,
+      frontHeightMm: 72,
+      tiltAngleDeg: 65,
+      compartments: 1,
+      hookCount: 4,
+      socketDiameterMm: 36,
+      lampPattern: 'snowflakes',
+      coffeePodKind: 'nespresso',
+      cableSlot: false,
+      engraveText: 'FELIZ NATAL',
+      fitMode: 'glue',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
 ];
 
 export function getDefaultModelSpec(modelId: ParametricModelId): ParametricModelSpec {
@@ -242,6 +271,10 @@ export function buildParametricModelName(spec: ParametricModelSpec): string {
             : 'Chá';
       return `Dispenser ${podLabel} (${spec.compartments} col.)`;
     }
+    case 'wine-bottle-carrier':
+      return cleanText
+        ? `Porta-Garrafa · ${cleanText}`
+        : `Porta-Garrafa ${Math.round(spec.widthMm)}×${Math.round(spec.heightMm)}mm`;
   }
 }
 
@@ -1172,6 +1205,67 @@ function buildDeskOrganizerPanels(
 
 // ─── MODEL 4: Luminária de Mesa Geométrica ────────────────────────────────────
 
+function addSnowflakeRosetteCutouts(
+  paths: VectorPath[],
+  cx: number,
+  cy: number,
+  outerR: number,
+  innerR: number,
+  armHalfW: number,
+  prefix: string,
+  petalCount = 6,
+  angleOffsetRad = 0
+): void {
+  if (outerR - innerR < 7.5) return;
+  const sectorStep = (Math.PI * 2) / petalCount;
+  const rMid = innerR + (outerR - innerR) * 0.64;
+
+  for (let i = 0; i < petalCount; i++) {
+    const aMid = angleOffsetRad + (i + 0.5) * sectorStep;
+    const halfSector = sectorStep / 2;
+    // Angular inset so wooden arms between adjacent petals stay >= 2 * armHalfW thick everywhere
+    const dInner = Math.asin(Math.min(0.88, armHalfW / innerR));
+    const dMid = Math.asin(Math.min(0.82, (armHalfW * 1.04) / rMid));
+    const dOuter = Math.asin(Math.min(0.76, (armHalfW * 1.12) / outerR));
+
+    const spanInner = halfSector - dInner;
+    const spanMid = halfSector - dMid;
+    const spanOuter = halfSector - dOuter;
+    if (spanMid <= 0.08 || spanOuter <= 0.08) continue;
+
+    // Crystalline branched-tip kite void: leaves a crisp 6-arm wooden snowflake positive silhouette
+    const pts: Point2D[] = [];
+    if (spanInner > 0.06) {
+      pts.push(
+        { x: cx + Math.cos(aMid - spanInner) * innerR, y: cy + Math.sin(aMid - spanInner) * innerR },
+        { x: cx + Math.cos(aMid + spanInner) * innerR, y: cy + Math.sin(aMid + spanInner) * innerR }
+      );
+    } else {
+      pts.push({ x: cx + Math.cos(aMid) * innerR, y: cy + Math.sin(aMid) * innerR });
+    }
+    const rTipNotch = outerR - Math.max(2.4, (outerR - innerR) * 0.14);
+    pts.push(
+      { x: cx + Math.cos(aMid + spanMid) * rMid, y: cy + Math.sin(aMid + spanMid) * rMid },
+      { x: cx + Math.cos(aMid + spanOuter) * outerR, y: cy + Math.sin(aMid + spanOuter) * outerR },
+      { x: cx + Math.cos(aMid) * rTipNotch, y: cy + Math.sin(aMid) * rTipNotch },
+      { x: cx + Math.cos(aMid - spanOuter) * outerR, y: cy + Math.sin(aMid - spanOuter) * outerR },
+      { x: cx + Math.cos(aMid - spanMid) * rMid, y: cy + Math.sin(aMid - spanMid) * rMid }
+    );
+
+    const closedPts = ensureClosedRing(pts, 0.3);
+    if (closedPts.length >= 4) {
+      paths.push({
+        id: `${prefix}-petal-${i}`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: true,
+        points: closedPts,
+      });
+    }
+  }
+}
+
 function addLampCutoutPattern(
   paths: VectorPath[],
   x0: number,
@@ -1179,9 +1273,36 @@ function addLampCutoutPattern(
   w: number,
   h: number,
   style: LampPatternStyle,
-  prefix: string
+  prefix: string,
+  minBridgeMm = 3.2
 ): void {
-  if (w < 24 || h < 36) return;
+  if (w < 24 || h < 34) return;
+
+  if (style === 'snowflakes') {
+    const cx = x0 + w / 2;
+    const armHalfW = Math.max(1.65, minBridgeMm * 0.56);
+    const maxR = Math.min(w * 0.46, 26);
+    const rows = h >= maxR * 3.9 ? 2 : 1;
+    const cellH = h / rows;
+    const rMain = Math.min(maxR, cellH * 0.44);
+    const rInner = Math.max(5.2, Math.min(7.2, rMain * 0.28));
+
+    for (let r = 0; r < rows; r++) {
+      const cy = y0 + (r + 0.5) * cellH;
+      addSnowflakeRosetteCutouts(
+        paths,
+        cx,
+        cy,
+        rMain,
+        rInner,
+        armHalfW,
+        `${prefix}-flake-${r}`,
+        6,
+        r % 2 === 0 ? 0 : Math.PI / 6
+      );
+    }
+    return;
+  }
 
   if (style === 'slats') {
     const cols = Math.max(3, Math.min(5, Math.floor(w / 16)));
@@ -1956,6 +2077,559 @@ function buildCoffeeDispenserPanels(
   ];
 }
 
+// ─── MODEL 7: Porta-Garrafa Vinho & Espumante (5 Peças Encaixadas) ───────────
+
+function buildCradleSideOutline(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  t: number,
+  kerfAdj: number,
+  vertTabs: TabInterval[],
+  topRadius = 4.0
+): Point2D[] {
+  const halfK = kerfAdj / 2;
+  const r = Math.max(0, Math.min(topRadius, (x1 - x0) * 0.12, 6));
+  const segs = 4;
+  const pts: Point2D[] = [];
+
+  // Top edge with smooth rounded corners
+  pts.push({ x: x0 + r, y: y0 }, { x: x1 - r, y: y0 });
+  for (let i = 1; i <= segs; i++) {
+    const a = -Math.PI / 2 + (i / segs) * (Math.PI / 2);
+    pts.push({ x: x1 - r + Math.cos(a) * r, y: y0 + r + Math.sin(a) * r });
+  }
+
+  // Right vertical edge with protruding tabs (x1 -> x1 + t)
+  for (const iv of [...vertTabs].sort((a, b) => a.start - b.start)) {
+    const s = Math.max(y0 + r + 1.5, iv.start - halfK);
+    const e = Math.min(y1 - 1.5, iv.end + halfK);
+    pts.push({ x: x1, y: s }, { x: x1 + t, y: s }, { x: x1 + t, y: e }, { x: x1, y: e });
+  }
+  pts.push({ x: x1, y: y1 }, { x: x0, y: y1 });
+
+  // Left vertical edge with protruding tabs (x0 -> x0 - t)
+  for (const iv of [...vertTabs].sort((a, b) => b.start - a.start)) {
+    const s = Math.max(y0 + r + 1.5, iv.start - halfK);
+    const e = Math.min(y1 - 1.5, iv.end + halfK);
+    pts.push({ x: x0, y: e }, { x: x0 - t, y: e }, { x: x0 - t, y: s }, { x: x0, y: s });
+  }
+
+  for (let i = 0; i < segs; i++) {
+    const a = Math.PI + (i / segs) * (Math.PI / 2);
+    pts.push({ x: x0 + r + Math.cos(a) * r, y: y0 + r + Math.sin(a) * r });
+  }
+
+  return ensureClosedRing(pts, 0.2);
+}
+
+function buildWineBottleCarrierPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT, slotSpan } = getJointCalibration(material, spec);
+
+  // Guaranteed safe structural margins for 2–8 mm plywood/MDF
+  const inset = r3(Math.max(4.5, t * 1.45));
+  const baseLift = r3(Math.max(6.0, t * 1.6));
+  const minW = Math.max(96, Math.ceil(56 + 2 * inset + 2 * t));
+  const minD = Math.max(90, Math.ceil(56 + 2 * t));
+
+  const W = Math.max(minW, Math.min(165, spec.widthMm));
+  const D = Math.max(minD, Math.min(165, spec.depthMm));
+  const H = Math.max(255, Math.min(390, spec.heightMm));
+  const minCradleH = Math.max(54, Math.ceil(baseLift + slotT + 38));
+  const cradleH = Math.max(minCradleH, Math.min(Math.round(H * 0.34), spec.frontHeightMm || 72));
+
+  const bodyW = r3(W - 2 * inset - 2 * t);
+  const bodyD = r3(D - 2 * t);
+
+  // Connector Set 1 & 2: Base Floor <-> All 4 lower walls (2 sturdy tabs per edge)
+  const fbTabW = r3(Math.min(22, Math.max(13, bodyW * 0.27)));
+  const lrTabW = r3(Math.min(22, Math.max(13, bodyD * 0.27)));
+  const fbBaseTabs = computeEvenTabs(t, t + bodyW, 2, fbTabW);
+  const lrBaseTabs = computeEvenTabs(t, t + bodyD, 2, lrTabW);
+
+  // Connector Set 3: Left & Right Cradle Walls <-> Front & Back Tall Faces (2 vertical tabs per corner)
+  const sideVertTop = r3(Math.max(8, t * 1.7));
+  const sideVertBot = r3(cradleH - baseLift - slotT - Math.max(5.5, t * 1.15));
+  const availSideVert = sideVertBot - sideVertTop;
+  const sideTabCount = availSideVert >= 34 ? 2 : 1;
+  const sideTabW = r3(
+    sideTabCount === 2
+      ? Math.min(14, Math.max(9.5, availSideVert * 0.27))
+      : Math.min(20, Math.max(12, availSideVert * 0.55))
+  );
+  const sideVertTabs = computeEvenTabs(sideVertTop, sideVertBot, sideTabCount, sideTabW);
+
+  // 1. Base do Berço (interlocks on all 4 sides)
+  const basePaths: VectorPath[] = [
+    {
+      id: 'wine-base-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(t, t, t + bodyW, t + bodyD, t, kerfAdj, {
+        top: fbBaseTabs,
+        right: lrBaseTabs,
+        bottom: fbBaseTabs,
+        left: lrBaseTabs,
+      }),
+    },
+  ];
+
+  // 2 & 3. Laterais do Berço (rounded top corners, 2 base slots, 2+2 protruding side tabs)
+  const makeCradleSide = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const outline = buildCradleSideOutline(
+      t,
+      0,
+      t + bodyD,
+      cradleH,
+      t,
+      kerfAdj,
+      sideVertTabs,
+      4.0
+    );
+    const sPaths: VectorPath[] = [
+      {
+        id: `wine-side-${side}-outer`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: false,
+        points: outline,
+      },
+    ];
+    lrBaseTabs.forEach((iv, i) => {
+      const { s, len } = slotSpan(iv);
+      sPaths.push(
+        makeRectPath(
+          `wine-side-${side}-bot-${i}`,
+          s,
+          cradleH - baseLift - slotT,
+          len,
+          slotT,
+          true
+        )
+      );
+    });
+
+    const x3D = isLeft ? -(bodyW / 2 + t / 2) : bodyW / 2 + t / 2;
+    return normalizePanelGeometry({
+      id: `wine-side-${side}`,
+      label: isLeft ? 'Lateral Berço Esq.' : 'Lateral Berço Dir.',
+      widthMm: bodyD + 2 * t,
+      heightMm: cradleH,
+      nestedX: 0,
+      nestedY: 0,
+      paths: sPaths,
+      transform3D: {
+        position: [x3D, cradleH / 2, 0],
+        rotation: [0, isLeft ? -Math.PI / 2 : Math.PI / 2, 0],
+        explodeVector: [isLeft ? -36 : 36, 0, 0],
+      },
+    });
+  };
+
+  // 4 & 5. Faces Frontal e Traseira (stepped crown, anatomical handle, decorative openwork & engraved scroll)
+  const bodyTopY = 30;
+  const cradleTopY = H - cradleH;
+  const topBodyHalfW = r3(W * 0.425);
+  const step1HalfW = r3(topBodyHalfW - 4.6);
+  const step2HalfW = r3(step1HalfW - 5.0);
+  const step1Y = 22;
+  const step2Y = 12;
+  const crownArchDrop = 2.6;
+
+  // Smooth quadratic taper along the bottle body from cradleTopY up to bodyTopY
+  const taperCtrlX = r3(W / 2 + topBodyHalfW + (W / 2 - topBodyHalfW) * 0.72);
+  const taperCtrlY = r3(bodyTopY + (cradleTopY - bodyTopY) * 0.46);
+
+  const faceHalfWidthAtY = (y: number): number => {
+    if (y >= cradleTopY) return W / 2;
+    if (y <= step2Y) return step2HalfW;
+    if (y <= step1Y) return step1HalfW;
+    if (y <= bodyTopY) return topBodyHalfW;
+    // Approximate inverse quadratic Bezier parameter u in [0, 1] from bodyTopY -> cradleTopY
+    const p0y = bodyTopY;
+    const p1y = taperCtrlY;
+    const p2y = cradleTopY;
+    let lo = 0;
+    let hi = 1;
+    for (let iter = 0; iter < 12; iter++) {
+      const mid = (lo + hi) / 2;
+      const ym = (1 - mid) * (1 - mid) * p0y + 2 * (1 - mid) * mid * p1y + mid * mid * p2y;
+      if (ym < y) lo = mid;
+      else hi = mid;
+    }
+    const u = (lo + hi) / 2;
+    const xRight =
+      (1 - u) * (1 - u) * (W / 2 + topBodyHalfW) +
+      2 * (1 - u) * u * taperCtrlX +
+      u * u * W;
+    return Math.max(step2HalfW, xRight - W / 2);
+  };
+
+  const buildFaceOutline = (): Point2D[] => {
+    const pts: Point2D[] = [];
+    const cx = W / 2;
+
+    // Gentle top arch across stepped crown apex (eliminates sharp top corners & false tab hits)
+    const archSegs = 6;
+    for (let i = 0; i <= archSegs; i++) {
+      const f = i / archSegs; // 0..1 from left to right
+      const u = (f - 0.5) * 2; // -1..1
+      pts.push({
+        x: cx + u * step2HalfW,
+        y: crownArchDrop * u * u,
+      });
+    }
+
+    // Right vintage stepped crown shoulders
+    pts.push(
+      { x: cx + step2HalfW, y: step2Y },
+      { x: cx + step1HalfW, y: step2Y },
+      { x: cx + step1HalfW, y: step1Y },
+      { x: cx + topBodyHalfW, y: step1Y },
+      { x: cx + topBodyHalfW, y: bodyTopY }
+    );
+
+    // Right gracefully curved bottle-carrier side down to top of cradle
+    const curveSegs = 14;
+    for (let i = 1; i <= curveSegs; i++) {
+      const u = i / curveSegs;
+      const omt = 1 - u;
+      pts.push({
+        x: omt * omt * (cx + topBodyHalfW) + 2 * omt * u * taperCtrlX + u * u * W,
+        y: omt * omt * bodyTopY + 2 * omt * u * taperCtrlY + u * u * cradleTopY,
+      });
+    }
+
+    // Straight lower cradle section (exact 90° vertical walls for rock-solid mortise slots)
+    pts.push({ x: W, y: H }, { x: 0, y: H }, { x: 0, y: cradleTopY });
+
+    // Left mirrored curved bottle-carrier side up to bodyTopY
+    const leftCtrlX = W - taperCtrlX;
+    for (let i = curveSegs - 1; i >= 0; i--) {
+      const u = i / curveSegs;
+      const omt = 1 - u;
+      pts.push({
+        x: omt * omt * (cx - topBodyHalfW) + 2 * omt * u * leftCtrlX + u * u * 0,
+        y: omt * omt * bodyTopY + 2 * omt * u * taperCtrlY + u * u * cradleTopY,
+      });
+    }
+
+    // Left mirrored stepped crown shoulders
+    pts.push(
+      { x: cx - topBodyHalfW, y: step1Y },
+      { x: cx - step1HalfW, y: step1Y },
+      { x: cx - step1HalfW, y: step2Y },
+      { x: cx - step2HalfW, y: step2Y }
+    );
+
+    return ensureClosedRing(pts, 0.22);
+  };
+
+  const addRibbonBanner = (
+    paths: VectorPath[],
+    cx: number,
+    cy: number,
+    bannerHalfW: number,
+    bannerH: number,
+    text: string,
+    prefix: string
+  ) => {
+    const archLift = 4.2;
+    const halfH = bannerH / 2;
+    const segs = 10;
+    const topPts: Point2D[] = [];
+    const botPts: Point2D[] = [];
+    for (let i = 0; i <= segs; i++) {
+      const u = (i / segs) * 2 - 1; // -1..1
+      const yCurve = -archLift * (1 - u * u);
+      const x = cx + u * bannerHalfW;
+      topPts.push({ x, y: cy - halfH + yCurve });
+      botPts.push({ x, y: cy + halfH + yCurve });
+    }
+    // Engraved ribbon scroll outline (pure engraving, zero structural weakening)
+    const ribbonBorder: Point2D[] = [
+      ...topPts,
+      { x: cx + bannerHalfW + 5.5, y: cy - halfH + 3.5 },
+      { x: cx + bannerHalfW + 1.5, y: cy + 1.5 },
+      { x: cx + bannerHalfW + 5.5, y: cy + halfH + 2.5 },
+      ...[...botPts].reverse(),
+      { x: cx - bannerHalfW - 5.5, y: cy + halfH + 2.5 },
+      { x: cx - bannerHalfW - 1.5, y: cy + 1.5 },
+      { x: cx - bannerHalfW - 5.5, y: cy - halfH + 3.5 },
+    ];
+    paths.push({
+      id: `${prefix}-ribbon-scroll`,
+      layerId: 'layer-engrave',
+      role: 'engrave',
+      closed: true,
+      isHole: false,
+      points: ensureClosedRing(ribbonBorder, 0.25),
+    });
+
+    addCenteredEngraveText(
+      paths,
+      text,
+      cx,
+      cy - archLift * 0.45,
+      bannerHalfW * 1.72,
+      Math.min(9.5, bannerH * 0.42),
+      `${prefix}-txt`
+    );
+  };
+
+  const addBottleFaceOpenwork = (
+    paths: VectorPath[],
+    yTop: number,
+    yBot: number,
+    prefix: string
+  ) => {
+    const availH = yBot - yTop;
+    if (availH < 34) return;
+    const cx = W / 2;
+    const minSafeBridge = Math.max(2.8, t * 0.92);
+    const sideFrame = Math.max(12.5, t * 2.4);
+    const minHalfW = Math.min(faceHalfWidthAtY(yTop), faceHalfWidthAtY(yBot)) - sideFrame;
+    if (minHalfW < 14) return;
+
+    if (spec.lampPattern !== 'snowflakes') {
+      addLampCutoutPattern(
+        paths,
+        cx - minHalfW,
+        yTop,
+        minHalfW * 2,
+        availH,
+        spec.lampPattern,
+        prefix,
+        minSafeBridge
+      );
+      return;
+    }
+
+    // Snowflake / Winter Crystal Openwork inspired by laser-cut plywood wine carriers:
+    // Positive wooden 6-arm snowflakes formed by clean wedge cutouts + safe snowfall dot accents
+    const armHalfW = Math.max(1.75, minSafeBridge * 0.58);
+    const placedCircles: Array<{ x: number; y: number; r: number }> = [];
+
+    const addSafeDot = (id: string, x: number, y: number, r: number) => {
+      if (r < 1.8) return;
+      const edgeHalfW = faceHalfWidthAtY(y) - sideFrame;
+      if (Math.abs(x - cx) + r > edgeHalfW) return;
+      if (y - r < yTop + 1 || y + r > yBot - 1) return;
+      for (const c of placedCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < r + c.r + minSafeBridge + 0.6) return;
+      }
+      placedCircles.push({ x, y, r });
+      paths.push(makeCircleHole(id, x, y, r, 18));
+    };
+
+    if (availH >= 84) {
+      // Two stacked rosettes: upper crown 6-arm crystal + main big 6-arm snowflake
+      const rMain = Math.min(25, faceHalfWidthAtY(yBot - 26) - sideFrame - 1, availH * 0.27);
+      const cyMain = r3(yBot - rMain - 4);
+      const rMainInner = Math.max(5.2, rMain * 0.27);
+      addSnowflakeRosetteCutouts(
+        paths,
+        cx,
+        cyMain,
+        rMain,
+        rMainInner,
+        armHalfW,
+        `${prefix}-main`,
+        6,
+        0
+      );
+      placedCircles.push({ x: cx, y: cyMain, r: rMain });
+
+      const topAvailH = cyMain - rMain - minSafeBridge - 3 - yTop;
+      if (topAvailH >= 28) {
+        const rTop = Math.min(18, faceHalfWidthAtY(yTop + topAvailH / 2) - sideFrame - 2, topAvailH * 0.45);
+        const cyTop = r3(yTop + rTop + 3);
+        const rTopInner = Math.max(4.6, rTop * 0.29);
+        addSnowflakeRosetteCutouts(
+          paths,
+          cx,
+          cyTop,
+          rTop,
+          rTopInner,
+          armHalfW,
+          `${prefix}-top`,
+          6,
+          Math.PI / 6
+        );
+        placedCircles.push({ x: cx, y: cyTop, r: rTop });
+
+        // Snowfall accent circles nestled cleanly in left/right flanks between rosettes
+        const midY = (cyTop + cyMain) / 2;
+        const flankX = Math.min(faceHalfWidthAtY(midY) - sideFrame - 3.2, rMain * 0.88);
+        addSafeDot(`${prefix}-dot-ml`, cx - flankX, midY, 2.5);
+        addSafeDot(`${prefix}-dot-mr`, cx + flankX, midY, 2.5);
+      }
+
+      // Upper arch corner snowfall dots
+      const topDotY = yTop + 9;
+      const topDotX = Math.min(faceHalfWidthAtY(topDotY) - sideFrame - 3.2, rMain * 0.92);
+      addSafeDot(`${prefix}-dot-tl`, cx - topDotX, topDotY, 2.3);
+      addSafeDot(`${prefix}-dot-tr`, cx + topDotX, topDotY, 2.3);
+    } else {
+      // Single centered snowflake rosette + symmetric corner snowfall dots
+      const cy = r3((yTop + yBot) / 2);
+      const rMain = Math.min(24, faceHalfWidthAtY(cy) - sideFrame - 1, availH * 0.43);
+      const rInner = Math.max(5.0, rMain * 0.28);
+      addSnowflakeRosetteCutouts(
+        paths,
+        cx,
+        cy,
+        rMain,
+        rInner,
+        armHalfW,
+        `${prefix}-solo`,
+        6,
+        Math.PI / 6
+      );
+      placedCircles.push({ x: cx, y: cy, r: rMain });
+
+      const dy = Math.min(availH * 0.34, rMain * 0.82);
+      const dx = Math.min(faceHalfWidthAtY(cy) - sideFrame - 3.2, rMain * 0.96);
+      addSafeDot(`${prefix}-dot-1`, cx - dx, cy - dy, 2.3);
+      addSafeDot(`${prefix}-dot-2`, cx + dx, cy - dy, 2.3);
+      addSafeDot(`${prefix}-dot-3`, cx - dx, cy + dy, 2.3);
+      addSafeDot(`${prefix}-dot-4`, cx + dx, cy + dy, 2.3);
+    }
+  };
+
+  const makeTallFace = (side: 'front' | 'back'): CadPanel => {
+    const isFront = side === 'front';
+    const cx = W / 2;
+    const fPaths: VectorPath[] = [
+      {
+        id: `wine-${side}-outer`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: false,
+        points: buildFaceOutline(),
+      },
+    ];
+
+    // Mortise slots for Base Floor (2 horizontal slots along lower cradle)
+    fbBaseTabs.forEach((iv, i) => {
+      const { s, len } = slotSpan(iv);
+      fPaths.push(
+        makeRectPath(`wine-${side}-bot-${i}`, inset + s, H - baseLift - slotT, len, slotT, true)
+      );
+    });
+
+    // Mortise slots for Left & Right Side Cradle Walls (vertical slots on lower cradle section)
+    sideVertTabs.forEach((iv, i) => {
+      const { s, len } = slotSpan(iv);
+      const sy = cradleTopY + s;
+      fPaths.push(makeRectPath(`wine-${side}-l-${i}`, inset, sy, slotT, len, true));
+      fPaths.push(makeRectPath(`wine-${side}-r-${i}`, W - inset - slotT, sy, slotT, len, true));
+    });
+
+    // Anatomical carrying & satin-ribbon handle cutout in top crown + scored halo frame
+    const handleW = r3(Math.min(52, Math.max(36, step2HalfW * 2 - 20)));
+    const handleH = 15.5;
+    const handleCy = 31;
+    fPaths.push({
+      id: `wine-${side}-handle`,
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: true,
+      points: makeRoundedRectPoints(
+        cx - handleW / 2,
+        handleCy - handleH / 2,
+        handleW,
+        handleH,
+        handleH / 2 - 0.5,
+        6
+      ),
+    });
+    fPaths.push({
+      id: `wine-${side}-handle-frame`,
+      layerId: 'layer-engrave',
+      role: 'engrave',
+      closed: true,
+      isHole: false,
+      points: makeRoundedRectPoints(
+        cx - handleW / 2 - 2.6,
+        handleCy - handleH / 2 - 2.6,
+        handleW + 5.2,
+        handleH + 5.2,
+        handleH / 2 + 2.1,
+        6
+      ),
+    });
+
+    // Decorative openwork window + optional arched scroll ribbon banner with engraved text
+    const winTopY = r3(handleCy + handleH / 2 + 16);
+    const winBotY = r3(cradleTopY - 12);
+    const cleanText = spec.engraveText.trim();
+
+    if (cleanText && winBotY - winTopY >= 120) {
+      const bannerCy = r3(winTopY + (winBotY - winTopY) * 0.56);
+      const bannerH = 24;
+      const bannerSafePad = Math.max(7, t * 1.4);
+      const upperBotY = r3(bannerCy - bannerH / 2 - bannerSafePad);
+      const lowerTopY = r3(bannerCy + bannerH / 2 + bannerSafePad);
+
+      addBottleFaceOpenwork(fPaths, winTopY, upperBotY, `wine-${side}-up`);
+      addBottleFaceOpenwork(fPaths, lowerTopY, winBotY, `wine-${side}-lo`);
+
+      const bannerHalfW = r3(Math.max(24, faceHalfWidthAtY(bannerCy) - 13));
+      addRibbonBanner(fPaths, cx, bannerCy, bannerHalfW, bannerH, cleanText, `wine-${side}`);
+    } else {
+      addBottleFaceOpenwork(fPaths, winTopY, winBotY, `wine-${side}-full`);
+    }
+
+    const z3D = isFront ? bodyD / 2 + t / 2 : -(bodyD / 2 + t / 2);
+    return normalizePanelGeometry({
+      id: `wine-${side}`,
+      label: isFront ? 'Face Frontal Porta-Garrafa' : 'Face Traseira Porta-Garrafa',
+      widthMm: W,
+      heightMm: H,
+      nestedX: 0,
+      nestedY: 0,
+      paths: fPaths,
+      transform3D: {
+        position: [0, H / 2, z3D],
+        rotation: [0, isFront ? 0 : Math.PI, 0],
+        explodeVector: [0, 0, isFront ? 38 : -38],
+      },
+    });
+  };
+
+  return [
+    normalizePanelGeometry({
+      id: 'wine-base',
+      label: 'Base do Berço',
+      widthMm: bodyW + 2 * t,
+      heightMm: bodyD + 2 * t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: basePaths,
+      transform3D: {
+        position: [0, baseLift + t / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, -32, 0],
+      },
+    }),
+    makeCradleSide('left'),
+    makeCradleSide('right'),
+    makeTallFace('front'),
+    makeTallFace('back'),
+  ];
+}
+
 // ─── Unified Entry Point ──────────────────────────────────────────────────────
 
 export function generateParametricModelPanels(
@@ -1983,6 +2657,9 @@ export function generateParametricModelPanels(
       break;
     case 'coffee-dispenser':
       panels = buildCoffeeDispenserPanels(spec, material);
+      break;
+    case 'wine-bottle-carrier':
+      panels = buildWineBottleCarrierPanels(spec, material);
       break;
   }
 

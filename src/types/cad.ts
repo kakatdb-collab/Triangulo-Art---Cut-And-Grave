@@ -410,9 +410,10 @@ export type ParametricModelId =
   | 'desk-organizer'
   | 'table-lamp'
   | 'key-holder'
-  | 'coffee-dispenser';
+  | 'coffee-dispenser'
+  | 'wine-bottle-carrier';
 
-export type LampPatternStyle = 'diamonds' | 'stars' | 'arches' | 'slats';
+export type LampPatternStyle = 'snowflakes' | 'diamonds' | 'stars' | 'arches' | 'slats';
 export type CoffeePodKind = 'nespresso' | 'dolce-gusto' | 'tea-bags';
 
 export interface ParametricModelSpec {

@@ -203,6 +203,7 @@ import {
 } from './lib/localStore';
 import {
   deleteStationFromRelay,
+  fetchStationLiveRelayList,
   MAX_RELAY_GCODE_CHARS,
   mergeLiveFeeds,
   pushStationLiveRelay,
@@ -777,29 +778,37 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   );
 
   // Camera ALWAYS binds to the station physically connected to the laser machine!
-  // If this PC is NOT connected to a laser, automatically bind camera feeds to the laser-connected PC.
+  // If this PC is NOT connected to a laser, automatically bind camera feeds to the laser-connected PC
+  // (or, if none has USB plugged in yet, to another online PC whose webcam is actively streaming).
   const laserCameraStation = useMemo(() => {
     if (activeRemoteStation) return activeRemoteStation;
     if (!machineState.connected) {
       const now = Date.now();
-      const connectedOthers = mergedRemoteStations
-        .filter((s) => s.id !== instanceId && s.connected)
+      const activeCamStationIds = new Set(
+        allRelayLiveFeeds.filter((f) => f.cameraActive).map((f) => f.stationId)
+      );
+      const otherStations = mergedRemoteStations
+        .filter((s) => s.id !== instanceId && (s.connected || activeCamStationIds.has(s.id)))
         .sort((a, b) => {
           const aRun = a.machineStatus === 'Run' || a.machineStatus === 'Hold';
           const bRun = b.machineStatus === 'Run' || b.machineStatus === 'Hold';
           if (aRun !== bRun) return aRun ? -1 : 1;
+          if (a.connected !== b.connected) return a.connected ? -1 : 1;
+          const aCam = activeCamStationIds.has(a.id);
+          const bCam = activeCamStationIds.has(b.id);
+          if (aCam !== bCam) return aCam ? -1 : 1;
           const ta = Date.parse(a.updatedAt || '') || 0;
           const tb = Date.parse(b.updatedAt || '') || 0;
           return tb - ta;
         });
-      const fresh = connectedOthers.find((s) => {
+      const fresh = otherStations.find((s) => {
         const t = Date.parse(s.updatedAt || '') || 0;
         return now - t < 600_000;
       });
-      return fresh ?? connectedOthers[0] ?? null;
+      return fresh ?? otherStations[0] ?? null;
     }
     return null;
-  }, [activeRemoteStation, machineState.connected, mergedRemoteStations, instanceId]);
+  }, [activeRemoteStation, machineState.connected, mergedRemoteStations, allRelayLiveFeeds, instanceId]);
 
   const subscribedLiveFeedStationId = isControllingRemote
     ? activeRemoteStationId
@@ -1361,7 +1370,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   useEffect(() => {
     if (!user) return;
 
-    const publishStation = () => {
+    let lastPublishedSig = '';
+    const publishStation = (isPeriodic = false) => {
+      if (isPeriodic && document.visibilityState === 'hidden') return;
       const pct =
         machineState.jobLineTotal > 0
           ? Math.min(100, Math.round((machineState.jobLineCurrent / machineState.jobLineTotal) * 100))
@@ -1375,6 +1386,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           : machineState.connected
             ? machineState.status
             : 'Idle';
+      const sig = `${instanceLabel}|${machine.name}|${machineState.connected}|${hostStationEnabled}|${effectiveStatus}|${activeJob?.id ?? ''}|${projectName}|${isActiveCut ? Math.floor(pct / 10) : 0}|${material.name}`;
+      if (!isPeriodic && sig === lastPublishedSig) return;
+      lastPublishedSig = sig;
       void upsertRemoteStation({
         stationId: instanceId,
         stationName: instanceLabel,
@@ -1399,9 +1413,11 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       });
     };
 
-    publishStation();
-    const timer = window.setInterval(publishStation, 25_000);
+    // Debounced state-transition write + quota-safe 3-minute keepalive (down from 25s -> >85% fewer Firestore writes)
+    const debounceTimer = window.setTimeout(() => publishStation(false), 1500);
+    const timer = window.setInterval(() => publishStation(true), 180_000);
     return () => {
+      window.clearTimeout(debounceTimer);
       window.clearInterval(timer);
     };
   }, [
@@ -1822,6 +1838,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (webcamVideoRef.current) {
       webcamVideoRef.current.srcObject = null;
     }
+    remoteCameraDemandUntilRef.current = 0;
+    setRemoteCameraDemandActive(false);
     setWebcamActive(false);
   };
 
@@ -1831,21 +1849,51 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setWebcamError('Este navegador não oferece suporte a acesso à webcam.');
       return;
     }
+    // Preserve any remote demand lease while restarting the local camera track
+    const prevDemandUntil = remoteCameraDemandUntilRef.current;
     handleStopWebcam();
+    if (prevDemandUntil > Date.now()) {
+      remoteCameraDemandUntilRef.current = prevDemandUntil;
+      setRemoteCameraDemandActive(true);
+    }
     try {
       const constraints: MediaStreamConstraints = {
         video: requestedDeviceId
-          ? { deviceId: { exact: requestedDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+          ? { deviceId: { ideal: requestedDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
           : { width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+      } catch {
+        // Fallback if previously saved USB camera deviceId changed port
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      }
       webcamStreamRef.current = stream;
-      if (webcamVideoRef.current) {
-        webcamVideoRef.current.srcObject = stream;
-        await webcamVideoRef.current.play().catch(() => {});
+      const vid = webcamVideoRef.current;
+      if (vid) {
+        vid.srcObject = stream;
+        await vid.play().catch(() => {});
+        // Wait briefly for first decoded video frame so immediate remote snapshot is never black/empty
+        if (vid.readyState < 2 || vid.videoWidth <= 0) {
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              vid.removeEventListener('loadeddata', finish);
+              vid.removeEventListener('playing', finish);
+              resolve();
+            };
+            vid.addEventListener('loadeddata', finish, { once: true });
+            vid.addEventListener('playing', finish, { once: true });
+            window.setTimeout(finish, 800);
+          });
+        }
       }
       setWebcamActive(true);
+      liveFeedStateRef.current.webcamActive = true;
       setCameraOverlay((prev) => ({
         ...prev,
         sourceType: 'webcam',
@@ -1853,6 +1901,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         deviceId: requestedDeviceId ?? prev.deviceId,
       }));
       void handleRefreshCameras();
+      window.setTimeout(() => {
+        void pushHostLiveFeedRef.current({ forceFrame: true });
+      }, 250);
       notify('Webcam conectada na Tela Exclusiva da Webcam.');
     } catch (err) {
       const msg =
@@ -6491,9 +6542,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     return () => unsub();
   }, [user, syncStationId, instanceId]);
 
-  // Outgoing live debounced push (1.1s debounce; zero echo loops & zero no-op writes)
+  const [remoteRelayViewerCount, setRemoteRelayViewerCount] = useState<number>(0);
+  const remoteRelayViewerCountRef = useRef<number>(0);
+  const remoteCameraDemandUntilRef = useRef<number>(0);
+  const [remoteCameraDemandActive, setRemoteCameraDemandActive] = useState<boolean>(false);
+  const lastFirestoreFramePushAtRef = useRef<number>(0);
+
+  // Outgoing live debounced push — ONLY writes large workspace docs to Firestore when another device is actively connected/controlling (cuts DB writes >95%)
   useEffect(() => {
     if (!user || !syncStationId) return;
+    if (!isControllingRemote && remoteRelayViewerCount === 0) return;
     if (isApplyingRemoteSyncRef.current) return;
     if (currentWorkspaceFingerprint === lastSyncedFingerprintRef.current) return;
 
@@ -6522,10 +6580,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           );
         })
         .catch(() => {});
-    }, 1100);
+    }, 4500);
 
     return () => window.clearTimeout(timer);
-  }, [user, syncStationId, instanceId, instanceLabel, currentWorkspaceFingerprint]);
+  }, [user, syncStationId, isControllingRemote, remoteRelayViewerCount, instanceId, instanceLabel, currentWorkspaceFingerprint]);
 
   // ============================================================================
   // Cloud-Relayed Live Remote Webcam & Real-Time Cut Simulation Feed
@@ -6533,8 +6591,6 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   // ============================================================================
   const liveFeedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastPublishedLiveGcodeSigRef = useRef<string>('');
-  const [remoteRelayViewerCount, setRemoteRelayViewerCount] = useState<number>(0);
-  const remoteRelayViewerCountRef = useRef<number>(0);
   const liveFeedStateRef = useRef({
     instanceLabel,
     webcamActive,
@@ -6547,6 +6603,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     activeCutSession,
     liveCutMeta: localLiveCutMeta,
     cameraDeviceId: cameraOverlay.deviceId,
+    cameraSourceType: cameraOverlay.sourceType,
+    cameraStreamUrl: cameraOverlay.streamUrl,
   });
   liveFeedStateRef.current = {
     instanceLabel,
@@ -6560,21 +6618,39 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     activeCutSession,
     liveCutMeta: localLiveCutMeta,
     cameraDeviceId: cameraOverlay.deviceId,
+    cameraSourceType: cameraOverlay.sourceType,
+    cameraStreamUrl: cameraOverlay.streamUrl,
   };
 
-  const captureCompactWebcamFrame = (): string | undefined => {
+  const captureCompactWebcamFrame = (
+    maxW = 640,
+    quality = 0.58,
+    maxBytes = 160_000
+  ): string | undefined => {
     const vid = webcamVideoRef.current;
-    if (!vid || !liveFeedStateRef.current.webcamActive || vid.readyState < 2 || vid.videoWidth <= 0) {
+    const urlImg = cameraUrlImgRef.current;
+    const useVid = Boolean(
+      vid && liveFeedStateRef.current.webcamActive && vid.readyState >= 2 && vid.videoWidth > 0
+    );
+    const useUrl = Boolean(
+      !useVid &&
+        liveFeedStateRef.current.cameraSourceType === 'url' &&
+        liveFeedStateRef.current.cameraStreamUrl &&
+        urlImg &&
+        urlImg.complete &&
+        urlImg.naturalWidth > 0
+    );
+    if (!useVid && !useUrl) {
       return undefined;
     }
+    const srcW = useVid ? vid!.videoWidth : urlImg!.naturalWidth;
+    const srcH = useVid ? vid!.videoHeight : urlImg!.naturalHeight;
     if (!liveFeedCanvasRef.current) {
       liveFeedCanvasRef.current = document.createElement('canvas');
     }
-    // Crisp 640px JPEG (~30-65 KB) ideal for 1 FPS mobile monitoring with minimal bandwidth & ZERO Firestore writes
-    const maxW = 640;
-    const scale = Math.min(1, maxW / vid.videoWidth);
-    const w = Math.max(160, Math.round(vid.videoWidth * scale));
-    const h = Math.max(90, Math.round(vid.videoHeight * scale));
+    const scale = Math.min(1, maxW / srcW);
+    const w = Math.max(160, Math.round(srcW * scale));
+    const h = Math.max(90, Math.round(srcH * scale));
     const c = liveFeedCanvasRef.current;
     if (c.width !== w || c.height !== h) {
       c.width = w;
@@ -6582,9 +6658,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     }
     const ctx = c.getContext('2d');
     if (!ctx) return undefined;
-    ctx.drawImage(vid, 0, 0, w, h);
-    const jpg = c.toDataURL('image/jpeg', 0.58);
-    return jpg.length <= 160000 ? jpg : c.toDataURL('image/jpeg', 0.4);
+    try {
+      ctx.drawImage(useVid ? vid! : urlImg!, 0, 0, w, h);
+      const jpg = c.toDataURL('image/jpeg', quality);
+      return jpg.length <= maxBytes ? jpg : c.toDataURL('image/jpeg', Math.max(0.28, quality - 0.18));
+    } catch {
+      return undefined;
+    }
   };
 
   const resolveActiveGcodeLineText = (
@@ -6671,15 +6751,25 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       lastPublishedRelayGcodeSigRef.current = gcodeSig;
     }
 
-    // Viewer-Aware Optimization: ONLY capture & upload webcam frames when >=1 remote device is watching (or explicitly requested)!
+    // Viewer-Aware Optimization: capture webcam frames when >=1 remote viewer is connected on SSE OR when a remote start/snapshot demand lease is active!
+    const nowMs = Date.now();
+    const demandActive = nowMs < remoteCameraDemandUntilRef.current;
+    if (!demandActive && remoteCameraDemandUntilRef.current > 0) {
+      remoteCameraDemandUntilRef.current = 0;
+      setRemoteCameraDemandActive(false);
+    }
+    const hasCameraSource = Boolean(
+      s.webcamActive || (s.cameraSourceType === 'url' && s.cameraStreamUrl)
+    );
     const shouldCaptureFrame =
-      s.webcamActive && (remoteRelayViewerCountRef.current > 0 || Boolean(opts?.forceFrame));
-    const relayFrame = shouldCaptureFrame ? captureCompactWebcamFrame() : undefined;
+      hasCameraSource &&
+      (remoteRelayViewerCountRef.current > 0 || demandActive || Boolean(opts?.forceFrame));
+    const relayFrame = shouldCaptureFrame ? captureCompactWebcamFrame(640, 0.58, 160_000) : undefined;
 
     const basePayload = {
       stationId: instanceId,
       stationName: s.instanceLabel,
-      cameraActive: s.webcamActive,
+      cameraActive: hasCameraSource,
       clearCameraCommand: opts?.clearCameraCommand,
       machineConnected: s.machineState.connected,
       machineStatus: s.machineState.status,
@@ -6704,7 +6794,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
     void pushStationLiveRelay({
       ...basePayload,
-      frameDataUrl: !s.webcamActive ? null : relayFrame,
+      frameDataUrl: !hasCameraSource ? null : relayFrame,
       simGcodeCompact: relayGcode,
     }).then((res) => {
       if (typeof res.remoteViewerCount === 'number' && res.remoteViewerCount !== remoteRelayViewerCountRef.current) {
@@ -6713,20 +6803,43 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       }
     });
 
-    // 2) SECONDARY METADATA CHECKPOINT: Write ONLY lightweight state metadata (<1 KB, NEVER webcam images!)
-    //    on explicit transitions, initial registration, or every 4s while actively cutting (guarantees cross-instance mobile sync!)
-    const nowMs = Date.now();
+    // 2) SECONDARY METADATA CHECKPOINT + CROSS-URL/REPLICA FALLBACK:
+    //    - During active cut: checkpoint every 25s (6x fewer writes than previous 4s loop!)
+    //    - Webcam video: ZERO bytes in Firestore when viewer is on same Express SSE Relay (remoteRelayViewerCount > 0).
+    //      ONLY when a remote viewer demanded the camera from a DIFFERENT URL/Cloud Run replica (remoteRelayViewerCount === 0 && demandActive),
+    //      send a tiny 360px JPEG (<=45 KB) every 5s so remote camera ALWAYS works across Dev/Prod/iPhone!
+    const crossReplicaFrameDue =
+      shouldCaptureFrame &&
+      remoteRelayViewerCountRef.current === 0 &&
+      demandActive &&
+      (Boolean(opts?.forceFrame) || nowMs - lastFirestoreFramePushAtRef.current >= 5000);
     const activeCutCheckpointDue =
       (s.machineState.jobRunning || s.machineState.jobPaused) &&
-      nowMs - lastFirestoreLivePushAtRef.current >= 4000;
+      nowMs - lastFirestoreLivePushAtRef.current >= 25_000;
     const initialCheckpointDue = lastFirestoreLivePushAtRef.current === 0;
     const shouldWriteFirestore = Boolean(
-      opts?.forceFirestore || opts?.clearCameraCommand || activeCutCheckpointDue || initialCheckpointDue
+      opts?.forceFirestore ||
+        opts?.clearCameraCommand ||
+        activeCutCheckpointDue ||
+        initialCheckpointDue ||
+        crossReplicaFrameDue
     );
     if (!shouldWriteFirestore) return;
     lastFirestoreLivePushAtRef.current = nowMs;
 
-    // Only write compact G-Code to Firestore on project/sheet change (never write JPEG frames to Firestore!)
+    let firestoreFrame: string | null | undefined = !hasCameraSource ? null : undefined;
+    if (crossReplicaFrameDue) {
+      const tiny = captureCompactWebcamFrame(360, 0.44, 48_000);
+      if (tiny) {
+        firestoreFrame = tiny;
+        lastFirestoreFramePushAtRef.current = nowMs;
+      }
+    } else if (remoteRelayViewerCountRef.current > 0) {
+      // Viewer is receiving full 640px video via Express SSE Relay — keep Firestore 100% free of image bytes!
+      firestoreFrame = null;
+    }
+
+    // Only write compact G-Code to Firestore on project/sheet change
     let simGcodeCompact: string | undefined;
     if (opts?.forceGcode || gcodeSig !== lastPublishedLiveGcodeSigRef.current) {
       simGcodeCompact = compactGcodeForLiveFeed(sourceLines, freshMeta);
@@ -6736,7 +6849,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     try {
       await upsertRemoteLiveFeed({
         ...basePayload,
-        frameDataUrl: null, // ZERO webcam image bytes stored in Firestore!
+        frameDataUrl: firestoreFrame,
         simGcodeCompact,
       });
     } catch {
@@ -6758,6 +6871,30 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     });
     return () => unsub();
   }, [user, subscribedLiveFeedStationId, instanceId]);
+
+  // Desktop Remote Camera Viewer Safety Net: poll Express Relay every 2.5s while viewing the Camera tab if SSE hasn't delivered a frame recently
+  useEffect(() => {
+    const viewingRemoteCam = Boolean(
+      user &&
+        subscribedLiveFeedStationId &&
+        subscribedLiveFeedStationId !== instanceId &&
+        (activeTab === 'camera' || viewportMode === 'webcam')
+    );
+    if (!viewingRemoteCam) return;
+    const poll = () => {
+      if (document.visibilityState === 'hidden') return;
+      void fetchStationLiveRelayList().then((feeds) => {
+        if (feeds.length > 0) {
+          setAllRelayLiveFeeds(feeds);
+          const match = feeds.find((f) => f.stationId === subscribedLiveFeedStationId) ?? null;
+          if (match) setRelayLiveFeedForRemote(match);
+        }
+      });
+    };
+    poll();
+    const id = window.setInterval(poll, 2500);
+    return () => window.clearInterval(id);
+  }, [user, subscribedLiveFeedStationId, instanceId, activeTab, viewportMode]);
 
   // Subscribe to Express High-Capacity Live Relay SSE for instant webcam frames, G-Code, viewer counts & camera commands (zero Firestore read cost)
   useEffect(() => {
@@ -6783,21 +6920,28 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         if (selfFeed && selfFeed.cameraCommand !== 'none') {
           const cmd = selfFeed.cameraCommand;
           if (cmd === 'start') {
-            notify('Solicitação remota: ligando webcam desta estação (1 FPS ao vivo)...');
-            void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
+            remoteCameraDemandUntilRef.current = Date.now() + 10 * 60_000;
+            setRemoteCameraDemandActive(true);
+            notify('Solicitação remota: ligando webcam desta estação ao vivo...');
+            const startPromise = liveFeedStateRef.current.webcamActive
+              ? Promise.resolve()
+              : handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined);
+            void startPromise.finally(() => {
               window.setTimeout(() => {
                 void pushHostLiveFeedRef.current({
                   clearCameraCommand: true,
                   forceFrame: true,
                   forceFirestore: true,
                 });
-              }, 600);
+              }, 350);
             });
           } else if (cmd === 'stop') {
             handleStopWebcam();
             notify('Solicitação remota: webcam desta estação desligada.');
             void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
           } else if (cmd === 'snapshot') {
+            remoteCameraDemandUntilRef.current = Date.now() + 10 * 60_000;
+            setRemoteCameraDemandActive(true);
             if (liveFeedStateRef.current.webcamActive) {
               handleCaptureBedSnapshot();
               void pushHostLiveFeedRef.current({
@@ -6813,7 +6957,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     forceFrame: true,
                     forceFirestore: true,
                   });
-                }, 700);
+                }, 400);
               });
             }
           }
@@ -6852,28 +6996,35 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     }
   }, [user, instanceLabel]);
 
-  // Host PC: listen for remote camera start/stop/snapshot commands from Remote PC or iPhone (Firestore fallback)
+  // Host PC: listen for remote camera start/stop/snapshot commands from Remote PC or iPhone (Firestore fallback across different URLs/replicas)
   useEffect(() => {
     if (!isPublishingDesktopStation) return;
     const unsub = subscribeRemoteLiveFeed(instanceId, (feed) => {
       if (!feed || feed.cameraCommand === 'none') return;
       const cmd = feed.cameraCommand;
       if (cmd === 'start') {
-        notify('Solicitação remota: ligando webcam desta estação (1 FPS ao vivo)...');
-        void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
+        remoteCameraDemandUntilRef.current = Date.now() + 10 * 60_000;
+        setRemoteCameraDemandActive(true);
+        notify('Solicitação remota: ligando webcam desta estação ao vivo...');
+        const startPromise = liveFeedStateRef.current.webcamActive
+          ? Promise.resolve()
+          : handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined);
+        void startPromise.finally(() => {
           window.setTimeout(() => {
             void pushHostLiveFeedRef.current({
               clearCameraCommand: true,
               forceFrame: true,
               forceFirestore: true,
             });
-          }, 700);
+          }, 400);
         });
       } else if (cmd === 'stop') {
         handleStopWebcam();
         notify('Solicitação remota: webcam desta estação desligada.');
         void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
       } else if (cmd === 'snapshot') {
+        remoteCameraDemandUntilRef.current = Date.now() + 10 * 60_000;
+        setRemoteCameraDemandActive(true);
         if (liveFeedStateRef.current.webcamActive) {
           handleCaptureBedSnapshot();
           void pushHostLiveFeedRef.current({
@@ -6889,7 +7040,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                 forceFrame: true,
                 forceFirestore: true,
               });
-            }, 800);
+            }, 450);
           });
         }
       }
@@ -6897,16 +7048,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     return () => unsub();
   }, [isPublishingDesktopStation, instanceId]);
 
-  // Desktop Station: publish real state transitions immediately (metadata-only Firestore checkpoint when hosting; 0 KB webcam images in DB!)
+  // Desktop Station: publish state transitions (Express Relay immediately; Firestore only on real status/webcam/host transitions)
   useEffect(() => {
     if (!isPublishingDesktopStation) return;
     const t = window.setTimeout(() => {
       void pushHostLiveFeedRef.current({
         forceGcode: true,
-        forceFrame: webcamActive && remoteRelayViewerCountRef.current > 0,
-        forceFirestore: isActingAsLiveHost,
+        forceFrame: webcamActive && (remoteRelayViewerCountRef.current > 0 || Date.now() < remoteCameraDemandUntilRef.current),
+        forceFirestore: isActingAsLiveHost || webcamActive,
       });
-    }, 1800);
+    }, 2200);
     return () => window.clearTimeout(t);
   }, [
     isPublishingDesktopStation,
@@ -6920,19 +7071,20 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     projectName,
     material.name,
     machine.name,
-    gcodeProgram.lines.length,
     sheetConfig.widthMm,
     sheetConfig.heightMm,
     localLiveCutMeta.sheetIndex,
-    localLiveCutMeta.activePartLabel,
     completedSheetIndices.length,
   ]);
 
-  // Desktop Station: rate-limit-safe 0.5 FPS (2,000 ms) live relay loop ONLY while cutting OR while webcam is ON with >=1 remote viewer watching
+  // Desktop Station: rate-limit-safe live relay loop (1.5s) ONLY while cutting OR while webcam is ON with >=1 remote viewer/demand active
   useEffect(() => {
     if (!isPublishingDesktopStation) return;
     const activeCut = Boolean(machineState.jobRunning || machineState.jobPaused);
-    const activeWatchedWebcam = Boolean(webcamActive && remoteRelayViewerCount > 0);
+    const activeWatchedWebcam = Boolean(
+      (webcamActive || (cameraOverlay.sourceType === 'url' && cameraOverlay.streamUrl)) &&
+        (remoteRelayViewerCount > 0 || remoteCameraDemandActive)
+    );
     if (!activeCut && !activeWatchedWebcam) {
       // Gentle 45s presence keepalive on Express Relay (0 Firestore writes) so mobile sees this PC online
       const keepalive = window.setInterval(() => {
@@ -6943,12 +7095,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     }
     const timer = window.setInterval(() => {
       void pushHostLiveFeedRef.current();
-    }, 2000);
+    }, 1500);
     return () => window.clearInterval(timer);
   }, [
     isPublishingDesktopStation,
     webcamActive,
+    cameraOverlay.sourceType,
+    cameraOverlay.streamUrl,
     remoteRelayViewerCount,
+    remoteCameraDemandActive,
     machineState.jobRunning,
     machineState.jobPaused,
   ]);
@@ -7641,14 +7796,20 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden surface-app">
-      {/* Hidden media elements powering 2D bed camera overlay & remote live broadcast */}
-      <video ref={webcamVideoRef} autoPlay playsInline muted className="hidden" />
+      {/* Offscreen (never display:none!) media elements so Chrome/Edge keep decoding webcam frames even outside the Camera tab */}
+      <video
+        ref={webcamVideoRef}
+        autoPlay
+        playsInline
+        muted
+        className="fixed -left-[9999px] -top-[9999px] w-[320px] h-[180px] opacity-0 pointer-events-none"
+      />
       {cameraOverlay.sourceType === 'url' && cameraOverlay.streamUrl && (
         <img
           ref={cameraUrlImgRef}
           src={cameraOverlay.streamUrl}
           alt=""
-          className="hidden"
+          className="fixed -left-[9999px] -top-[9999px] w-[320px] h-[180px] opacity-0 pointer-events-none"
           crossOrigin="anonymous"
         />
       )}

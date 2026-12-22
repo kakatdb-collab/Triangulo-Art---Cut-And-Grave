@@ -2,9 +2,9 @@ import type { RemoteCutStation, RemoteLiveFeedDoc } from '../types/cad';
 
 /**
  * Freshness threshold (ms) for considering a logged-in computer/station online.
- * Desktop stations publish heartbeats every 25 seconds (both Firestore & Express Relay).
+ * Desktop stations publish Firestore heartbeats every 3 minutes (and Express Relay keepalives every 45s).
  */
-export const STATION_ONLINE_TTL_MS = 180_000;
+export const STATION_ONLINE_TTL_MS = 360_000;
 
 export function isTimestampFresh(iso?: string | null, nowMs: number = Date.now()): boolean {
   if (!iso) return false;
