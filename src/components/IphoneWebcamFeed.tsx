@@ -63,6 +63,26 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
   const [customUrlInput, setCustomUrlInput] = useState(customUrl);
   const [showCustomUrlForm, setShowCustomUrlForm] = useState(false);
   const [useCustomMode, setUseCustomMode] = useState(false);
+  const [recentFrames, setRecentFrames] = useState<
+    Array<{
+      id: string;
+      src: string;
+      timeLabel: string;
+      progressPct: number;
+      wposX: number;
+      wposY: number;
+    }>
+  >([]);
+  const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
+  const [burstBusy, setBurstBusy] = useState(false);
+  const burstTimersRef = React.useRef<number[]>([]);
+
+  useEffect(() => {
+    return () => {
+      burstTimersRef.current.forEach((t) => window.clearTimeout(t));
+      burstTimersRef.current = [];
+    };
+  }, []);
 
   // Merge stations & liveFeeds into a unified station list for Cloud Firestore Webcam Relay
   const stationChoices = React.useMemo(() => {
@@ -267,14 +287,62 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
     : null;
 
   const activeFeed = activeChoice?.feed ?? null;
-  const activeImgSrc = useCustomMode
+  const liveLatestSrc = useCustomMode
     ? customUrl || null
     : activeFeed?.frameDataUrl || sseFrameDataUrl || null;
+
+  // Record up to 6 recent timestamped frames so the user can inspect cutting progress across snapshots
+  useEffect(() => {
+    if (!liveLatestSrc || useCustomMode) return;
+    setRecentFrames((prev) => {
+      if (prev.length > 0 && prev[0].src === liveLatestSrc) return prev;
+      const nowStr = new Date().toLocaleTimeString('pt-BR', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      const entry = {
+        id: `frm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        src: liveLatestSrc,
+        timeLabel: nowStr,
+        progressPct: activeFeed ? activeFeed.progressPct : sseTelemetry?.progressPct ?? 0,
+        wposX: activeFeed ? activeFeed.wposX : sseTelemetry?.wpos.x ?? 0,
+        wposY: activeFeed ? activeFeed.wposY : sseTelemetry?.wpos.y ?? 0,
+      };
+      return [entry, ...prev].slice(0, 6);
+    });
+  }, [liveLatestSrc, useCustomMode]);
+
+  const inspectedFrame = selectedFrameId
+    ? recentFrames.find((f) => f.id === selectedFrameId) ?? null
+    : null;
+  const activeImgSrc = inspectedFrame ? inspectedFrame.src : liveLatestSrc;
+
+  const handleRequestBurst3Frames = () => {
+    if (!activeChoice || !onRequestRemoteCamera) return;
+    burstTimersRef.current.forEach((t) => window.clearTimeout(t));
+    burstTimersRef.current = [];
+    setSelectedFrameId(null);
+    setBurstBusy(true);
+    const meta = {
+      stationName: activeChoice.stationName,
+      machineName: activeChoice.machineName,
+    };
+    onRequestRemoteCamera(activeChoice.stationId, 'snapshot', meta);
+    const t1 = window.setTimeout(() => {
+      onRequestRemoteCamera(activeChoice.stationId, 'snapshot', meta);
+    }, 1400);
+    const t2 = window.setTimeout(() => {
+      onRequestRemoteCamera(activeChoice.stationId, 'snapshot', meta);
+      setBurstBusy(false);
+    }, 2800);
+    burstTimersRef.current = [t1, t2];
+  };
 
   const lastAutoDemandRef = React.useRef<{ stationId: string; at: number }>({ stationId: '', at: 0 });
   useEffect(() => {
     if (useCustomMode || !activeChoice || !onRequestRemoteCamera) return;
-    if (activeImgSrc) return;
+    if (liveLatestSrc) return;
     if (!activeFeed?.cameraActive) return;
     const now = Date.now();
     if (
@@ -284,11 +352,11 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
       return;
     }
     lastAutoDemandRef.current = { stationId: activeChoice.stationId, at: now };
-    onRequestRemoteCamera(activeChoice.stationId, 'start', {
+    onRequestRemoteCamera(activeChoice.stationId, 'snapshot', {
       stationName: activeChoice.stationName,
       machineName: activeChoice.machineName,
     });
-  }, [useCustomMode, activeChoice, activeFeed?.cameraActive, activeImgSrc, onRequestRemoteCamera]);
+  }, [useCustomMode, activeChoice, activeFeed?.cameraActive, liveLatestSrc, onRequestRemoteCamera]);
 
   const isCloudLive = !useCustomMode && Boolean(activeFeed?.cameraActive && activeFeed?.frameDataUrl);
   const isSseLive = !useCustomMode && !isCloudLive && streamState === 'live' && Boolean(sseFrameDataUrl);
@@ -307,6 +375,7 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
               type="button"
               onClick={() => {
                 setUseCustomMode(false);
+                setSelectedFrameId(null);
                 setSelectedStationId(c.stationId);
               }}
               className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
@@ -365,7 +434,7 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
                   <button
                     type="button"
                     onClick={() =>
-                      onRequestRemoteCamera(activeChoice.stationId, 'start', {
+                      onRequestRemoteCamera(activeChoice.stationId, 'snapshot', {
                         stationName: activeChoice.stationName,
                         machineName: activeChoice.machineName,
                       })
@@ -381,25 +450,40 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
               <>
                 <Camera className="w-8 h-8 mx-auto text-cyan-400/80" />
                 <div className="text-xs font-semibold text-slate-200">
-                  Webcam de {activeChoice.stationName} em espera
+                  Câmera de {activeChoice.stationName} em espera
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Toque no botão abaixo para ligar a webcam do computador conectado à laser e assistir em tempo real aqui.
+                  Capture um quadro instantâneo do processo ou ligue o acompanhamento contínuo (1 FPS).
                 </p>
                 {onRequestRemoteCamera && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onRequestRemoteCamera(activeChoice.stationId, 'start', {
-                        stationName: activeChoice.stationName,
-                        machineName: activeChoice.machineName,
-                      })
-                    }
-                    className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 active:scale-95"
-                  >
-                    <Video className="w-3.5 h-3.5" />
-                    Ligar Webcam Remota
-                  </button>
+                  <div className="flex items-center justify-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onRequestRemoteCamera(activeChoice.stationId, 'snapshot', {
+                          stationName: activeChoice.stationName,
+                          machineName: activeChoice.machineName,
+                        })
+                      }
+                      className="px-3.5 py-2 rounded-xl bg-cyan-500 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 active:scale-95"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      Capturar Quadro
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onRequestRemoteCamera(activeChoice.stationId, 'start', {
+                          stationName: activeChoice.stationName,
+                          machineName: activeChoice.machineName,
+                        })
+                      }
+                      className="px-3.5 py-2 rounded-xl bg-emerald-500 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 active:scale-95"
+                    >
+                      <Video className="w-3.5 h-3.5" />
+                      Ao Vivo 1 FPS
+                    </button>
+                  </div>
                 )}
               </>
             )}
@@ -445,29 +529,44 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
           </div>
         )}
 
-        {/* Top-left Live Badge (1 FPS Real-Time) */}
-        {(isCloudLive || isSseLive || (useCustomMode && customUrl)) && (
-          <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/75 border border-red-500/40 backdrop-blur-sm text-[10px] font-mono">
-            <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
-            <span className="font-bold text-red-200">
-              {useCustomMode
-                ? 'CÂMERA IP'
-                : isCloudLive
-                  ? 'AO VIVO · 1 FPS'
-                  : 'CÂMERA DA LASER'}
+        {/* Top-left Live Badge or Historical Frame Inspection Badge */}
+        {inspectedFrame ? (
+          <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-950/90 border border-amber-400/60 text-[10px] font-mono">
+            <span className="font-bold text-amber-200">
+              QUADRO {inspectedFrame.timeLabel}
             </span>
-            {isCloudLive && frameAgeSec !== null && (
-              <span className="text-emerald-300/90 pl-1 border-l border-slate-700">
-                {frameAgeSec <= 2 ? 'agora' : `há ${frameAgeSec}s`}
-              </span>
-            )}
-            {isSseLive && (
-              <span className="inline-flex items-center gap-0.5 text-slate-300 pl-1 border-l border-slate-700">
-                <Eye className="w-3 h-3" />
-                {viewers}
-              </span>
-            )}
+            <button
+              type="button"
+              onClick={() => setSelectedFrameId(null)}
+              className="text-emerald-300 underline font-sans font-semibold pl-1 border-l border-amber-500/40"
+            >
+              Voltar ao Mais Recente
+            </button>
           </div>
+        ) : (
+          (isCloudLive || isSseLive || (useCustomMode && customUrl)) && (
+            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/75 border border-red-500/40 backdrop-blur-sm text-[10px] font-mono">
+              <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+              <span className="font-bold text-red-200">
+                {useCustomMode
+                  ? 'CÂMERA IP'
+                  : isCloudLive
+                    ? 'AO VIVO · 1 FPS'
+                    : 'CÂMERA DA LASER'}
+              </span>
+              {isCloudLive && frameAgeSec !== null && (
+                <span className="text-emerald-300/90 pl-1 border-l border-slate-700">
+                  {frameAgeSec <= 2 ? 'agora' : `há ${frameAgeSec}s`}
+                </span>
+              )}
+              {isSseLive && (
+                <span className="inline-flex items-center gap-0.5 text-slate-300 pl-1 border-l border-slate-700">
+                  <Eye className="w-3 h-3" />
+                  {viewers}
+                </span>
+              )}
+            </div>
+          )
         )}
 
         {/* Top-right Controls */}
@@ -511,21 +610,128 @@ export const IphoneWebcamFeed: React.FC<IphoneWebcamFeedProps> = ({
           )}
         </div>
 
-        {/* Bottom Telemetry Overlay (from Firestore live feed or SSE) */}
-        {!useCustomMode && (activeFeed || sseTelemetry) && (
+        {/* Bottom Telemetry Overlay (from inspected frame, Firestore live feed, or SSE) */}
+        {!useCustomMode && (inspectedFrame || activeFeed || sseTelemetry) && (
           <div className="absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/75 border border-slate-800 backdrop-blur-sm text-[10px] font-mono">
             <span className="text-emerald-300 font-semibold tabular-nums">
-              X:{(activeFeed ? activeFeed.wposX : sseTelemetry!.wpos.x).toFixed(1)} Y:
-              {(activeFeed ? activeFeed.wposY : sseTelemetry!.wpos.y).toFixed(1)}
+              X:{(inspectedFrame ? inspectedFrame.wposX : activeFeed ? activeFeed.wposX : sseTelemetry!.wpos.x).toFixed(1)} Y:
+              {(inspectedFrame ? inspectedFrame.wposY : activeFeed ? activeFeed.wposY : sseTelemetry!.wpos.y).toFixed(1)}
             </span>
             <span className="text-slate-300 truncate">
-              {activeFeed
-                ? `${activeFeed.machineStatus} · ${activeFeed.progressPct.toFixed(0)}%`
-                : `${sseTelemetry!.status} · ${sseTelemetry!.progressPct.toFixed(0)}%`}
+              {inspectedFrame
+                ? `Snapshot ${inspectedFrame.timeLabel} · ${inspectedFrame.progressPct.toFixed(0)}%`
+                : activeFeed
+                  ? `${activeFeed.machineStatus} · ${activeFeed.progressPct.toFixed(0)}%`
+                  : `${sseTelemetry!.status} · ${sseTelemetry!.progressPct.toFixed(0)}%`}
             </span>
           </div>
         )}
       </div>
+
+      {/* Always-Visible Remote Frame Control Bar */}
+      {!useCustomMode && activeChoice && onRequestRemoteCamera && (
+        <div className="grid grid-cols-3 gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedFrameId(null);
+              onRequestRemoteCamera(activeChoice.stationId, 'snapshot', {
+                stationName: activeChoice.stationName,
+                machineName: activeChoice.machineName,
+              });
+            }}
+            className="px-2 py-2 rounded-xl bg-slate-900 border border-slate-700 hover:border-cyan-400/60 text-[10px] font-semibold text-cyan-200 flex items-center justify-center gap-1 active:scale-95"
+          >
+            <Camera className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Capturar Quadro</span>
+          </button>
+          <button
+            type="button"
+            disabled={burstBusy}
+            onClick={handleRequestBurst3Frames}
+            className="px-2 py-2 rounded-xl bg-slate-900 border border-slate-700 hover:border-amber-400/60 text-[10px] font-semibold text-amber-200 flex items-center justify-center gap-1 active:scale-95 disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${burstBusy ? 'animate-spin' : ''}`} />
+            <span className="truncate">{burstBusy ? 'Capturando...' : '3 Quadros (Progresso)'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedFrameId(null);
+              onRequestRemoteCamera(
+                activeChoice.stationId,
+                activeFeed?.cameraActive ? 'stop' : 'start',
+                {
+                  stationName: activeChoice.stationName,
+                  machineName: activeChoice.machineName,
+                }
+              );
+            }}
+            className={`px-2 py-2 rounded-xl border text-[10px] font-semibold flex items-center justify-center gap-1 active:scale-95 ${
+              activeFeed?.cameraActive
+                ? 'bg-rose-950/80 border-rose-500/60 text-rose-200'
+                : 'bg-emerald-950/70 border-emerald-500/50 text-emerald-200'
+            }`}
+          >
+            {activeFeed?.cameraActive ? (
+              <>
+                <VideoOff className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Parar Ao Vivo</span>
+              </>
+            ) : (
+              <>
+                <Video className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Ao Vivo 1 FPS</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
+      {/* Recent Captured Process Frames Strip */}
+      {!useCustomMode && recentFrames.length > 0 && (
+        <div className="space-y-1">
+          <div className="flex items-center justify-between px-1 text-[10px] text-slate-400">
+            <span className="font-semibold">Quadros Capturados do Processo ({recentFrames.length}/6)</span>
+            {selectedFrameId && (
+              <button
+                type="button"
+                onClick={() => setSelectedFrameId(null)}
+                className="text-emerald-300 underline font-semibold"
+              >
+                Voltar ao Mais Recente
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+            {recentFrames.map((frm, idx) => {
+              const isSelected = selectedFrameId ? selectedFrameId === frm.id : idx === 0;
+              return (
+                <button
+                  key={frm.id}
+                  type="button"
+                  onClick={() => setSelectedFrameId(idx === 0 ? null : frm.id)}
+                  className={`relative shrink-0 w-20 h-14 rounded-lg overflow-hidden border transition-all ${
+                    isSelected
+                      ? 'border-emerald-400 ring-1 ring-emerald-400/60'
+                      : 'border-slate-700 opacity-75 hover:opacity-100'
+                  }`}
+                  title={`Quadro de ${frm.timeLabel} (${frm.progressPct.toFixed(0)}%)`}
+                >
+                  <img
+                    src={frm.src}
+                    alt={`Quadro ${frm.timeLabel}`}
+                    className="w-full h-full object-cover"
+                  />
+                  <span className="absolute bottom-0 inset-x-0 bg-black/75 text-[8px] font-mono text-slate-200 px-1 py-0.5 text-center truncate">
+                    {idx === 0 ? 'Atual' : frm.timeLabel} · {frm.progressPct.toFixed(0)}%
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Footer action bar: Remote camera quick start + Direct IP Camera URL option */}
       <div className="flex items-center justify-between gap-2 px-1 text-[11px]">

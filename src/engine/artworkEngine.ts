@@ -7,9 +7,13 @@ import {
   PhotoDitheringAlgorithm,
   Point2D,
   VectorPath,
+  WoodPhotoPresetId,
 } from '../types/cad';
 import { parseSvgToPanels } from './cadParsers';
-import { renderPhotoEngraveOutputs } from './photoEngraveOptimizer';
+import {
+  renderPhotoEngraveFromRgba,
+  renderPhotoEngraveOutputs,
+} from './photoEngraveOptimizer';
 import { vectorizeImageElement } from './vectorizer';
 
 export interface ProcessedArtworkResult {
@@ -19,6 +23,7 @@ export interface ProcessedArtworkResult {
   materialPreviewDataUrl?: string;
   afterBins32?: number[];
   pathCount: number;
+  firingRatioPct?: number;
 }
 
 const FALLBACK_MDF_MATERIAL: MaterialPreset = {
@@ -48,8 +53,170 @@ export function loadImageFromDataUrl(dataUrl: string): Promise<HTMLImageElement>
 }
 
 /**
+ * Converts a binary laser-firing buffer (1 = fire, 0 = off) into serpentine horizontal
+ * scanlines with full top-to-bottom coverage (never truncates mid-image!).
+ */
+export function buildNormalizedScanlinesFromBinary(
+  binary: Uint8Array,
+  cols: number,
+  rows: number,
+  minGapPx?: number
+): NormalizedArtworkPath[] {
+  const safeCols = Math.max(1, cols);
+  const safeRows = Math.max(1, rows);
+  const extractWithGap = (gapLimit: number): NormalizedArtworkPath[] => {
+    const out: NormalizedArtworkPath[] = [];
+    for (let y = 0; y < safeRows; y++) {
+      const ny = Number(((y + 0.5) / safeRows).toFixed(4));
+      const rowRuns: Array<{ x0: number; x1: number }> = [];
+      let x = 0;
+      while (x < safeCols) {
+        if (binary[y * safeCols + x] === 1) {
+          const startX = x;
+          let endX = x + 1;
+          x++;
+          while (x < safeCols) {
+            if (binary[y * safeCols + x] === 1) {
+              endX = x + 1;
+              x++;
+            } else if (gapLimit > 0) {
+              let gapEnd = x;
+              while (
+                gapEnd < safeCols &&
+                binary[y * safeCols + gapEnd] === 0 &&
+                gapEnd - x <= gapLimit
+              ) {
+                gapEnd++;
+              }
+              if (
+                gapEnd < safeCols &&
+                gapEnd - x <= gapLimit &&
+                binary[y * safeCols + gapEnd] === 1
+              ) {
+                endX = gapEnd + 1;
+                x = gapEnd + 1;
+              } else {
+                break;
+              }
+            } else {
+              break;
+            }
+          }
+          rowRuns.push({
+            x0: Number((startX / safeCols).toFixed(4)),
+            x1: Number((endX / safeCols).toFixed(4)),
+          });
+        } else {
+          x++;
+        }
+      }
+
+      // Serpentine alternating direction for faster laser traversal
+      if (y % 2 === 1) {
+        rowRuns.reverse();
+      }
+
+      for (const run of rowRuns) {
+        const pts: Point2D[] =
+          y % 2 === 1
+            ? [
+                { x: run.x1, y: ny },
+                { x: run.x0, y: ny },
+              ]
+            : [
+                { x: run.x0, y: ny },
+                { x: run.x1, y: ny },
+              ];
+        out.push({
+          closed: false,
+          points: pts,
+        });
+      }
+    }
+    return out;
+  };
+
+  const defaultGap = minGapPx !== undefined ? Math.max(0, Math.round(minGapPx)) : safeCols >= 180 ? 1 : 0;
+  let paths = extractWithGap(defaultGap);
+  // Guarantee full 0..1 vertical coverage even on extremely noisy photos by bridging 2px gaps across ALL rows
+  if (paths.length > 28000 && defaultGap < 2) {
+    paths = extractWithGap(2);
+  }
+  return paths;
+}
+
+/**
+ * Pure Node/Browser photo-to-scanline converter for deterministic testing & wood engraving verification.
+ */
+export function processRgbaToNormalizedPhotoScanlines(
+  rgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  options: {
+    threshold: number;
+    invert: boolean;
+    scanlineDensity: number;
+    contrast?: number;
+    brightness?: number;
+    gamma?: number;
+    sharpen?: number;
+    dithering?: PhotoDitheringAlgorithm;
+    dotGainCompPct?: number;
+    localDetailPct?: number;
+    material?: MaterialPreset;
+  }
+): {
+  cols: number;
+  rows: number;
+  aspectRatio: number;
+  normalizedPaths: NormalizedArtworkPath[];
+  afterBins32: number[];
+  firingRatioPct: number;
+} {
+  const aspectRatio = Math.max(0.15, Math.min(6, srcW / Math.max(1, srcH)));
+  const activeMat = options.material ?? FALLBACK_MDF_MATERIAL;
+  const rows = Math.max(36, Math.min(240, Math.round(options.scanlineDensity)));
+  const cols = Math.max(36, Math.min(340, Math.round(rows * aspectRatio)));
+
+  const rendered = renderPhotoEngraveFromRgba(
+    rgba,
+    srcW,
+    srcH,
+    {
+      contrast: options.contrast ?? 18,
+      brightness: options.brightness ?? 0,
+      gamma: options.gamma ?? 1.12,
+      sharpen: options.sharpen ?? 32,
+      threshold: options.threshold,
+      invert: options.invert,
+      dithering: options.dithering ?? 'jarvis',
+      dotGainCompPct: options.dotGainCompPct,
+      localDetailPct: options.localDetailPct,
+    },
+    activeMat,
+    cols,
+    rows
+  );
+
+  const normalizedPaths = buildNormalizedScanlinesFromBinary(
+    rendered.binary,
+    rendered.cols,
+    rendered.rows
+  );
+
+  return {
+    cols: rendered.cols,
+    rows: rendered.rows,
+    aspectRatio,
+    normalizedPaths,
+    afterBins32: rendered.afterBins32,
+    firingRatioPct: rendered.firingRatioPct,
+  };
+}
+
+/**
  * Converts a photo or drawing image into normalized 0..1 vector paths:
- * - 'photo-scanline': Calibrated contrast/gamma/sharpen + Jarvis/Stucki/Floyd/Atkinson/Halftone dithering -> serpentine laser engraving scanlines
+ * - 'photo-scanline': Calibrated contrast/gamma/sharpen + local detail + thermal dot-gain + dithering -> full-coverage serpentine raster scanlines
  * - 'contour': Marching-Squares + Douglas-Peucker crisp outlines (great for logos, silhouettes, drawings & cutouts)
  */
 export async function processImageToNormalizedArtwork(
@@ -64,6 +231,9 @@ export async function processImageToNormalizedArtwork(
     gamma?: number;
     sharpen?: number;
     dithering?: PhotoDitheringAlgorithm;
+    dotGainCompPct?: number;
+    localDetailPct?: number;
+    woodPresetId?: WoodPhotoPresetId;
     material?: MaterialPreset;
   }
 ): Promise<ProcessedArtworkResult> {
@@ -110,93 +280,43 @@ export async function processImageToNormalizedArtwork(
     };
   }
 
-  // Photo-scanline mode: Full laser-calibrated image enhancement + dithering -> serpentine horizontal runs
-  const rows = Math.max(36, Math.min(110, Math.round(options.scanlineDensity)));
-  const cols = Math.max(36, Math.min(175, Math.round(rows * aspectRatio)));
+  // Photo-scanline mode: Full laser-calibrated image enhancement + thermal dot-gain + dithering -> full-coverage serpentine horizontal runs
+  const rows = Math.max(36, Math.min(240, Math.round(options.scanlineDensity)));
+  const cols = Math.max(36, Math.min(340, Math.round(rows * aspectRatio)));
 
-  const rendered = renderPhotoEngraveOutputs(
-    img,
-    {
-      contrast: options.contrast ?? 18,
-      brightness: options.brightness ?? 0,
-      gamma: options.gamma ?? 1.12,
-      sharpen: options.sharpen ?? 32,
-      threshold: options.threshold,
-      invert: options.invert,
-      dithering: options.dithering ?? 'jarvis',
-    },
-    activeMat,
-    cols,
-    rows
+  const tuneRecipe = {
+    contrast: options.contrast ?? 18,
+    brightness: options.brightness ?? 0,
+    gamma: options.gamma ?? 1.12,
+    sharpen: options.sharpen ?? 32,
+    threshold: options.threshold,
+    invert: options.invert,
+    dithering: options.dithering ?? 'jarvis',
+    dotGainCompPct: options.dotGainCompPct,
+    localDetailPct: options.localDetailPct,
+  };
+
+  const rendered = renderPhotoEngraveOutputs(img, tuneRecipe, activeMat, cols, rows);
+
+  // Also generate a sharper high-res preview (up to 320px) so the material burn simulator looks crisp in the panel
+  const previewRows = Math.max(
+    140,
+    Math.min(260, Math.round(240 / Math.max(0.5, aspectRatio)))
   );
-
-  // Also generate a sharper high-res preview (up to 240px) so the material burn simulator looks crisp in the panel
-  const previewRows = Math.max(120, Math.min(220, Math.round(200 / Math.max(0.5, aspectRatio))));
-  const previewCols = Math.max(120, Math.min(260, Math.round(previewRows * aspectRatio)));
+  const previewCols = Math.max(140, Math.min(320, Math.round(previewRows * aspectRatio)));
   const hiResPreview = renderPhotoEngraveOutputs(
     img,
-    {
-      contrast: options.contrast ?? 18,
-      brightness: options.brightness ?? 0,
-      gamma: options.gamma ?? 1.12,
-      sharpen: options.sharpen ?? 32,
-      threshold: options.threshold,
-      invert: options.invert,
-      dithering: options.dithering ?? 'jarvis',
-    },
+    tuneRecipe,
     activeMat,
     previewCols,
     previewRows
   );
 
-  const binary = rendered.binary;
-  const normalizedPaths: NormalizedArtworkPath[] = [];
-  const maxSegments = 2600;
-
-  for (let y = 0; y < rendered.rows; y++) {
-    if (normalizedPaths.length >= maxSegments) break;
-    const ny = Number(((y + 0.5) / rendered.rows).toFixed(4));
-    const rowRuns: Array<{ x0: number; x1: number }> = [];
-
-    let x = 0;
-    while (x < rendered.cols) {
-      if (binary[y * rendered.cols + x] === 1) {
-        const startX = x;
-        while (x < rendered.cols && binary[y * rendered.cols + x] === 1) {
-          x++;
-        }
-        rowRuns.push({
-          x0: Number((startX / rendered.cols).toFixed(4)),
-          x1: Number((x / rendered.cols).toFixed(4)),
-        });
-      } else {
-        x++;
-      }
-    }
-
-    // Serpentine alternating direction for faster laser traversal
-    if (y % 2 === 1) {
-      rowRuns.reverse();
-    }
-
-    for (const run of rowRuns) {
-      if (normalizedPaths.length >= maxSegments) break;
-      const pts: Point2D[] =
-        y % 2 === 1
-          ? [
-              { x: run.x1, y: ny },
-              { x: run.x0, y: ny },
-            ]
-          : [
-              { x: run.x0, y: ny },
-              { x: run.x1, y: ny },
-            ];
-      normalizedPaths.push({
-        closed: false,
-        points: pts,
-      });
-    }
-  }
+  const normalizedPaths = buildNormalizedScanlinesFromBinary(
+    rendered.binary,
+    rendered.cols,
+    rendered.rows
+  );
 
   return {
     normalizedPaths,
@@ -205,6 +325,7 @@ export async function processImageToNormalizedArtwork(
     materialPreviewDataUrl: hiResPreview.materialPreviewDataUrl,
     afterBins32: hiResPreview.afterBins32,
     pathCount: normalizedPaths.length,
+    firingRatioPct: rendered.firingRatioPct,
   };
 }
 

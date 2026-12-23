@@ -14,6 +14,8 @@ export interface VectorizeOptions {
   brightness?: number;
   gamma?: number;
   sharpen?: number;
+  dotGainCompPct?: number;
+  localDetailPct?: number;
   material?: MaterialPreset;
 }
 
@@ -98,6 +100,8 @@ export async function vectorizeImageElement(
       threshold: opts.threshold,
       invert: opts.invert,
       dithering: ditheringAlgo,
+      dotGainCompPct: opts.dotGainCompPct,
+      localDetailPct: opts.localDetailPct,
     },
     opts.material ?? DEFAULT_MAT,
     w,
@@ -118,6 +122,8 @@ export async function vectorizeImageElement(
             threshold: opts.threshold,
             invert: opts.invert,
             dithering: 'threshold',
+            dotGainCompPct: opts.dotGainCompPct,
+            localDetailPct: opts.localDetailPct,
           },
           opts.material ?? DEFAULT_MAT,
           w,

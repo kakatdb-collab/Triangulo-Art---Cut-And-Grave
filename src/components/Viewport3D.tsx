@@ -22,8 +22,10 @@ import {
   MaterialPreset,
   PanelLidAnimation3D,
   PanelTransform3D,
+  Point2D,
   ThemeId,
 } from '../types/cad';
+import { getPanelSheetTransform, toCanonicalPoint } from '../engine/cadToolsEngine';
 import {
   applyPanel3DNudge,
   applyPanel3DRotateStep,
@@ -55,6 +57,10 @@ interface Viewport3DProps {
   onAutoReassemble3D?: (mode: ReassemblyMode) => void;
   onAutoNest2D?: () => void;
   reassemblySummary?: string | null;
+  onApplyPatternToFace?: (panelId: string) => void;
+  onAddTextToFace?: (panelId: string) => void;
+  onRotateFace2D?: (panelId: string) => void;
+  onOpenSlotResizer?: () => void;
 }
 
 type CameraPreset = 'iso' | 'front' | 'top' | 'joint';
@@ -276,14 +282,16 @@ function buildPanelMesh(
   const cutPaths = panel.paths.filter((p) => p.role === 'cut' && p.points.length >= 3);
   const outer = cutPaths.find((p) => !p.isHole) || cutPaths[0];
 
-  const halfW = panel.widthMm / 2;
-  const halfH = panel.heightMm / 2;
+  const st = getPanelSheetTransform(panel);
+  const toLocal3D = (pt: Point2D): { lx: number; ly: number } => {
+    const c = toCanonicalPoint(pt, st);
+    return { lx: c.x, ly: -c.y };
+  };
 
   if (outer) {
     const shape = new THREE.Shape();
     outer.points.forEach((pt, idx) => {
-      const lx = pt.x - halfW;
-      const ly = halfH - pt.y;
+      const { lx, ly } = toLocal3D(pt);
       if (idx === 0) shape.moveTo(lx, ly);
       else shape.lineTo(lx, ly);
     });
@@ -296,8 +304,7 @@ function buildPanelMesh(
       if (holeCount >= 240) break;
       const hole = new THREE.Path();
       holePath.points.forEach((pt, idx) => {
-        const lx = pt.x - halfW;
-        const ly = halfH - pt.y;
+        const { lx, ly } = toLocal3D(pt);
         if (idx === 0) hole.moveTo(lx, ly);
         else hole.lineTo(lx, ly);
       });
@@ -336,7 +343,10 @@ function buildPanelMesh(
   // Render engraved / score vector lines cleanly on outer face
   for (const p of panel.paths) {
     if (p.role === 'cut' || p.points.length < 2) continue;
-    const pts3 = p.points.map((pt) => new THREE.Vector3(pt.x - halfW, halfH - pt.y, thicknessMm / 2 + 0.1));
+    const pts3 = p.points.map((pt) => {
+      const { lx, ly } = toLocal3D(pt);
+      return new THREE.Vector3(lx, ly, thicknessMm / 2 + 0.1);
+    });
     const lineGeo = new THREE.BufferGeometry().setFromPoints(pts3);
     const line = new THREE.Line(lineGeo, engraveMat);
     group.add(line);
@@ -359,6 +369,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     onAutoReassemble3D,
     onAutoNest2D,
     reassemblySummary,
+    onApplyPatternToFace,
+    onAddTextToFace,
+    onRotateFace2D,
+    onOpenSlotResizer,
   },
   ref
 ) {
@@ -790,9 +804,6 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
       if (t3) {
         meshGroup.rotation.set(t3.rotation[0], t3.rotation[1], t3.rotation[2]);
-        if (panel.rotationDeg) {
-          meshGroup.rotateZ((panel.rotationDeg * Math.PI) / 180);
-        }
       } else {
         meshGroup.rotation.set(-Math.PI / 2, 0, 0);
       }
@@ -943,6 +954,60 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         <span className="text-muted">{fitSummary}</span>
       </div>
 
+      {/* Direct 3D Face Action Bar (always visible when a face is selected in 3D) */}
+      {selectedPanelId &&
+        activePanel &&
+        (onApplyPatternToFace || onAddTextToFace || onRotateFace2D || onOpenSlotResizer) && (
+          <div
+            className="absolute top-3 right-3 px-2.5 py-1.5 rounded-lg border shadow-lg text-xs flex flex-wrap items-center gap-1.5 z-10"
+            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-hairline)' }}
+          >
+            <span className="text-[11px] font-semibold text-cyan-300 max-w-[140px] truncate mr-0.5">
+              {activePanel.label}
+            </span>
+            {onApplyPatternToFace && (
+              <button
+                type="button"
+                onClick={() => onApplyPatternToFace(activePanel.id)}
+                className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 text-[10.5px] font-medium"
+                title="Aplicar pattern nesta face"
+              >
+                Pattern
+              </button>
+            )}
+            {onAddTextToFace && (
+              <button
+                type="button"
+                onClick={() => onAddTextToFace(activePanel.id)}
+                className="px-2 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 text-[10.5px] font-medium"
+                title="Adicionar texto centralizado nesta face"
+              >
+                + Texto
+              </button>
+            )}
+            {onRotateFace2D && (
+              <button
+                type="button"
+                onClick={() => onRotateFace2D(activePanel.id)}
+                className="px-2 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 text-[10.5px] font-medium"
+                title="Girar peça +90° na chapa 2D"
+              >
+                Girar 2D +90°
+              </button>
+            )}
+            {onOpenSlotResizer && (
+              <button
+                type="button"
+                onClick={onOpenSlotResizer}
+                className="px-2 py-0.5 rounded border border-purple-500/40 bg-purple-500/10 text-purple-300 hover:bg-purple-500/20 text-[10.5px] font-medium"
+                title="Redimensionar furos, rasgos e abas"
+              >
+                Encaixes
+              </button>
+            )}
+          </div>
+        )}
+
       {/* Collapsible Unified Bottom Control Dock */}
       <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex flex-col items-center max-w-[96%] z-10">
         {dockOpen && reassembleDrawerOpen && hasReassemblyTools && (
@@ -1082,6 +1147,49 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
                     <ArrowDownToLine className="w-3 h-3" />
                     Chão
                   </button>
+                  {(onApplyPatternToFace || onAddTextToFace || onRotateFace2D || onOpenSlotResizer) && (
+                    <span className="h-4 w-px bg-white/10 mx-0.5" />
+                  )}
+                  {onApplyPatternToFace && (
+                    <button
+                      type="button"
+                      onClick={() => onApplyPatternToFace(activePanel.id)}
+                      className="px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 text-[11px] font-medium"
+                      title="Abrir Estúdio de Padrões para aplicar textura nesta face"
+                    >
+                      Pattern
+                    </button>
+                  )}
+                  {onAddTextToFace && (
+                    <button
+                      type="button"
+                      onClick={() => onAddTextToFace(activePanel.id)}
+                      className="px-2 py-1 rounded border border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 text-[11px] font-medium"
+                      title="Adicionar texto centralizado nesta face"
+                    >
+                      + Texto
+                    </button>
+                  )}
+                  {onRotateFace2D && (
+                    <button
+                      type="button"
+                      onClick={() => onRotateFace2D(activePanel.id)}
+                      className="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 text-[11px] font-medium"
+                      title="Girar esta peça +90° na chapa 2D (preservando montagem 3D)"
+                    >
+                      Girar 2D +90°
+                    </button>
+                  )}
+                  {onOpenSlotResizer && (
+                    <button
+                      type="button"
+                      onClick={onOpenSlotResizer}
+                      className="px-2 py-1 rounded border border-purple-500/40 bg-purple-500/10 text-purple-300 hover:bg-purple-500/20 text-[11px] font-medium"
+                      title="Recalcular furos, rasgos e abas para outra espessura (mm)"
+                    >
+                      Encaixes
+                    </button>
+                  )}
                 </div>
 
                 {/* Position X / Y / Z (mm) Nudges */}

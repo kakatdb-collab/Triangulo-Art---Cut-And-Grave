@@ -1,8 +1,86 @@
 import polygonClipping, { MultiPolygon, Polygon, Ring } from 'polygon-clipping';
-import { CadPanel, LayerRole, Point2D, SheetConfig, VectorPath } from '../types/cad';
+import {
+  CadPanel,
+  LayerRole,
+  PanelSheetTransform2D,
+  Point2D,
+  SheetConfig,
+  VectorPath,
+} from '../types/cad';
 
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
+}
+
+function orthonormalize2x2(m: [number, number, number, number]): [number, number, number, number] {
+  const [a, b, c, d] = m;
+  const detSign = a * d - b * c < 0 ? -1 : 1;
+  const len0 = Math.hypot(a, c);
+  if (len0 < 1e-8) return [1, 0, 0, detSign];
+  const na = a / len0;
+  const nc = c / len0;
+  const nb = -nc * detSign;
+  const nd = na * detSign;
+  return [na, nb, nc, nd];
+}
+
+export function getPanelSheetTransform(panel: CadPanel): PanelSheetTransform2D {
+  if (panel.sheetTransform) {
+    return panel.sheetTransform;
+  }
+  const cx = panel.widthMm / 2;
+  const cy = panel.heightMm / 2;
+  const rotDeg = panel.rotationDeg ?? 0;
+  if (Math.abs(rotDeg % 360) > 0.05) {
+    const rad = (rotDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const m: [number, number, number, number] = orthonormalize2x2([cos, -sin, sin, cos]);
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (const p of panel.paths) {
+      for (const pt of p.points) {
+        const dx = pt.x - cx;
+        const dy = pt.y - cy;
+        const u = m[0] * dx + m[2] * dy;
+        const v = m[1] * dx + m[3] * dy;
+        if (u < minU) minU = u;
+        if (u > maxU) maxU = u;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+    const origW = Number.isFinite(minU) ? Math.max(0.5, round3(maxU - minU)) : panel.widthMm;
+    const origH = Number.isFinite(minV) ? Math.max(0.5, round3(maxV - minV)) : panel.heightMm;
+    return { m, centerX: cx, centerY: cy, origW, origH };
+  }
+  return {
+    m: [1, 0, 0, 1],
+    centerX: cx,
+    centerY: cy,
+    origW: panel.widthMm,
+    origH: panel.heightMm,
+  };
+}
+
+export function toCanonicalPoint(pt: Point2D, st: PanelSheetTransform2D): Point2D {
+  const [a, b, c, d] = st.m;
+  const dx = pt.x - st.centerX;
+  const dy = pt.y - st.centerY;
+  return {
+    x: a * dx + c * dy,
+    y: b * dx + d * dy,
+  };
+}
+
+export function fromCanonicalPoint(pt: Point2D, st: PanelSheetTransform2D): Point2D {
+  const [a, b, c, d] = st.m;
+  return {
+    x: round3(a * pt.x + b * pt.y + st.centerX),
+    y: round3(c * pt.x + d * pt.y + st.centerY),
+  };
 }
 
 function layerIdForRole(role: LayerRole): string {
@@ -34,12 +112,20 @@ export function normalizePanelOrigin(panel: CadPanel): CadPanel {
   if (!Number.isFinite(minX)) return panel;
   const w = Math.max(0.5, round3(maxX - minX));
   const h = Math.max(0.5, round3(maxY - minY));
+  const nextSheetTransform = panel.sheetTransform
+    ? {
+        ...panel.sheetTransform,
+        centerX: round3(panel.sheetTransform.centerX - minX),
+        centerY: round3(panel.sheetTransform.centerY - minY),
+      }
+    : undefined;
   return {
     ...panel,
     nestedX: round3(panel.nestedX + minX),
     nestedY: round3(panel.nestedY + minY),
     widthMm: w,
     heightMm: h,
+    sheetTransform: nextSheetTransform,
     paths: panel.paths.map((p) => ({
       ...p,
       points: p.points.map((pt) => ({
@@ -53,8 +139,16 @@ export function normalizePanelOrigin(panel: CadPanel): CadPanel {
 /** Mirror horizontally (left <-> right) in local panel space */
 export function mirrorPanelHorizontal(panel: CadPanel): CadPanel {
   const w = panel.widthMm;
+  const st = getPanelSheetTransform(panel);
+  const [a, b, c, d] = st.m;
   return {
     ...panel,
+    sheetTransform: {
+      ...st,
+      m: orthonormalize2x2([-a, -b, c, d]),
+      centerX: round3(w - st.centerX),
+      centerY: st.centerY,
+    },
     paths: panel.paths.map((p) => ({
       ...p,
       points: p.points.map((pt) => ({ x: round3(w - pt.x), y: pt.y })),
@@ -65,8 +159,16 @@ export function mirrorPanelHorizontal(panel: CadPanel): CadPanel {
 /** Mirror vertically (top <-> bottom) in local panel space */
 export function mirrorPanelVertical(panel: CadPanel): CadPanel {
   const h = panel.heightMm;
+  const st = getPanelSheetTransform(panel);
+  const [a, b, c, d] = st.m;
   return {
     ...panel,
+    sheetTransform: {
+      ...st,
+      m: orthonormalize2x2([a, b, -c, -d]),
+      centerX: st.centerX,
+      centerY: round3(h - st.centerY),
+    },
     paths: panel.paths.map((p) => ({
       ...p,
       points: p.points.map((pt) => ({ x: pt.x, y: round3(h - pt.y) })),
@@ -77,6 +179,8 @@ export function mirrorPanelVertical(panel: CadPanel): CadPanel {
 /** Rotate panel by deltaDeg around its visual center, preserving center position */
 export function rotatePanelByDegrees(panel: CadPanel, deltaDeg: number): CadPanel {
   if (!Number.isFinite(deltaDeg) || Math.abs(deltaDeg) < 0.001) return panel;
+  const st = getPanelSheetTransform(panel);
+  const [a, b, c, d] = st.m;
   const rad = (deltaDeg * Math.PI) / 180;
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
@@ -115,6 +219,17 @@ export function rotatePanelByDegrees(panel: CadPanel, deltaDeg: number): CadPane
   const nextH = Math.max(0.5, round3(maxY - minY));
   const prevRot = panel.rotationDeg ?? 0;
 
+  const nextM = orthonormalize2x2([
+    cos * a - sin * c,
+    cos * b - sin * d,
+    sin * a + cos * c,
+    sin * b + cos * d,
+  ]);
+  const cdx = st.centerX - cx;
+  const cdy = st.centerY - cy;
+  const nextCenterX = round3(cdx * cos - cdy * sin - minX);
+  const nextCenterY = round3(cdx * sin + cdy * cos - minY);
+
   return {
     ...panel,
     widthMm: nextW,
@@ -122,6 +237,13 @@ export function rotatePanelByDegrees(panel: CadPanel, deltaDeg: number): CadPane
     nestedX: round3(worldCx - nextW / 2),
     nestedY: round3(worldCy - nextH / 2),
     rotationDeg: round3(((prevRot + deltaDeg) % 360 + 360) % 360),
+    sheetTransform: {
+      m: nextM,
+      centerX: nextCenterX,
+      centerY: nextCenterY,
+      origW: st.origW,
+      origH: st.origH,
+    },
     paths: rotatedPaths.map((p) => ({
       ...p,
       points: p.points.map((pt) => ({

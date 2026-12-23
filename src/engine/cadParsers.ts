@@ -583,22 +583,84 @@ export function parseSvgPathData(d: string): Array<{ points: Point2D[]; closed: 
   return subpaths;
 }
 
+function isEffectivelyOpenCut(p: VectorPath): boolean {
+  if (p.ignored || p.role !== 'cut' || p.points.length < 2) return false;
+  if (p.source === 'pattern' && (p.label === 'open-pattern-slit' || p.id.includes('-pat-living-hinge-'))) {
+    return false;
+  }
+  if (!p.closed) return true;
+  const f = p.points[0];
+  const l = p.points[p.points.length - 1];
+  return Math.hypot(f.x - l.x, f.y - l.y) > 0.06;
+}
+
+function pointMatchesSeg(
+  a1: Point2D,
+  a2: Point2D,
+  b1: Point2D,
+  b2: Point2D,
+  tol = 0.15
+): boolean {
+  const direct =
+    Math.hypot(a1.x - b1.x, a1.y - b1.y) <= tol && Math.hypot(a2.x - b2.x, a2.y - b2.y) <= tol;
+  if (direct) return true;
+  const rev =
+    Math.hypot(a1.x - b2.x, a1.y - b2.y) <= tol && Math.hypot(a2.x - b1.x, a2.y - b1.y) <= tol;
+  return rev;
+}
+
 /**
  * OpenCAMStudio-inspired Contour Chaining:
- * Stitches open adjacent cut segments within toleranceMm into continuous loops.
+ * 1) Deduplicates 2-point cut lines overlapping existing segments (prevents A->B->A backtracking folds).
+ * 2) Stitches open adjacent cut segments by closest endpoint within toleranceMm.
+ * 3) Preserves sharp corners when bridging gaps > 0.35 mm.
  */
 export function chainOpenContours(paths: VectorPath[], toleranceMm = 0.2): VectorPath[] {
   const closedOrOther: VectorPath[] = [];
-  const openQueue: VectorPath[] = [];
+  const openRaw: VectorPath[] = [];
 
   for (const p of paths) {
-    if (p.closed || p.role !== 'cut' || p.points.length < 2) {
+    if (p.ignored || p.role !== 'cut' || p.points.length < 2 || !isEffectivelyOpenCut(p)) {
       closedOrOther.push(p);
     } else {
-      openQueue.push({ ...p, points: [...p.points] });
+      openRaw.push({ ...p, points: [...p.points] });
     }
   }
 
+  // Collect reference segments from closed cuts and multi-point open paths first
+  const seenSegs: Array<[Point2D, Point2D]> = [];
+  const registerPathSegs = (pts: Point2D[]) => {
+    for (let i = 1; i < pts.length; i++) {
+      if (Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y) >= 0.05) {
+        seenSegs.push([pts[i - 1], pts[i]]);
+      }
+    }
+  };
+  for (const p of closedOrOther) {
+    if (!p.ignored && p.role === 'cut' && p.points.length >= 2) {
+      registerPathSegs(p.points);
+    }
+  }
+  const openMulti = openRaw.filter((p) => p.points.length >= 3);
+  const openLines = openRaw.filter((p) => p.points.length === 2);
+  for (const p of openMulti) {
+    registerPathSegs(p.points);
+  }
+
+  // Filter out 2-point cut lines that exactly duplicate an already-present segment
+  const openQueue: VectorPath[] = [...openMulti];
+  for (const line of openLines) {
+    const a = line.points[0];
+    const b = line.points[1];
+    if (Math.hypot(b.x - a.x, b.y - a.y) < 0.05) continue;
+    const isDup = seenSegs.some(([s1, s2]) => pointMatchesSeg(a, b, s1, s2, 0.15));
+    if (!isDup) {
+      seenSegs.push([a, b]);
+      openQueue.push(line);
+    }
+  }
+
+  const snapTol = 0.35;
   const chained: VectorPath[] = [];
   while (openQueue.length > 0) {
     const base = openQueue.shift()!;
@@ -607,40 +669,91 @@ export function chainOpenContours(paths: VectorPath[], toleranceMm = 0.2): Vecto
       merged = false;
       const tail = base.points[base.points.length - 1];
       const head = base.points[0];
+
+      let bestIdx = -1;
+      let bestMode: 'th' | 'tt' | 'ht' | 'hh' = 'th';
+      let bestDist = Infinity;
+
       for (let i = 0; i < openQueue.length; i++) {
         const cand = openQueue[i];
         const cHead = cand.points[0];
         const cTail = cand.points[cand.points.length - 1];
-        if (Math.hypot(tail.x - cHead.x, tail.y - cHead.y) <= toleranceMm) {
-          base.points.push(...cand.points.slice(1));
-          openQueue.splice(i, 1);
-          merged = true;
-          break;
+
+        const dTH = Math.hypot(tail.x - cHead.x, tail.y - cHead.y);
+        if (dTH <= toleranceMm && dTH < bestDist) {
+          bestDist = dTH; bestIdx = i; bestMode = 'th';
         }
-        if (Math.hypot(tail.x - cTail.x, tail.y - cTail.y) <= toleranceMm) {
-          base.points.push(...[...cand.points].reverse().slice(1));
-          openQueue.splice(i, 1);
-          merged = true;
-          break;
+        const dTT = Math.hypot(tail.x - cTail.x, tail.y - cTail.y);
+        if (dTT <= toleranceMm && dTT < bestDist) {
+          bestDist = dTT; bestIdx = i; bestMode = 'tt';
         }
-        if (Math.hypot(head.x - cTail.x, head.y - cTail.y) <= toleranceMm) {
-          base.points = [...cand.points, ...base.points.slice(1)];
-          openQueue.splice(i, 1);
-          merged = true;
-          break;
+        const dHT = Math.hypot(head.x - cTail.x, head.y - cTail.y);
+        if (dHT <= toleranceMm && dHT < bestDist) {
+          bestDist = dHT; bestIdx = i; bestMode = 'ht';
         }
-        if (Math.hypot(head.x - cHead.x, head.y - cHead.y) <= toleranceMm) {
-          base.points = [...[...cand.points].reverse(), ...base.points.slice(1)];
-          openQueue.splice(i, 1);
-          merged = true;
-          break;
+        const dHH = Math.hypot(head.x - cHead.x, head.y - cHead.y);
+        if (dHH <= toleranceMm && dHH < bestDist) {
+          bestDist = dHH; bestIdx = i; bestMode = 'hh';
         }
+      }
+
+      if (bestIdx >= 0) {
+        const cand = openQueue.splice(bestIdx, 1)[0];
+        const candFwd = cand.points;
+        const candRev = [...cand.points].reverse();
+        const isSnap = bestDist <= snapTol;
+
+        if (bestMode === 'th') {
+          if (isSnap) {
+            const cH = candFwd[0];
+            base.points[base.points.length - 1] = {
+              x: (tail.x + cH.x) / 2,
+              y: (tail.y + cH.y) / 2,
+            };
+            base.points.push(...candFwd.slice(1));
+          } else {
+            base.points.push(...candFwd);
+          }
+        } else if (bestMode === 'tt') {
+          if (isSnap) {
+            const cT = candRev[0];
+            base.points[base.points.length - 1] = {
+              x: (tail.x + cT.x) / 2,
+              y: (tail.y + cT.y) / 2,
+            };
+            base.points.push(...candRev.slice(1));
+          } else {
+            base.points.push(...candRev);
+          }
+        } else if (bestMode === 'ht') {
+          if (isSnap) {
+            const cT = candFwd[candFwd.length - 1];
+            const mid = { x: (head.x + cT.x) / 2, y: (head.y + cT.y) / 2 };
+            base.points = [...candFwd.slice(0, -1), mid, ...base.points.slice(1)];
+          } else {
+            base.points = [...candFwd, ...base.points];
+          }
+        } else {
+          if (isSnap) {
+            const cH = candRev[candRev.length - 1];
+            const mid = { x: (head.x + cH.x) / 2, y: (head.y + cH.y) / 2 };
+            base.points = [...candRev.slice(0, -1), mid, ...base.points.slice(1)];
+          } else {
+            base.points = [...candRev, ...base.points];
+          }
+        }
+        merged = true;
       }
     }
     const first = base.points[0];
     const last = base.points[base.points.length - 1];
-    if (base.points.length >= 3 && Math.hypot(first.x - last.x, first.y - last.y) <= toleranceMm) {
-      base.points[base.points.length - 1] = { ...first };
+    const endGap = Math.hypot(first.x - last.x, first.y - last.y);
+    if (base.points.length >= 3 && endGap <= toleranceMm) {
+      if (endGap <= snapTol) {
+        base.points[base.points.length - 1] = { ...first };
+      } else {
+        base.points.push({ ...first });
+      }
       base.closed = true;
     }
     chained.push(base);
@@ -807,6 +920,97 @@ export interface DecomposeOptions {
   maxParts?: number;
 }
 
+const GENERIC_LABEL_RE = /^(path|rect|circle|ellipse|polygon|polyline|line|g|group|layer|svg|dxf|obj|defpoints|cut|0|unnamed|svg-p|dxf-p)[-_\s\d]*$/i;
+
+function cleanImportedPartLabel(raw?: string): string | undefined {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.length < 2) return undefined;
+  if (GENERIC_LABEL_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function dedupeOverlappingClosedPaths(paths: VectorPath[]): VectorPath[] {
+  const seen: Array<{ role: string; closed: boolean; bbox: ReturnType<typeof getPathBBox>; area: number; len: number }> = [];
+  const out: VectorPath[] = [];
+  for (const p of paths) {
+    if (!p.closed || p.points.length < 3) {
+      out.push(p);
+      continue;
+    }
+    const bbox = getPathBBox(p.points);
+    const area = polygonAbsArea(p.points);
+    const dup = seen.some(
+      (s) =>
+        s.role === p.role &&
+        s.closed &&
+        Math.abs(s.bbox.minX - bbox.minX) < 0.15 &&
+        Math.abs(s.bbox.minY - bbox.minY) < 0.15 &&
+        Math.abs(s.bbox.maxX - bbox.maxX) < 0.15 &&
+        Math.abs(s.bbox.maxY - bbox.maxY) < 0.15 &&
+        Math.abs(s.area - area) < Math.max(0.5, area * 0.01) &&
+        Math.abs(s.len - p.points.length) <= 2
+    );
+    if (dup) continue;
+    seen.push({ role: p.role, closed: p.closed, bbox, area, len: p.points.length });
+    out.push(p);
+  }
+  return out;
+}
+
+function autoCloseNearLoops(paths: VectorPath[], maxGapMm: number): VectorPath[] {
+  return paths.map((p) => {
+    if (p.closed || p.points.length < 3) return p;
+    const f = p.points[0];
+    const l = p.points[p.points.length - 1];
+    if (Math.hypot(f.x - l.x, f.y - l.y) <= maxGapMm) {
+      return { ...p, closed: true, points: [...p.points, { x: f.x, y: f.y }] };
+    }
+    return p;
+  });
+}
+
+function clusterPathsSpatially(paths: VectorPath[], gapMm: number): VectorPath[][] {
+  const n = paths.length;
+  if (n === 0) return [];
+  const boxes = paths.map((p) => getPathBBox(p.points));
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const unite = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[ra] = rb;
+  };
+
+  for (let i = 0; i < n; i++) {
+    const bi = boxes[i];
+    for (let j = i + 1; j < n; j++) {
+      const bj = boxes[j];
+      if (
+        bi.minX - gapMm <= bj.maxX &&
+        bi.maxX + gapMm >= bj.minX &&
+        bi.minY - gapMm <= bj.maxY &&
+        bi.maxY + gapMm >= bj.minY
+      ) {
+        unite(i, j);
+      }
+    }
+  }
+
+  const groups = new Map<number, VectorPath[]>();
+  for (let i = 0; i < n; i++) {
+    const r = find(i);
+    if (!groups.has(r)) groups.set(r, []);
+    groups.get(r)!.push(paths[i]);
+  }
+  return Array.from(groups.values());
+}
+
 /**
  * Decomposes raw 2D vector paths from external CAD/vector files into individual editable CadPanel pieces,
  * keeping inner holes and interior engravings/scores attached to their owning piece while preserving
@@ -817,44 +1021,225 @@ export function decomposePathsIntoPanels(
   baseLabel: string,
   options?: DecomposeOptions
 ): CadPanel[] {
-  const valid = rawPaths.filter((p) => p.points.length >= 2);
+  const valid = dedupeOverlappingClosedPaths(rawPaths.filter((p) => p.points.length >= 2));
   if (valid.length === 0) return [];
 
-  const chained = tagInnerHoles(chainOpenContours(valid, options?.chainToleranceMm ?? 0.2));
+  let chained = tagInnerHoles(chainOpenContours(valid, options?.chainToleranceMm ?? 0.2));
+
+  const splitParts = options?.splitParts !== false;
+  const maxParts = options?.maxParts ?? 240;
+  const stamp = Date.now();
+
+  // Progressive chaining fallback when open DXF/SVG segments fail to close at 0.2mm
+  if (splitParts) {
+    const countClosedCuts = (ps: VectorPath[]) =>
+      ps.filter((p) => {
+        if (p.role !== 'cut' || !p.closed || p.points.length < 3) return false;
+        const b = getPathBBox(p.points);
+        return b.width >= 1.5 && b.height >= 1.5;
+      }).length;
+
+    const openCutCount = chained.filter((p) => p.role === 'cut' && !p.closed).length;
+    if (countClosedCuts(chained) <= 1 && openCutCount >= 2) {
+      for (const tol of [0.8, 1.8]) {
+        const retried = tagInnerHoles(autoCloseNearLoops(chainOpenContours(valid, tol), tol));
+        if (countClosedCuts(retried) >= 2) {
+          chained = retried;
+          break;
+        }
+      }
+    }
+  }
 
   let globalMinX = Infinity;
   let globalMinY = Infinity;
+  let globalMaxX = -Infinity;
+  let globalMaxY = -Infinity;
   for (const path of chained) {
     for (const pt of path.points) {
       if (pt.x < globalMinX) globalMinX = pt.x;
       if (pt.y < globalMinY) globalMinY = pt.y;
+      if (pt.x > globalMaxX) globalMaxX = pt.x;
+      if (pt.y > globalMaxY) globalMaxY = pt.y;
     }
   }
   if (!Number.isFinite(globalMinX)) {
     globalMinX = 0;
     globalMinY = 0;
+    globalMaxX = 100;
+    globalMaxY = 100;
   }
-
-  const splitParts = options?.splitParts !== false;
-  const maxParts = options?.maxParts ?? 96;
-  const stamp = Date.now();
 
   if (!splitParts) {
     return [buildNormalizedPanel(chained, baseLabel, `imported-${stamp}-0`, globalMinX, globalMinY)];
   }
 
-  // Identify outer closed cut contours (isHole === false)
-  const outerCandidates = chained
-    .filter((p) => p.role === 'cut' && p.closed && !p.isHole && p.points.length >= 3)
+  // Detect & separate enclosing outer sheet/artboard border wrapping >= 2 real inner pieces
+  const extractedFramePaths: VectorPath[] = [];
+  const getOuterCutCandidates = (ps: VectorPath[]) =>
+    ps
+      .filter((p) => p.role === 'cut' && p.closed && !p.isHole && p.points.length >= 3)
+      .map((p) => ({
+        path: p,
+        bbox: getPathBBox(p.points),
+        polyArea: polygonAbsArea(p.points),
+      }))
+      .filter((entry) => entry.bbox.width >= 1.5 && entry.bbox.height >= 1.5);
+
+  let outerCandidates = getOuterCutCandidates(chained);
+  let workingPaths = chained;
+
+  // Check the single largest closed cut path as a potential sheet/artboard border
+  // (works even when inner pieces themselves have holes at nesting depth 2!)
+  const allClosedCuts = workingPaths
+    .filter((p) => p.role === 'cut' && p.closed && p.points.length >= 3)
     .map((p) => ({
       path: p,
       bbox: getPathBBox(p.points),
       polyArea: polygonAbsArea(p.points),
     }))
-    .filter((entry) => entry.bbox.width >= 1.5 && entry.bbox.height >= 1.5);
+    .filter((entry) => entry.bbox.width >= 1.5 && entry.bbox.height >= 1.5)
+    .sort((a, b) => b.polyArea - a.polyArea);
 
-  // If no closed outer cut contours or too many tiny fragments (e.g. dense engraving SVG), return single panel
+  if (allClosedCuts.length >= 3) {
+    const frame = allClosedCuts[0];
+    const innerPieces = allClosedCuts
+      .slice(1)
+      .filter((e) => e.bbox.width >= 8 && e.bbox.height >= 8);
+
+    const insideFrame = innerPieces.filter((e) => {
+      const mid = getPathSamplePoint(e.path.points);
+      return (
+        mid.x >= frame.bbox.minX &&
+        mid.x <= frame.bbox.maxX &&
+        mid.y >= frame.bbox.minY &&
+        mid.y <= frame.bbox.maxY &&
+        pointInPolygon(mid, frame.path.points)
+      );
+    });
+
+    if (insideFrame.length >= 2) {
+      const isSimpleRect =
+        frame.bbox.area > 0 &&
+        frame.polyArea / frame.bbox.area >= 0.94 &&
+        frame.path.points.length <= 7;
+      const totalSpanW = Math.max(1, globalMaxX - globalMinX);
+      const totalSpanH = Math.max(1, globalMaxY - globalMinY);
+      const wrapsWholeSheet =
+        frame.bbox.width >= totalSpanW * 0.92 && frame.bbox.height >= totalSpanH * 0.92;
+      const innerAreaSum = insideFrame.reduce((acc, e) => acc + e.polyArea, 0);
+      // Require >= 2 disjoint inner contours AND at least one is >= 5% of frame width or wraps a whole sheet
+      const hasDisjointPair = (() => {
+        for (let i = 0; i < insideFrame.length; i++) {
+          for (let j = i + 1; j < insideFrame.length; j++) {
+            const a = insideFrame[i].bbox;
+            const b = insideFrame[j].bbox;
+            const overlaps =
+              a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY;
+            if (!overlaps) return true;
+          }
+        }
+        return false;
+      })();
+
+      if (
+        hasDisjointPair &&
+        wrapsWholeSheet &&
+        (isSimpleRect || innerAreaSum < frame.polyArea * 0.85)
+      ) {
+        // Ensure at least one inner contour isn't just a tiny hole inside a legitimate panel:
+        // a sheet border has >= 2 disjoint inner contours occupying < 65% of the frame area combined
+        const topInnerOnly = insideFrame.filter((e) => {
+          const mid = getPathSamplePoint(e.path.points);
+          return !insideFrame.some(
+            (o) =>
+              o.path.id !== e.path.id &&
+              o.polyArea > e.polyArea * 1.05 &&
+              pointInPolygon(mid, o.path.points)
+          );
+        });
+        const topInnerAreaSum = topInnerOnly.reduce((acc, e) => acc + e.polyArea, 0);
+        if (topInnerOnly.length >= 2 && topInnerAreaSum < frame.polyArea * 0.82) {
+          extractedFramePaths.push(frame.path);
+          workingPaths = tagInnerHoles(workingPaths.filter((p) => p.id !== frame.path.id));
+          outerCandidates = getOuterCutCandidates(workingPaths);
+        }
+      }
+    }
+  }
+
+  // Fallback: if <= 1 closed cut contour, try closed contours of ANY role (black/blue SVG outlines)
+  if (outerCandidates.length <= 1) {
+    const anyRoleClosed = workingPaths
+      .filter((p) => p.closed && p.points.length >= 3)
+      .map((p) => ({
+        path: p,
+        bbox: getPathBBox(p.points),
+        polyArea: polygonAbsArea(p.points),
+      }))
+      .filter((entry) => entry.bbox.width >= 3 && entry.bbox.height >= 3);
+
+    const topLevelAny = anyRoleClosed.filter((cand) => {
+      const sample = getPathSamplePoint(cand.path.points);
+      return !anyRoleClosed.some(
+        (other) =>
+          other.path.id !== cand.path.id &&
+          other.polyArea > cand.polyArea * 1.05 &&
+          sample.x >= other.bbox.minX &&
+          sample.x <= other.bbox.maxX &&
+          sample.y >= other.bbox.minY &&
+          sample.y <= other.bbox.maxY &&
+          pointInPolygon(sample, other.path.points)
+      );
+    });
+
+    if (topLevelAny.length >= 2 && topLevelAny.length <= maxParts) {
+      outerCandidates = topLevelAny;
+    }
+  }
+
+  // Spatial clustering fallback when contours are open strokes or dense non-cut artwork
   if (outerCandidates.length <= 1 || outerCandidates.length > maxParts) {
+    if (workingPaths.length >= 2 && outerCandidates.length <= 1) {
+      const clusters = clusterPathsSpatially(workingPaths, 2.0)
+        .map((c) => {
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (const p of c) {
+            for (const pt of p.points) {
+              if (pt.x < minX) minX = pt.x;
+              if (pt.y < minY) minY = pt.y;
+              if (pt.x > maxX) maxX = pt.x;
+              if (pt.y > maxY) maxY = pt.y;
+            }
+          }
+          return { paths: c, minX, minY, w: maxX - minX, h: maxY - minY };
+        })
+        .filter((c) => c.w >= 3 || c.h >= 3);
+
+      if (clusters.length >= 2 && clusters.length <= maxParts) {
+        clusters.sort((a, b) => {
+          const rowDiff = Math.round(a.minY / 25) - Math.round(b.minY / 25);
+          return rowDiff !== 0 ? rowDiff : a.minX - b.minX;
+        });
+        const panels = clusters.map((c, idx) => {
+          const explicit = cleanImportedPartLabel(c.paths[0]?.label);
+          const lbl = explicit ?? `${baseLabel} · Peça ${idx + 1}`;
+          return buildNormalizedPanel(c.paths, lbl, `imported-${stamp}-c${idx}`, globalMinX, globalMinY);
+        });
+        if (extractedFramePaths.length > 0) {
+          panels.push(
+            buildNormalizedPanel(
+              extractedFramePaths,
+              `${baseLabel} · Moldura Externa`,
+              `imported-${stamp}-frame`,
+              globalMinX,
+              globalMinY
+            )
+          );
+        }
+        return panels;
+      }
+    }
     return [buildNormalizedPanel(chained, baseLabel, `imported-${stamp}-0`, globalMinX, globalMinY)];
   }
 
@@ -869,7 +1254,7 @@ export function decomposePathsIntoPanels(
 
   const orphans: VectorPath[] = [];
 
-  for (const path of chained) {
+  for (const path of workingPaths) {
     if (buckets.has(path.id)) continue;
 
     const pBBox = getPathBBox(path.points);
@@ -913,6 +1298,22 @@ export function decomposePathsIntoPanels(
       }
     }
 
+    // Pass 3: attach nearby engrave/score detail within 2.5mm of an outer contour
+    if (!ownerId && path.role !== 'cut') {
+      for (const cand of sortedByArea) {
+        const b = cand.bbox;
+        if (
+          sampleMid.x >= b.minX - 2.5 &&
+          sampleMid.x <= b.maxX + 2.5 &&
+          sampleMid.y >= b.minY - 2.5 &&
+          sampleMid.y <= b.maxY + 2.5
+        ) {
+          ownerId = cand.path.id;
+          break;
+        }
+      }
+    }
+
     if (ownerId) {
       buckets.get(ownerId)!.paths.push(path);
     } else {
@@ -928,11 +1329,8 @@ export function decomposePathsIntoPanels(
   });
 
   const panels: CadPanel[] = orderedBuckets.map((bucket, idx) => {
-    const explicitLabel = bucket.outer.path.label?.trim();
-    const label =
-      explicitLabel && explicitLabel.length >= 2
-        ? explicitLabel
-        : `${baseLabel} · Peça ${idx + 1}`;
+    const explicitLabel = cleanImportedPartLabel(bucket.outer.path.label);
+    const label = explicitLabel ?? `${baseLabel} · Peça ${idx + 1}`;
     return buildNormalizedPanel(
       bucket.paths,
       label,
@@ -942,12 +1340,32 @@ export function decomposePathsIntoPanels(
     );
   });
 
+  // Cluster remaining orphans spatially instead of dumping everything into one bucket
   if (orphans.length > 0) {
+    const orphanClusters = clusterPathsSpatially(orphans, 3.0);
+    orphanClusters.forEach((cluster, cIdx) => {
+      const label =
+        orphanClusters.length === 1
+          ? `${baseLabel} · Detalhes`
+          : `${baseLabel} · Detalhe ${cIdx + 1}`;
+      panels.push(
+        buildNormalizedPanel(
+          cluster,
+          label,
+          `imported-${stamp}-orphan-${cIdx}`,
+          globalMinX,
+          globalMinY
+        )
+      );
+    });
+  }
+
+  if (extractedFramePaths.length > 0) {
     panels.push(
       buildNormalizedPanel(
-        orphans,
-        `${baseLabel} · Detalhes`,
-        `imported-${stamp}-orphans`,
+        extractedFramePaths,
+        `${baseLabel} · Moldura Externa`,
+        `imported-${stamp}-frame`,
         globalMinX,
         globalMinY
       )
@@ -955,6 +1373,85 @@ export function decomposePathsIntoPanels(
   }
 
   return panels;
+}
+
+/** Fast check whether a single CadPanel holds multiple independent pieces or islands that can be split. */
+export function canSplitPanelIntoParts(panel: CadPanel): boolean {
+  const nonPattern = panel.paths.filter((p) => !p.ignored && p.source !== 'pattern' && p.points.length >= 2);
+  if (nonPattern.length < 2) return false;
+
+  const closedCuts = nonPattern.filter((p) => {
+    if (p.role !== 'cut' || !p.closed || p.points.length < 3) return false;
+    const b = getPathBBox(p.points);
+    return b.width >= 5 && b.height >= 5;
+  });
+  if (closedCuts.length >= 2) {
+    // Make sure at least 2 closed cuts are NOT nested as simple holes inside one solid part,
+    // OR there are >= 2 disjoint outer cuts after re-tagging
+    const retagged = tagInnerHoles(closedCuts);
+    const outers = retagged.filter((p) => !p.isHole);
+    if (outers.length >= 2) return true;
+    // Check for outer sheet frame wrapping >= 2 disjoint inner pieces
+    if (outers.length === 1) {
+      const inners = retagged.filter((p) => p.isHole);
+      for (let i = 0; i < inners.length; i++) {
+        const bi = getPathBBox(inners[i].points);
+        for (let j = i + 1; j < inners.length; j++) {
+          const bj = getPathBBox(inners[j].points);
+          if (bi.minX > bj.maxX || bi.maxX < bj.minX || bi.minY > bj.maxY || bi.maxY < bj.minY) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  return clusterPathsSpatially(nonPattern, 2.5).length >= 2;
+}
+
+/**
+ * Splits a merged/composite CadPanel into individual editable CadPanels while preserving
+ * exact sheet positions and sheetIndex. Returns [panel] unchanged if it cannot be split.
+ */
+export function splitPanelIntoSeparateParts(panel: CadPanel): CadPanel[] {
+  const active = panel.paths.filter((p) => !p.ignored && p.source !== 'pattern' && p.points.length >= 2);
+  if (active.length < 2) return [panel];
+
+  let origMinX = Infinity;
+  let origMinY = Infinity;
+  for (const p of active) {
+    for (const pt of p.points) {
+      if (pt.x < origMinX) origMinX = pt.x;
+      if (pt.y < origMinY) origMinY = pt.y;
+    }
+  }
+  if (!Number.isFinite(origMinX)) return [panel];
+
+  const sheetPaths: VectorPath[] = active.map((p) => ({
+    ...p,
+    points: p.points.map((pt) => ({
+      x: Number((pt.x + panel.nestedX).toFixed(3)),
+      y: Number((pt.y + panel.nestedY).toFixed(3)),
+    })),
+  }));
+
+  const parts = decomposePathsIntoPanels(sheetPaths, panel.label, {
+    splitParts: true,
+    maxParts: 240,
+  });
+  if (parts.length <= 1) return [panel];
+
+  // Undo buildNormalizedPanel's +10 offset so every separated part sits at its exact original sheet coordinate
+  const baseOffsetX = panel.nestedX + origMinX - 10;
+  const baseOffsetY = panel.nestedY + origMinY - 10;
+  return parts.map((part) => ({
+    ...part,
+    sheetIndex: panel.sheetIndex ?? 0,
+    nestedX: Number((baseOffsetX + part.nestedX).toFixed(2)),
+    nestedY: Number((baseOffsetY + part.nestedY).toFixed(2)),
+    rotationDeg: 0,
+    sheetTransform: undefined,
+  }));
 }
 
 export function parseSvgToPanels(
@@ -2051,6 +2548,7 @@ export function parseDxfToPanels(
         layerId: roleToLayerId(role),
         role,
         closed: ent.closed,
+        label: cleanImportedPartLabel(ent.layer),
         points: scaleDxfPts(ent.points),
       });
     }

@@ -289,13 +289,14 @@ function buildFingerEdge(
       const depth = isTooth ? 0 : -thickness;
 
       if (isTooth && canCutTSlot && i === midIdx) {
-        // Captive M3 T-slot nut pocket centered in the middle flat tooth
+        // Captive M3 (>= 4.2mm) or M2 (2.2..4.19mm) T-slot nut pocket centered in the middle flat tooth
+        const useM3 = thickness >= 4.2;
         const center = (adjStart + adjEnd) / 2;
-        const stemHalf = 1.55; // 3.1mm M3 bolt clearance
-        const nutHalf = 2.8; // 5.6mm M3 hex nut flat-to-flat
-        const neckDepth = Math.max(2.6, thickness * 0.9);
-        const nutThick = 2.5;
-        const tailDepth = 1.8;
+        const stemHalf = useM3 ? 1.55 : 1.05; // 3.1mm M3 / 2.1mm M2 clearance
+        const nutHalf = useM3 ? 2.8 : 2.15; // 5.6mm M3 / 4.3mm M2 hex nut flat-to-flat
+        const neckDepth = Math.max(2.2, thickness * 0.9);
+        const nutThick = useM3 ? 2.5 : 1.8;
+        const tailDepth = useM3 ? 1.8 : 1.4;
 
         pts.push(pt(adjStart, 0));
         pts.push(pt(center - stemHalf, 0));
@@ -774,7 +775,7 @@ export function nestPanelsOnBed(
   });
 }
 
-function makeCircleHolePath(id: string, cx: number, cy: number, r: number): VectorPath {
+function makeCircleHolePath(id: string, cx: number, cy: number, r: number, label?: string): VectorPath {
   const pts: Point2D[] = [];
   const steps = 24;
   for (let i = 0; i <= steps; i++) {
@@ -790,6 +791,7 @@ function makeCircleHolePath(id: string, cx: number, cy: number, r: number): Vect
     role: 'cut',
     closed: true,
     isHole: true,
+    label,
     points: pts,
   };
 }
@@ -1009,12 +1011,355 @@ function buildSlidingLidOutline(lidW: number, lidD: number, leadChamfer: number)
   return normalizeToOrigin(cleanClosedPolygon(pts));
 }
 
+function buildRoundedBackCheek(D: number, H: number, R: number, segs = 12): Point2D[] {
+  const pts: Point2D[] = [
+    { x: 0, y: 0 },
+    { x: D - R, y: 0 },
+  ];
+  // Top-right rounded corner (center D-R, R, angles -PI/2 -> 0)
+  for (let i = 1; i <= segs; i++) {
+    const a = -Math.PI / 2 + (i / segs) * (Math.PI / 2);
+    pts.push({
+      x: Number((D - R + Math.cos(a) * R).toFixed(3)),
+      y: Number((R + Math.sin(a) * R).toFixed(3)),
+    });
+  }
+  // Vertical back flat
+  pts.push({ x: D, y: H - R });
+  // Bottom-right rounded corner (center D-R, H-R, angles 0 -> PI/2)
+  for (let i = 1; i <= segs; i++) {
+    const a = (i / segs) * (Math.PI / 2);
+    pts.push({
+      x: Number((D - R + Math.cos(a) * R).toFixed(3)),
+      y: Number((H - R + Math.sin(a) * R).toFixed(3)),
+    });
+  }
+  pts.push({ x: 0, y: H });
+  pts.push({ x: 0, y: 0 });
+  return pts;
+}
+
+function buildLivingHingeSlits(
+  panelW: number,
+  yStart: number,
+  yEnd: number,
+  t: number
+): VectorPath[] {
+  const paths: VectorPath[] = [];
+  const edgeMargin = Math.max(5.5, t * 1.4 + 1.5);
+  const bridgeMm = Math.max(3.6, t * 0.9);
+  const pitchMm = Math.max(3.8, t >= 5 ? 4.8 : 3.8);
+  const spanX = panelW - edgeMargin * 2;
+  if (spanX < 18) return paths;
+
+  const rowCount = Math.max(3, Math.floor((yEnd - yStart) / pitchMm));
+  const actualPitch = (yEnd - yStart) / rowCount;
+
+  for (let r = 0; r <= rowCount; r++) {
+    const y = Number((yStart + r * actualPitch).toFixed(3));
+    if (r % 2 === 0) {
+      // Single centered slit leaving generous side bridges
+      const x0 = Number((edgeMargin + bridgeMm * 0.6).toFixed(3));
+      const x1 = Number((panelW - edgeMargin - bridgeMm * 0.6).toFixed(3));
+      if (x1 - x0 >= 6) {
+        paths.push({
+          id: `lh-slit-${Math.round(yStart)}-${r}-c`,
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: false,
+          isHole: false,
+          source: 'pattern',
+          label: 'open-pattern-slit',
+          points: [
+            { x: x0, y },
+            { x: x1, y },
+          ],
+        });
+      }
+    } else {
+      // Two flanking slits leaving a strong central spine bridge
+      const mid = panelW * 0.5;
+      const lx1 = Number((mid - bridgeMm * 0.6).toFixed(3));
+      const rx0 = Number((mid + bridgeMm * 0.6).toFixed(3));
+      if (lx1 - edgeMargin >= 5) {
+        paths.push({
+          id: `lh-slit-${Math.round(yStart)}-${r}-l`,
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: false,
+          isHole: false,
+          source: 'pattern',
+          label: 'open-pattern-slit',
+          points: [
+            { x: Number(edgeMargin.toFixed(3)), y },
+            { x: lx1, y },
+          ],
+        });
+      }
+      if (panelW - edgeMargin - rx0 >= 5) {
+        paths.push({
+          id: `lh-slit-${Math.round(yStart)}-${r}-r`,
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: false,
+          isHole: false,
+          source: 'pattern',
+          label: 'open-pattern-slit',
+          points: [
+            { x: rx0, y },
+            { x: Number((panelW - edgeMargin).toFixed(3)), y },
+          ],
+        });
+      }
+    }
+  }
+  return paths;
+}
+
+function generateLivingHingeBoxPanels(
+  spec: ParametricBoxSpec,
+  material: MaterialPreset,
+  sheetConfig: SheetConfig
+): CadPanel[] {
+  const t = Math.max(1.5, Math.min(12, material.thicknessMm));
+  const isInternal = spec.dimensionMode === 'internal';
+  const W = Math.max(55, Math.min(600, isInternal ? spec.widthMm + 2 * t : spec.widthMm));
+  const D = Math.max(50, Math.min(500, isInternal ? spec.depthMm + 2 * t : spec.depthMm));
+  const H = Math.max(36, Math.min(400, isInternal ? spec.heightMm + 2 * t : spec.heightMm));
+
+  const clearance = getEffectiveClearanceOffset(spec);
+  const slotT = computeSafeSlotWidthMm(t, clearance);
+  const R = Math.max(10, Math.min(24, Math.min(H, D) * 0.28));
+  const arcLen = Number(((Math.PI / 2) * R).toFixed(2));
+  const flatBottom = Math.max(16, Number((D - R).toFixed(2)));
+  const flatBack = Math.max(12, Number((H - 2 * R).toFixed(2)));
+  const flatTop = flatBottom;
+  const shellLen = Number((flatBottom + arcLen + flatBack + arcLen + flatTop).toFixed(2));
+
+  // Unwrapped flexible wrap shell (bottom -> lower curve -> back -> upper curve -> top)
+  const shellOutline: Point2D[] = [
+    { x: 0, y: 0 },
+    { x: W, y: 0 },
+    { x: W, y: shellLen },
+    { x: 0, y: shellLen },
+    { x: 0, y: 0 },
+  ];
+
+  // Add subtle fold guide score lines framing both living-hinge zones
+  const lowerBendStart = flatBottom;
+  const lowerBendEnd = flatBottom + arcLen;
+  const upperBendStart = lowerBendEnd + flatBack;
+  const upperBendEnd = upperBendStart + arcLen;
+
+  const shellPaths: VectorPath[] = [
+    {
+      id: 'lh-shell-cut',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      points: shellOutline,
+    },
+    {
+      id: 'lh-guide-1',
+      layerId: 'layer-score',
+      role: 'score',
+      closed: false,
+      points: [
+        { x: 1, y: lowerBendStart },
+        { x: W - 1, y: lowerBendStart },
+      ],
+    },
+    {
+      id: 'lh-guide-2',
+      layerId: 'layer-score',
+      role: 'score',
+      closed: false,
+      points: [
+        { x: 1, y: lowerBendEnd },
+        { x: W - 1, y: lowerBendEnd },
+      ],
+    },
+    {
+      id: 'lh-guide-3',
+      layerId: 'layer-score',
+      role: 'score',
+      closed: false,
+      points: [
+        { x: 1, y: upperBendStart },
+        { x: W - 1, y: upperBendStart },
+      ],
+    },
+    {
+      id: 'lh-guide-4',
+      layerId: 'layer-score',
+      role: 'score',
+      closed: false,
+      points: [
+        { x: 1, y: upperBendEnd },
+        { x: W - 1, y: upperBendEnd },
+      ],
+    },
+    ...buildLivingHingeSlits(W, lowerBendStart + 2.2, lowerBendEnd - 2.2, t),
+    ...buildLivingHingeSlits(W, upperBendStart + 2.2, upperBendEnd - 2.2, t),
+  ];
+
+  // Side cheeks with matching rounded back corners + recessed mortise slots for front wall alignment
+  const cheekPts = buildRoundedBackCheek(D, H, R, 12);
+  const frontSlotInset = Math.max(4, t * 0.9);
+  const frontH = Math.max(18, H - 2 * t);
+  const slotSpan = Math.max(8, Math.min(20, frontH * 0.36));
+  const buildCheekPaths = (prefix: string): VectorPath[] => {
+    const out: VectorPath[] = [
+      {
+        id: `${prefix}-cut`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        points: cheekPts.map((p) => ({ ...p })),
+      },
+      {
+        id: `${prefix}-front-slot`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: true,
+        label: 'slot-front',
+        points: [
+          { x: frontSlotInset, y: (H - slotSpan) * 0.5 },
+          { x: frontSlotInset + slotT, y: (H - slotSpan) * 0.5 },
+          { x: frontSlotInset + slotT, y: (H + slotSpan) * 0.5 },
+          { x: frontSlotInset, y: (H + slotSpan) * 0.5 },
+          { x: frontSlotInset, y: (H - slotSpan) * 0.5 },
+        ],
+      },
+      // Engraved crease reference line indicating inner curve radius
+      {
+        id: `${prefix}-crease`,
+        layerId: 'layer-score',
+        role: 'score',
+        closed: false,
+        points: [
+          { x: D - R, y: t + 2 },
+          { x: D - R, y: H - t - 2 },
+        ],
+      },
+    ];
+    return out;
+  };
+
+  // Front wall with two matching male side tabs fitting cheek mortises cleanly
+  const tabY0 = (frontH - slotSpan) * 0.5;
+  const tabY1 = (frontH + slotSpan) * 0.5;
+  const innerW = W - 2 * t;
+  const frontPts: Point2D[] = [
+    { x: t, y: 0 },
+    { x: t + innerW, y: 0 },
+    { x: t + innerW, y: tabY0 },
+    { x: t + innerW + t, y: tabY0 },
+    { x: t + innerW + t, y: tabY1 },
+    { x: t + innerW, y: tabY1 },
+    { x: t + innerW, y: frontH },
+    { x: t, y: frontH },
+    { x: t, y: tabY1 },
+    { x: 0, y: tabY1 },
+    { x: 0, y: tabY0 },
+    { x: t, y: tabY0 },
+    { x: t, y: 0 },
+  ];
+  const pullR = Math.min(6, Math.max(4, Math.min(innerW, frontH) * 0.1));
+  const frontPaths: VectorPath[] = [
+    {
+      id: 'lh-front-cut',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      points: frontPts,
+    },
+  ];
+  if (frontH >= pullR * 4 + 12 && innerW >= pullR * 4 + 12) {
+    frontPaths.push(
+      makeCircleHolePath('lh-front-pull', W * 0.5, Math.max(pullR + 6, frontH * 0.28), pullR)
+    );
+  }
+
+  // Structural flat floor & flat lid preview panels so 3D assembly depicts the closed curved box cleanly
+  const panels: CadPanel[] = [
+    {
+      id: 'panel-lh-shell',
+      label: 'Capa Curva (Living Hinge)',
+      widthMm: W,
+      heightMm: shellLen,
+      nestedX: 0,
+      nestedY: 0,
+      paths: shellPaths,
+      transform3D: {
+        // Represent folded shell flat along the base footprint in 3D preview
+        position: [0, t * 0.5, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, 32, -26],
+      },
+    },
+    {
+      id: 'panel-left',
+      label: 'Lateral Esq. (Curva)',
+      widthMm: D,
+      heightMm: H,
+      nestedX: 0,
+      nestedY: 0,
+      paths: buildCheekPaths('lh-left'),
+      transform3D: {
+        position: [-(W / 2 - t / 2), H / 2, 0],
+        rotation: [0, Math.PI / 2, 0],
+        explodeVector: [-28, 0, 0],
+      },
+    },
+    {
+      id: 'panel-right',
+      label: 'Lateral Dir. (Curva)',
+      widthMm: D,
+      heightMm: H,
+      nestedX: 0,
+      nestedY: 0,
+      paths: buildCheekPaths('lh-right'),
+      transform3D: {
+        position: [W / 2 - t / 2, H / 2, 0],
+        rotation: [0, Math.PI / 2, 0],
+        explodeVector: [28, 0, 0],
+      },
+    },
+    {
+      id: 'panel-front',
+      label: 'Frente',
+      widthMm: W,
+      heightMm: frontH,
+      nestedX: 0,
+      nestedY: 0,
+      paths: frontPaths,
+      transform3D: {
+        position: [0, H / 2, D / 2 - frontSlotInset - t * 0.5],
+        rotation: [0, 0, 0],
+        explodeVector: [0, 0, 28],
+      },
+    },
+  ];
+
+  // Note: panel-lh-shell heightMm is shellLen (unwrapped) which can be > 400mm for huge boxes,
+  // so cap sheet nesting spacing smoothly.
+  return packPanelsIntoSheets(panels, {
+    ...sheetConfig,
+    spacingMm: spec.partSpacingMm,
+  });
+}
+
 export function generateParametricBoxPanels(
   spec: ParametricBoxSpec,
   material: MaterialPreset,
   machine: MachineProfile,
   sheetConfig: SheetConfig = DEFAULT_SHEET_CONFIG
 ): CadPanel[] {
+  if (spec.lidType === 'living-hinge') {
+    return generateLivingHingeBoxPanels(spec, material, sheetConfig);
+  }
   const t = Math.max(1, Math.min(18, material.thicknessMm));
   const isInternalDims = spec.dimensionMode === 'internal';
   const hasClosedTop = spec.lidType === 'finger';
@@ -1101,7 +1446,7 @@ export function generateParametricBoxPanels(
     const mid = Math.floor(cnt / 2);
     return segLen >= 7.2 && mid % 2 === 0;
   };
-  const m3HoleR = 1.6; // Ø3.2mm clearance hole for M3 bolt
+  const m3HoleR = t >= 4.2 ? 1.6 : 1.05; // Ø3.2mm M3 (>= 4.2mm) or Ø2.1mm M2 (2.2..4.19mm) clearance hole
 
   const panels: CadPanel[] = [];
 
@@ -1120,14 +1465,14 @@ export function generateParametricBoxPanels(
     { id: 'bottom-cut', layerId: 'layer-cut', role: 'cut', closed: true, points: bottomPts },
   ];
 
-  // T-slot M3 bolt holes on bottom perimeter (matching tabs-in bottom edges of all 4 walls)
+  // T-slot M3/M2 bolt holes on bottom perimeter (matching tabs-in bottom edges of all 4 walls)
   if (hasTSlotScrewHole(W - 2 * t)) {
-    bottomPaths.push(makeCircleHolePath('bottom-m3-back', W / 2, t / 2, m3HoleR));
-    bottomPaths.push(makeCircleHolePath('bottom-m3-front', W / 2, D - t / 2, m3HoleR));
+    bottomPaths.push(makeCircleHolePath('bottom-m3-back', W / 2, t / 2, m3HoleR, 't-slot-bolt'));
+    bottomPaths.push(makeCircleHolePath('bottom-m3-front', W / 2, D - t / 2, m3HoleR, 't-slot-bolt'));
   }
   if (hasTSlotScrewHole(D - 2 * t)) {
-    bottomPaths.push(makeCircleHolePath('bottom-m3-left', t / 2, D / 2, m3HoleR));
-    bottomPaths.push(makeCircleHolePath('bottom-m3-right', W - t / 2, D / 2, m3HoleR));
+    bottomPaths.push(makeCircleHolePath('bottom-m3-left', t / 2, D / 2, m3HoleR, 't-slot-bolt'));
+    bottomPaths.push(makeCircleHolePath('bottom-m3-right', W - t / 2, D / 2, m3HoleR, 't-slot-bolt'));
   }
 
   // Exact mortise through-slots in Bottom panel matching every bottom finger tab of Divisórias X & Y (with positive light clearance!)
@@ -1200,10 +1545,10 @@ export function generateParametricBoxPanels(
     { id: 'front-cut', layerId: 'layer-cut', role: 'cut', closed: true, points: frontPts },
   ];
 
-  // T-slot M3 bolt holes along left & right vertical seams of Front wall
+  // T-slot M3/M2 bolt holes along left & right vertical seams of Front wall
   if (hasTSlotScrewHole(frontHeight)) {
-    frontPaths.push(makeCircleHolePath('front-m3-left', t / 2, frontHeight / 2, m3HoleR));
-    frontPaths.push(makeCircleHolePath('front-m3-right', W - t / 2, frontHeight / 2, m3HoleR));
+    frontPaths.push(makeCircleHolePath('front-m3-left', t / 2, frontHeight / 2, m3HoleR, 't-slot-bolt'));
+    frontPaths.push(makeCircleHolePath('front-m3-right', W - t / 2, frontHeight / 2, m3HoleR, 't-slot-bolt'));
   }
 
   // Exact vertical mortise slots in Front wall for every Divisória X (with positive light clearance!)
@@ -1263,8 +1608,8 @@ export function generateParametricBoxPanels(
   ];
 
   if (hasTSlotScrewHole(backHeight)) {
-    backPaths.push(makeCircleHolePath('back-m3-left', t / 2, backHeight / 2, m3HoleR));
-    backPaths.push(makeCircleHolePath('back-m3-right', W - t / 2, backHeight / 2, m3HoleR));
+    backPaths.push(makeCircleHolePath('back-m3-left', t / 2, backHeight / 2, m3HoleR, 't-slot-bolt'));
+    backPaths.push(makeCircleHolePath('back-m3-right', W - t / 2, backHeight / 2, m3HoleR, 't-slot-bolt'));
   }
 
   // Exact vertical mortise slots in Back wall for every Divisória X (mirrored X because back rotates PI around Y)
@@ -1643,12 +1988,12 @@ export function generateParametricBoxPanels(
     ];
     if (hasClosedTop) {
       if (hasTSlotScrewHole(W - 2 * t)) {
-        lidPaths.push(makeCircleHolePath('lid-m3-back', W / 2, t / 2, m3HoleR));
-        lidPaths.push(makeCircleHolePath('lid-m3-front', W / 2, D - t / 2, m3HoleR));
+        lidPaths.push(makeCircleHolePath('lid-m3-back', W / 2, t / 2, m3HoleR, 't-slot-bolt'));
+        lidPaths.push(makeCircleHolePath('lid-m3-front', W / 2, D - t / 2, m3HoleR, 't-slot-bolt'));
       }
       if (hasTSlotScrewHole(D - 2 * t)) {
-        lidPaths.push(makeCircleHolePath('lid-m3-left', t / 2, D / 2, m3HoleR));
-        lidPaths.push(makeCircleHolePath('lid-m3-right', W - t / 2, D / 2, m3HoleR));
+        lidPaths.push(makeCircleHolePath('lid-m3-left', t / 2, D / 2, m3HoleR, 't-slot-bolt'));
+        lidPaths.push(makeCircleHolePath('lid-m3-right', W - t / 2, D / 2, m3HoleR, 't-slot-bolt'));
       }
     }
     if (hasSlidingLid) {

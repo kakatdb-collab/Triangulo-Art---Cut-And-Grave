@@ -38,6 +38,7 @@ import {
   SheetConfig,
   ThemeId,
   ValidationIssue,
+  VectorPath,
 } from '../types/cad';
 import { buildTextElementPaths } from '../engine/vectorFont';
 import { buildArtworkElementPaths } from '../engine/artworkEngine';
@@ -58,6 +59,16 @@ import {
   SNAP_KIND_LABELS,
   SnapTarget,
 } from '../engine/measureEngine';
+import {
+  deletePanelNode,
+  findNearestEdgeProjection,
+  findNearestNode,
+  insertPanelNode,
+  movePanelNode,
+  samplePointAtPathFraction,
+  smoothCornerNode,
+  toggleManualHoldingTab,
+} from '../engine/nodeEditorEngine';
 
 export interface Canvas2DHandle {
   fitToContent: () => void;
@@ -121,6 +132,7 @@ interface Canvas2DViewportProps {
   clipboardCount?: number;
   clipboardMode?: 'copy' | 'cut' | null;
   onPasteClipboard?: () => void;
+  onUpdatePanelPaths?: (panelId: string, nextPaths: VectorPath[]) => void;
 }
 
 type DragAction =
@@ -165,6 +177,7 @@ type DragAction =
       origW: number;
       origH: number;
     }
+  | { kind: 'drag-node'; panelId: string; pathId: string; pointIdx: number }
   | { kind: 'lasso'; points: Point2D[] }
   | { kind: 'draw-box'; shape: 'rect' | 'ellipse'; startMm: Point2D; endMm: Point2D }
   | { kind: 'draw-pencil'; points: Point2D[] }
@@ -221,6 +234,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       clipboardCount = 0,
       clipboardMode = null,
       onPasteClipboard,
+      onUpdatePanelPaths,
     },
     ref
   ) {
@@ -230,6 +244,11 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
     const [snapshotTick, setSnapshotTick] = useState(0);
 
     const [toolMode, setToolModeState] = useState<DrawToolMode>('edit');
+    const [selectedNode, setSelectedNode] = useState<{
+      panelId: string;
+      pathId: string;
+      pointIdx: number;
+    } | null>(null);
     const setToolMode = (next: DrawToolMode) => {
       setToolModeState(next);
       onToolModeChange?.(next);
@@ -323,6 +342,21 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
             setToolMode('edit');
             dragRef.current = { kind: 'none' };
           }
+        } else if (
+          (ev.key === 'Delete' || ev.key === 'Backspace') &&
+          !isEditable(ev.target) &&
+          toolMode === 'node-edit' &&
+          selectedNode &&
+          onUpdatePanelPaths
+        ) {
+          const panel = panels.find((p) => p.id === selectedNode.panelId);
+          if (panel) {
+            ev.preventDefault();
+            onBeginTransform?.();
+            const nextPanel = deletePanelNode(panel, selectedNode.pathId, selectedNode.pointIdx);
+            onUpdatePanelPaths(panel.id, nextPanel.paths);
+            setSelectedNode(null);
+          }
         } else if (ev.key === 'Enter' && toolMode === 'pen' && draftPoints.length >= 2) {
           ev.preventDefault();
           finishPenPath(false);
@@ -345,7 +379,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
         window.removeEventListener('blur', onBlur);
       };
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [toolMode, draftPoints, drawRole, activeSheetIndex, measureDraft, manualResizeTarget]);
+    }, [toolMode, draftPoints, drawRole, activeSheetIndex, measureDraft, manualResizeTarget, selectedNode, panels, onUpdatePanelPaths]);
 
     useEffect(() => {
       const dataUrl = cameraOverlay?.snapshotDataUrl;
@@ -1535,6 +1569,87 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           ctx.restore();
         }
 
+        // 5a. Manual Holding Tabs (always subtle amber ticks; larger badges in tabs-edit mode) & Node-Edit Handles
+        for (const panel of panels) {
+          if (panel.hidden) continue;
+          for (const path of panel.paths) {
+            if (path.ignored || !path.closed || path.role !== 'cut') continue;
+            const fracs = path.manualTabFractions;
+            if (!fracs || fracs.length === 0) continue;
+            for (const f of fracs) {
+              const sampled = samplePointAtPathFraction(path.points, f);
+              const sx = toScreenX(panel.nestedX + sampled.pt.x);
+              const sy = toScreenY(panel.nestedY + sampled.pt.y);
+              ctx.save();
+              ctx.fillStyle = toolMode === 'tabs-edit' ? '#f59e0b' : 'rgba(245, 158, 11, 0.85)';
+              ctx.strokeStyle = '#451a03';
+              ctx.lineWidth = 1.2;
+              const r = toolMode === 'tabs-edit' ? 7 : 3.5;
+              ctx.beginPath();
+              ctx.arc(sx, sy, r, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+              if (toolMode === 'tabs-edit') {
+                ctx.fillStyle = '#0f172a';
+                ctx.font = 'bold 8px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText('T', sx, sy + 0.5);
+              }
+              ctx.restore();
+            }
+          }
+        }
+
+        if (toolMode === 'node-edit') {
+          const targetPanel =
+            panels.find((p) => !p.hidden && p.id === selectedPanelId) ??
+            panels.find((p) => !p.hidden);
+          if (targetPanel) {
+            const minEdgeMm = 10 / Math.max(0.35, view.scale);
+            for (const path of targetPanel.paths) {
+              if (path.ignored || path.source === 'pattern' || path.points.length < 2) continue;
+              const pts = path.points;
+              // Midpoint '+' dots for node insertion
+              for (let i = 0; i < pts.length - 1; i++) {
+                const a = pts[i];
+                const b = pts[i + 1];
+                if (Math.hypot(b.x - a.x, b.y - a.y) >= minEdgeMm) {
+                  const mx = toScreenX(targetPanel.nestedX + (a.x + b.x) * 0.5);
+                  const my = toScreenY(targetPanel.nestedY + (a.y + b.y) * 0.5);
+                  ctx.save();
+                  ctx.fillStyle = '#10b981';
+                  ctx.strokeStyle = '#064e3b';
+                  ctx.lineWidth = 1;
+                  ctx.beginPath();
+                  ctx.arc(mx, my, 3, 0, Math.PI * 2);
+                  ctx.fill();
+                  ctx.stroke();
+                  ctx.restore();
+                }
+              }
+              // Draggable vertex handles
+              const loopEnd = path.closed && pts.length > 2 ? pts.length - 1 : pts.length;
+              for (let i = 0; i < loopEnd; i++) {
+                const sx = toScreenX(targetPanel.nestedX + pts[i].x);
+                const sy = toScreenY(targetPanel.nestedY + pts[i].y);
+                const isSel =
+                  selectedNode?.panelId === targetPanel.id &&
+                  selectedNode?.pathId === path.id &&
+                  selectedNode?.pointIdx === i;
+                ctx.save();
+                ctx.fillStyle = isSel ? '#f59e0b' : '#f8fafc';
+                ctx.strokeStyle = isSel ? '#78350f' : '#0284c7';
+                ctx.lineWidth = 1.5;
+                const s = isSel ? 8 : 6;
+                ctx.fillRect(sx - s * 0.5, sy - s * 0.5, s, s);
+                ctx.strokeRect(sx - s * 0.5, sy - s * 0.5, s, s);
+                ctx.restore();
+              }
+            }
+          }
+        }
+
         // 5b. Real-Time Cutting Trail & Active Line Highlight (shows EXACT line currently being cut!)
         if (
           (machineState.jobRunning || machineState.jobPaused) &&
@@ -1713,6 +1828,7 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       cameraUrlImageElement,
       snapshotTick,
       gcodeProgram,
+      selectedNode,
     ]);
 
     const screenToMm = (clientX: number, clientY: number): Point2D | null => {
@@ -1766,6 +1882,84 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
           ox: view.offsetX,
           oy: view.offsetY,
         };
+        return;
+      }
+
+      // Manual Holding Tabs Edit Tool (click closed cut contour to toggle bridge)
+      if (toolMode === 'tabs-edit' && mm && onUpdatePanelPaths) {
+        const tolMm = 12 / Math.max(0.4, view.scale);
+        const hit = findNearestEdgeProjection(panels, mm, tolMm, { onlyClosedCuts: true });
+        if (hit) {
+          const panel = panels.find((p) => p.id === hit.panelId);
+          if (panel) {
+            onBeginTransform?.();
+            const res = toggleManualHoldingTab(panel, hit.pathId, hit.fractionOnPath);
+            onUpdatePanelPaths(panel.id, res.panel.paths);
+          }
+        }
+        return;
+      }
+
+      // Interactive Node Editor (drag vertex, click edge to insert, double-click smooth, right-click delete)
+      if (toolMode === 'node-edit' && mm && onUpdatePanelPaths) {
+        const targetPanel =
+          panels.find((p) => !p.hidden && p.id === selectedPanelId) ??
+          panels.find(
+            (p) =>
+              !p.hidden &&
+              mm.x >= p.nestedX - 8 &&
+              mm.x <= p.nestedX + p.widthMm + 8 &&
+              mm.y >= p.nestedY - 8 &&
+              mm.y <= p.nestedY + p.heightMm + 8
+          ) ??
+          panels.find((p) => !p.hidden);
+        if (targetPanel) {
+          const nodeTol = 10 / Math.max(0.4, view.scale);
+          const nodeHit = findNearestNode([targetPanel], mm, nodeTol);
+          if (nodeHit) {
+            if (e.button === 2) {
+              onBeginTransform?.();
+              const nextPanel = deletePanelNode(targetPanel, nodeHit.pathId, nodeHit.pointIndex);
+              onUpdatePanelPaths(targetPanel.id, nextPanel.paths);
+              setSelectedNode(null);
+              return;
+            }
+            if (e.detail >= 2) {
+              onBeginTransform?.();
+              const nextPanel = smoothCornerNode(targetPanel, nodeHit.pathId, nodeHit.pointIndex, 2.5);
+              onUpdatePanelPaths(targetPanel.id, nextPanel.paths);
+              return;
+            }
+            onBeginTransform?.();
+            setSelectedNode({
+              panelId: targetPanel.id,
+              pathId: nodeHit.pathId,
+              pointIdx: nodeHit.pointIndex,
+            });
+            dragRef.current = {
+              kind: 'drag-node',
+              panelId: targetPanel.id,
+              pathId: nodeHit.pathId,
+              pointIdx: nodeHit.pointIndex,
+            };
+            return;
+          }
+          const edgeHit = findNearestEdgeProjection([targetPanel], mm, 8 / Math.max(0.4, view.scale));
+          if (edgeHit) {
+            onBeginTransform?.();
+            const nextPanel = insertPanelNode(
+              targetPanel,
+              edgeHit.pathId,
+              edgeHit.segIndex,
+              {
+                x: edgeHit.sheetPt.x - targetPanel.nestedX,
+                y: edgeHit.sheetPt.y - targetPanel.nestedY,
+              }
+            );
+            onUpdatePanelPaths(targetPanel.id, nextPanel.paths);
+            return;
+          }
+        }
         return;
       }
 
@@ -2205,6 +2399,20 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
       }
 
       if (!mm) return;
+
+      if (act.kind === 'drag-node') {
+        if (onUpdatePanelPaths) {
+          const panel = panels.find((p) => p.id === act.panelId);
+          if (panel) {
+            const nextPanel = movePanelNode(panel, act.pathId, act.pointIdx, {
+              x: mm.x - panel.nestedX,
+              y: mm.y - panel.nestedY,
+            });
+            onUpdatePanelPaths(panel.id, nextPanel.paths);
+          }
+        }
+        return;
+      }
 
       if (act.kind === 'draw-box') {
         let endPt = mm;
@@ -2966,6 +3174,24 @@ export const Canvas2DViewport = forwardRef<Canvas2DHandle, Canvas2DViewportProps
               <span className="text-slate-300 tabular-nums">
                 F{machineState.liveFeedMmMin} · S{machineState.liveSpindleS}
               </span>
+            </div>
+          )}
+
+          {/* Node-Edit / Manual Tabs floating hint */}
+          {(toolMode === 'node-edit' || toolMode === 'tabs-edit') && (
+            <div className="absolute top-12 left-3 z-20 flex items-center gap-2 rounded-lg border border-amber-500/40 bg-slate-950/90 px-3 py-1.5 text-[11px] text-amber-100 shadow-lg backdrop-blur">
+              <span>
+                {toolMode === 'node-edit'
+                  ? 'Modo Nós: arraste vértices · clique na aresta p/ inserir · duplo clique suaviza · Del/botão direito remove'
+                  : 'Modo Pontes: clique no contorno de corte p/ adicionar ou remover pontes de retenção'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setToolMode('edit')}
+                className="rounded bg-amber-500 px-2 py-0.5 text-[10px] font-bold text-slate-950 hover:bg-amber-400"
+              >
+                Concluir
+              </button>
             </div>
           )}
 

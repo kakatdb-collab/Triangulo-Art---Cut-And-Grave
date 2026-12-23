@@ -16,13 +16,19 @@ import {
   createTextVectorPaths,
   getClearanceOffset,
 } from './boxGenerator';
+import {
+  buildExtendedModelName,
+  EXTENDED_MODELS_CATALOG,
+  generateExtendedModelPanels,
+  isExtendedModelId,
+} from './extendedModelsCatalog';
 import { DEFAULT_SHEET_CONFIG, packPanelsIntoSheets } from './sheetEngine';
 
 export interface ParametricModelMeta {
   id: ParametricModelId;
   title: string;
   shortTitle: string;
-  category: 'Suportes' | 'Organizadores' | 'Decoração & Brindes';
+  category: 'Caixas' | 'Suportes' | 'Organizadores' | 'Decoração & Brindes';
   description: string;
   partsBadge: string;
   defaultSpec: ParametricModelSpec;
@@ -242,6 +248,121 @@ export const PARAMETRIC_MODELS_CATALOG: ParametricModelMeta[] = [
       partSpacingMm: 5,
     },
   },
+  {
+    id: 'laptop-stand',
+    title: 'Suporte Ergonômico de Notebook',
+    shortTitle: 'Suporte Notebook',
+    category: 'Suportes',
+    description:
+      'Suporte inclinado para notebook/tablet com laterais ventiladas, batente frontal arredondado e travessas estruturais encaixadas.',
+    partsBadge: '4 peças',
+    defaultSpec: {
+      modelId: 'laptop-stand',
+      name: 'Suporte Notebook · WORKSTATION',
+      widthMm: 235,
+      depthMm: 230,
+      heightMm: 130,
+      frontHeightMm: 46,
+      tiltAngleDeg: 22,
+      compartments: 1,
+      hookCount: 4,
+      socketDiameterMm: 36,
+      lampPattern: 'diamonds',
+      coffeePodKind: 'nespresso',
+      cableSlot: false,
+      engraveText: 'WORKSTATION',
+      fitMode: 'glue',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
+  {
+    id: 'coaster-set',
+    title: 'Kit Porta-Copos & Suporte',
+    shortTitle: 'Kit Porta-Copos',
+    category: 'Decoração & Brindes',
+    description:
+      'Suporte de mesa encaixado acompanhado de 4 ou 6 porta-copos hexagonais, redondos ou quadrados com gravação decorativa.',
+    partsBadge: '8–10 peças',
+    defaultSpec: {
+      modelId: 'coaster-set',
+      name: 'Kit Porta-Copos (6 pçs)',
+      widthMm: 94,
+      depthMm: 94,
+      heightMm: 58,
+      frontHeightMm: 40,
+      tiltAngleDeg: 65,
+      compartments: 6,
+      hookCount: 4,
+      socketDiameterMm: 36,
+      lampPattern: 'diamonds',
+      coffeePodKind: 'nespresso',
+      coasterShape: 'hexagon',
+      cableSlot: false,
+      engraveText: 'BEM-VINDO',
+      fitMode: 'glue',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
+  {
+    id: 'photo-frame',
+    title: 'Porta-Retrato com Cavalete',
+    shortTitle: 'Porta-Retrato',
+    category: 'Decoração & Brindes',
+    description:
+      'Moldura de mesa para fotos 10×15, 13×18 ou 15×21 cm com abertura superior, legenda gravada, base firme e apoios traseiros.',
+    partsBadge: '5 peças',
+    defaultSpec: {
+      modelId: 'photo-frame',
+      name: 'Porta-Retrato · NOSSAS MEMORIAS',
+      widthMm: 146,
+      depthMm: 78,
+      heightMm: 196,
+      frontHeightMm: 22,
+      tiltAngleDeg: 75,
+      compartments: 1,
+      hookCount: 4,
+      socketDiameterMm: 36,
+      lampPattern: 'diamonds',
+      coffeePodKind: 'nespresso',
+      frameOrientation: 'portrait',
+      cableSlot: false,
+      engraveText: 'NOSSAS MEMORIAS',
+      fitMode: 'glue',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
+  {
+    id: 'drawer-organizer',
+    title: 'Caixa Organizadora com Gaveta',
+    shortTitle: 'Caixa c/ Gaveta',
+    category: 'Organizadores',
+    description:
+      'Gabinete compacto com gaveta deslizante interna animada no 3D, puxador ergonômico em meia-lua e frente gravável.',
+    partsBadge: '10 peças',
+    defaultSpec: {
+      modelId: 'drawer-organizer',
+      name: 'Caixa c/ Gaveta · ORGANIZADOR',
+      widthMm: 165,
+      depthMm: 145,
+      heightMm: 92,
+      frontHeightMm: 62,
+      tiltAngleDeg: 65,
+      compartments: 1,
+      hookCount: 4,
+      socketDiameterMm: 36,
+      lampPattern: 'diamonds',
+      coffeePodKind: 'nespresso',
+      cableSlot: false,
+      engraveText: 'ORGANIZADOR',
+      fitMode: 'glue',
+      kerfCompensation: true,
+      partSpacingMm: 5,
+    },
+  },
+  ...EXTENDED_MODELS_CATALOG,
 ];
 
 export function getDefaultModelSpec(modelId: ParametricModelId): ParametricModelSpec {
@@ -250,6 +371,9 @@ export function getDefaultModelSpec(modelId: ParametricModelId): ParametricModel
 }
 
 export function buildParametricModelName(spec: ParametricModelSpec): string {
+  if (isExtendedModelId(spec.modelId)) {
+    return buildExtendedModelName(spec);
+  }
   const cleanText = spec.engraveText.trim();
   switch (spec.modelId) {
     case 'phone-stand':
@@ -275,6 +399,22 @@ export function buildParametricModelName(spec: ParametricModelSpec): string {
       return cleanText
         ? `Porta-Garrafa · ${cleanText}`
         : `Porta-Garrafa ${Math.round(spec.widthMm)}×${Math.round(spec.heightMm)}mm`;
+    case 'laptop-stand':
+      return cleanText
+        ? `Suporte Notebook · ${cleanText}`
+        : `Suporte Notebook ${Math.round(spec.widthMm)}×${Math.round(spec.depthMm)}mm`;
+    case 'coaster-set': {
+      const cnt = spec.compartments >= 6 ? 6 : 4;
+      return `Kit Porta-Copos (${cnt} pçs)`;
+    }
+    case 'photo-frame':
+      return cleanText
+        ? `Porta-Retrato · ${cleanText}`
+        : `Porta-Retrato ${Math.round(spec.widthMm)}×${Math.round(spec.heightMm)}mm`;
+    case 'drawer-organizer':
+      return cleanText
+        ? `Caixa c/ Gaveta · ${cleanText}`
+        : `Caixa c/ Gaveta ${Math.round(spec.widthMm)}×${Math.round(spec.depthMm)}mm`;
   }
 }
 
@@ -589,17 +729,24 @@ function buildPhoneStandPanels(
   const W = Math.max(70, Math.min(220, spec.widthMm));
   const D = Math.max(75, Math.min(165, spec.depthMm));
   const H = Math.max(105, Math.min(240, spec.heightMm));
-  const tabW = r3(Math.max(18, Math.min(30, D * 0.28)));
+  const minBridge = Math.max(2.6, t * 0.55);
+  const rearMargin = Math.max(10, t * 2.0);
+  const frontMargin = Math.max(8, t * 1.4);
+  const rearSlotY = r3(D - rearMargin - slotT);
+  const maxSideTabW = Math.max(14, rearSlotY - frontMargin - minBridge - clearance);
+  const tabW = r3(Math.max(14, Math.min(30, D * 0.28, maxSideTabW)));
   const slotTabW = r3(tabW + clearance);
   const halfK = kerfAdj / 2;
 
   const sideOffsetX = r3(Math.max(16, Math.min(W * 0.24, 34)));
   const leftSlotX = sideOffsetX;
   const rightSlotX = W - sideOffsetX - slotT;
-  const baseSideSlotY = r3((D - slotTabW) / 2);
-  const rearSlotY = r3(D - Math.max(12, t * 3.5) - slotT);
+  const baseSideSlotY = r3(
+    Math.max(frontMargin, Math.min((D - slotTabW) / 2, rearSlotY - minBridge - slotTabW))
+  );
   const rearTabX0 = r3((W - tabW) / 2);
   const rearSlotX0 = r3((W - slotTabW) / 2);
+  const sideLegZOffset = r3(baseSideSlotY + slotTabW / 2 - D / 2);
 
   // 1. Base Plana (W × D) with 2 side cradle slots + 1 rear brace slot (positive light clearance!)
   const basePaths: VectorPath[] = [
@@ -678,7 +825,7 @@ function buildPhoneStandPanels(
         },
       ],
       transform3D: {
-        position: [x3D, (baseY + t) / 2, 0],
+        position: [x3D, (baseY + t) / 2, sideLegZOffset],
         rotation: [0, Math.PI / 2, 0],
         explodeVector: [isLeft ? -28 : 28, 12, 0],
       },
@@ -2630,6 +2777,1118 @@ function buildWineBottleCarrierPanels(
   ];
 }
 
+// ─── MODEL 8: Suporte Ergonômico de Notebook ─────────────────────────────────
+
+function buildLaptopStandPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT, clearance } = getJointCalibration(material, spec);
+  const W = Math.max(160, Math.min(320, spec.widthMm));
+  const D = Math.max(160, Math.min(280, spec.depthMm));
+  const H = Math.max(85, Math.min(195, spec.heightMm));
+  const tiltDeg = Math.max(14, Math.min(32, spec.tiltAngleDeg || 22));
+  const riseFromTilt = Math.round(D * Math.tan((tiltDeg * Math.PI) / 180));
+  const frontH = Math.max(36, Math.min(68, Math.round(H * 0.36)));
+  const backH = Math.max(frontH + 34, Math.min(195, Math.max(H, frontH + riseFromTilt * 0.65)));
+  const lipH = 14;
+  const lipD = 12;
+  const spineTopY = (x: number) => {
+    const u = Math.max(0, Math.min(1, (x - lipD) / Math.max(1, D - lipD - 10)));
+    return (backH - frontH) * (1 - u);
+  };
+
+  const frontTabH = r3(Math.max(16, Math.min(24, frontH * 0.50)));
+  const backTabH = r3(Math.max(24, Math.min(44, backH * 0.38)));
+  const slotFrontTabH = r3(frontTabH + clearance);
+  const slotBackTabH = r3(backTabH + clearance);
+
+  const frontSlotX = r3(Math.max(18, D * 0.14));
+  const backSlotX = r3(D - Math.max(20, D * 0.14) - slotT);
+  const safeBottom = Math.max(8, t * 1.4);
+  const frontSlotY = r3(
+    Math.max(spineTopY(frontSlotX + slotT) + 7, backH - safeBottom - slotFrontTabH)
+  );
+  const backSlotY = r3(Math.max(10, backH - safeBottom - slotBackTabH));
+
+  const buildSideOutline = (): Point2D[] =>
+    ensureClosedRing(
+      [
+        { x: 0, y: backH - frontH - lipH },
+        { x: lipD * 0.72, y: backH - frontH - lipH },
+        { x: lipD, y: backH - frontH - 6 },
+        { x: lipD, y: backH - frontH },
+        { x: D - 10, y: 0 },
+        { x: D, y: 0 },
+        { x: D, y: backH },
+        { x: 0, y: backH },
+      ],
+      0.25
+    );
+
+  // Safe triangular/trapezoid ventilation cutout between front & rear crossbar slots
+  const ventLeftX = r3(frontSlotX + slotT + Math.max(14, t * 2.4));
+  const ventRightX = r3(backSlotX - Math.max(14, t * 2.4));
+  const ventBottomY = r3(backH - Math.max(14, t * 2.5));
+  const ventTopLeftY = r3(spineTopY(ventLeftX) + Math.max(16, t * 2.8));
+  const ventTopRightY = r3(spineTopY(ventRightX) + Math.max(16, t * 2.8));
+  const hasVent =
+    ventRightX - ventLeftX >= 36 &&
+    ventBottomY - ventTopLeftY >= 14 &&
+    ventBottomY - ventTopRightY >= 24;
+
+  const makeSideLeg = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const x3D = isLeft ? -(W / 2 - t / 2) : W / 2 - t / 2;
+    const paths: VectorPath[] = [
+      {
+        id: `laptop-leg-${side}-outer`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: false,
+        points: buildSideOutline(),
+      },
+      makeRectPath(`laptop-leg-${side}-slot-f`, frontSlotX, frontSlotY, slotT, slotFrontTabH, true),
+      makeRectPath(`laptop-leg-${side}-slot-b`, backSlotX, backSlotY, slotT, slotBackTabH, true),
+    ];
+    if (hasVent) {
+      paths.push({
+        id: `laptop-leg-${side}-vent`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: true,
+        source: 'pattern',
+        points: ensureClosedRing(
+          [
+            { x: ventLeftX, y: ventBottomY },
+            { x: ventRightX, y: ventBottomY },
+            { x: ventRightX, y: ventTopRightY },
+            { x: ventLeftX, y: ventTopLeftY },
+          ],
+          0.25
+        ),
+      });
+    }
+    return normalizePanelGeometry({
+      id: `laptop-leg-${side}`,
+      label: isLeft ? 'Lateral Esq. Notebook' : 'Lateral Dir. Notebook',
+      widthMm: D,
+      heightMm: backH + lipH,
+      nestedX: 0,
+      nestedY: 0,
+      paths,
+      transform3D: {
+        position: [x3D, (backH + lipH) / 2, 0],
+        rotation: [0, Math.PI / 2, 0],
+        explodeVector: [isLeft ? -38 : 38, 0, 0],
+      },
+    });
+  };
+
+  // Crossbar core span fits cleanly between left & right side legs
+  const barCoreW = W - 2 * t;
+  const frontBarH = r3(Math.max(frontTabH + 12, Math.round(frontH * 0.72)));
+  const frontBarTabY0 = r3((frontBarH - frontTabH) / 2);
+  const frontBarPaths: VectorPath[] = [
+    {
+      id: 'laptop-bar-front-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(0, 0, barCoreW, frontBarH, t, kerfAdj, {
+        left: [{ start: frontBarTabY0, end: frontBarTabY0 + frontTabH }],
+        right: [{ start: frontBarTabY0, end: frontBarTabY0 + frontTabH }],
+      }),
+    },
+  ];
+  addCenteredEngraveText(
+    frontBarPaths,
+    spec.engraveText,
+    barCoreW / 2,
+    frontBarH / 2,
+    barCoreW - 30,
+    Math.min(13, frontBarH * 0.42),
+    'laptop-txt'
+  );
+
+  const backBarH = r3(Math.max(backTabH + 16, Math.round(backH * 0.62)));
+  const backBarTabY0 = r3((backBarH - backTabH) / 2);
+  const backBarPaths: VectorPath[] = [
+    {
+      id: 'laptop-bar-back-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(0, 0, barCoreW, backBarH, t, kerfAdj, {
+        left: [{ start: backBarTabY0, end: backBarTabY0 + backTabH }],
+        right: [{ start: backBarTabY0, end: backBarTabY0 + backTabH }],
+      }),
+    },
+  ];
+
+  const frontBarZ = D / 2 - frontSlotX - slotT / 2;
+  const backBarZ = D / 2 - backSlotX - slotT / 2;
+
+  return [
+    makeSideLeg('left'),
+    makeSideLeg('right'),
+    normalizePanelGeometry({
+      id: 'laptop-bar-front',
+      label: 'Travessa Frontal',
+      widthMm: W,
+      heightMm: frontBarH,
+      nestedX: 0,
+      nestedY: 0,
+      paths: frontBarPaths,
+      transform3D: {
+        position: [0, backH - (frontSlotY + slotFrontTabH / 2), frontBarZ],
+        rotation: [0, 0, 0],
+        explodeVector: [0, 14, 34],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'laptop-bar-back',
+      label: 'Travessa Traseira',
+      widthMm: W,
+      heightMm: backBarH,
+      nestedX: 0,
+      nestedY: 0,
+      paths: backBarPaths,
+      transform3D: {
+        position: [0, backH - (backSlotY + slotBackTabH / 2), backBarZ],
+        rotation: [0, 0, 0],
+        explodeVector: [0, 22, -34],
+      },
+    }),
+  ];
+}
+
+// ─── MODEL 9: Kit Porta-Copos & Suporte ───────────────────────────────────────
+
+function buildCoasterMotifEngrave(
+  paths: VectorPath[],
+  cx: number,
+  cy: number,
+  radius: number,
+  style: LampPatternStyle,
+  prefix: string
+): void {
+  const mk = (id: string, pts: Point2D[], closed = true) => {
+    paths.push({
+      id,
+      layerId: 'layer-engrave',
+      role: 'engrave',
+      closed,
+      isHole: false,
+      source: 'pattern',
+      points: closed ? ensureClosedRing(pts, 0.25) : pts.map((p) => ({ x: r3(p.x), y: r3(p.y) })),
+    });
+  };
+  if (style === 'snowflakes') {
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      const x1 = cx + Math.cos(a) * radius;
+      const y1 = cy + Math.sin(a) * radius;
+      mk(`${prefix}-sf-${i}`, [{ x: cx, y: cy }, { x: x1, y: y1 }], false);
+      const bx = cx + Math.cos(a) * radius * 0.62;
+      const by = cy + Math.sin(a) * radius * 0.62;
+      const bLen = radius * 0.28;
+      mk(
+        `${prefix}-sfb-${i}`,
+        [
+          { x: bx + Math.cos(a + 0.75) * bLen, y: by + Math.sin(a + 0.75) * bLen },
+          { x: bx, y: by },
+          { x: bx + Math.cos(a - 0.75) * bLen, y: by + Math.sin(a - 0.75) * bLen },
+        ],
+        false
+      );
+    }
+  } else if (style === 'stars') {
+    const pts: Point2D[] = [];
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + (i / 10) * Math.PI * 2;
+      const rr = i % 2 === 0 ? radius : radius * 0.44;
+      pts.push({ x: cx + Math.cos(a) * rr, y: cy + Math.sin(a) * rr });
+    }
+    mk(`${prefix}-star`, pts, true);
+  } else if (style === 'arches') {
+    for (let k = 0; k < 3; k++) {
+      const rr = radius * (0.45 + k * 0.25);
+      const pts: Point2D[] = [];
+      for (let i = 0; i <= 12; i++) {
+        const a = Math.PI + (i / 12) * Math.PI;
+        pts.push({ x: cx + Math.cos(a) * rr, y: cy + radius * 0.28 + Math.sin(a) * rr });
+      }
+      mk(`${prefix}-arch-${k}`, pts, false);
+    }
+  } else if (style === 'slats') {
+    for (let k = -2; k <= 2; k++) {
+      const y = cy + k * (radius * 0.32);
+      const half = Math.sqrt(Math.max(4, radius * radius - (y - cy) * (y - cy)));
+      mk(`${prefix}-slat-${k + 2}`, [{ x: cx - half, y }, { x: cx + half, y }], false);
+    }
+  } else {
+    // diamonds
+    mk(
+      `${prefix}-d1`,
+      [
+        { x: cx, y: cy - radius },
+        { x: cx + radius * 0.72, y: cy },
+        { x: cx, y: cy + radius },
+        { x: cx - radius * 0.72, y: cy },
+      ],
+      true
+    );
+    mk(
+      `${prefix}-d2`,
+      [
+        { x: cx, y: cy - radius * 0.5 },
+        { x: cx + radius * 0.36, y: cy },
+        { x: cx, y: cy + radius * 0.5 },
+        { x: cx - radius * 0.36, y: cy },
+      ],
+      true
+    );
+  }
+}
+
+function buildCoasterSetPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT, clearance, slotSpan } = getJointCalibration(material, spec);
+  const coasterSize = Math.max(78, Math.min(125, Math.round(Math.min(spec.widthMm, spec.depthMm))));
+  const count = spec.compartments >= 6 ? 6 : 4;
+  const shape = spec.coasterShape ?? 'hexagon';
+  const holderH = Math.max(38, Math.min(92, Math.round(spec.heightMm || 58)));
+
+  const inset = Math.max(6, t * 1.15);
+  const innerW = coasterSize + 4;
+  const innerD = coasterSize + 4;
+  const baseW = r3(innerW + 2 * t + 2 * inset);
+  const baseD = r3(innerD + t + inset + 6);
+
+  const backTabSpan = computeEvenTabs(inset + t + 6, baseW - inset - t - 6, 2, 22);
+  const sideYStart = r3(inset + slotT + Math.max(8, t * 1.6));
+  const sideYEnd = r3(baseD - Math.max(7, t * 1.3));
+  const sideBottomTabsLocal = computeEvenTabs(
+    sideYStart - (inset + t),
+    sideYEnd - (inset + t),
+    2,
+    20
+  );
+  const sideWallLen = r3(baseD - inset - t);
+  const cornerTabH = r3(Math.max(14, Math.min(26, holderH * 0.42)));
+  const cornerTabY0 = r3(Math.max(8, (holderH - cornerTabH) / 2));
+
+  // 1. Base Porta-Copos
+  const basePaths: VectorPath[] = [
+    {
+      id: 'coaster-base-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: makeRoundedRectPoints(0, 0, baseW, baseD, 6),
+    },
+  ];
+  backTabSpan.forEach((iv, i) => {
+    const sp = slotSpan(iv);
+    basePaths.push(makeRectPath(`coaster-base-slot-b-${i}`, sp.s, inset, sp.len, slotT, true));
+  });
+  sideBottomTabsLocal.forEach((iv, i) => {
+    const sp = slotSpan(iv);
+    const sy = r3(inset + t + sp.s);
+    basePaths.push(makeRectPath(`coaster-base-slot-l-${i}`, inset, sy, slotT, sp.len, true));
+    basePaths.push(
+      makeRectPath(`coaster-base-slot-r-${i}`, baseW - inset - slotT, sy, slotT, sp.len, true)
+    );
+  });
+
+  // 2. Parede Traseira Suporte
+  const backPaths: VectorPath[] = [
+    {
+      id: 'coaster-back-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(0, 0, baseW, holderH, t, kerfAdj, {
+        bottom: backTabSpan,
+      }),
+    },
+    makeRectPath(
+      'coaster-back-slot-l',
+      inset + (t - slotT) * 0.5,
+      cornerTabY0 - clearance * 0.5,
+      slotT,
+      r3(cornerTabH + clearance),
+      true
+    ),
+    makeRectPath(
+      'coaster-back-slot-r',
+      baseW - inset - t + (t - slotT) * 0.5,
+      cornerTabY0 - clearance * 0.5,
+      slotT,
+      r3(cornerTabH + clearance),
+      true
+    ),
+  ];
+  addCenteredEngraveText(
+    backPaths,
+    spec.engraveText,
+    baseW / 2,
+    holderH * 0.36,
+    innerW - 14,
+    Math.min(11, holderH * 0.24),
+    'coaster-txt'
+  );
+
+  // 3 & 4. Laterais do Suporte
+  const makeHolderSide = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const x3D = isLeft ? -(baseW / 2 - inset - t / 2) : baseW / 2 - inset - t / 2;
+    const outline = buildTabbedRectOutline(0, 0, sideWallLen, holderH, t, kerfAdj, {
+      left: [{ start: cornerTabY0, end: cornerTabY0 + cornerTabH }],
+      bottom: sideBottomTabsLocal,
+    });
+    return normalizePanelGeometry({
+      id: `coaster-side-${side}`,
+      label: isLeft ? 'Lateral Esq. Suporte' : 'Lateral Dir. Suporte',
+      widthMm: sideWallLen + t,
+      heightMm: holderH + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: [
+        {
+          id: `coaster-side-${side}-outer`,
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: true,
+          isHole: false,
+          points: outline,
+        },
+      ],
+      transform3D: {
+        position: [x3D, t + holderH / 2, t / 2],
+        rotation: [0, Math.PI / 2, 0],
+        explodeVector: [isLeft ? -30 : 30, 6, 0],
+      },
+    });
+  };
+
+  // 5..N. Porta-Copos
+  const makeCoaster = (idx: number): CadPanel => {
+    const r = coasterSize / 2;
+    const cx = r;
+    const cy = r;
+    let outer: Point2D[];
+    let innerBorder: Point2D[];
+    if (shape === 'circle') {
+      outer = ensureClosedRing(
+        Array.from({ length: 36 }, (_, i) => {
+          const a = (i / 36) * Math.PI * 2;
+          return { x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r };
+        }),
+        0.25
+      );
+      innerBorder = ensureClosedRing(
+        Array.from({ length: 36 }, (_, i) => {
+          const a = (i / 36) * Math.PI * 2;
+          return { x: cx + Math.cos(a) * (r - 5), y: cy + Math.sin(a) * (r - 5) };
+        }),
+        0.25
+      );
+    } else if (shape === 'rounded-square') {
+      outer = makeRoundedRectPoints(0, 0, coasterSize, coasterSize, 12, 6);
+      innerBorder = makeRoundedRectPoints(5, 5, coasterSize - 10, coasterSize - 10, 9, 6);
+    } else {
+      // hexagon
+      outer = ensureClosedRing(
+        Array.from({ length: 6 }, (_, i) => {
+          const a = (i / 6) * Math.PI * 2;
+          return { x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r };
+        }),
+        0.25
+      );
+      innerBorder = ensureClosedRing(
+        Array.from({ length: 6 }, (_, i) => {
+          const a = (i / 6) * Math.PI * 2;
+          return { x: cx + Math.cos(a) * (r - 5), y: cy + Math.sin(a) * (r - 5) };
+        }),
+        0.25
+      );
+    }
+
+    const cPaths: VectorPath[] = [
+      {
+        id: `coaster-item-${idx}-outer`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: false,
+        points: outer,
+      },
+      {
+        id: `coaster-item-${idx}-border`,
+        layerId: 'layer-engrave',
+        role: 'engrave',
+        closed: true,
+        isHole: false,
+        source: 'pattern',
+        points: innerBorder,
+      },
+    ];
+    buildCoasterMotifEngrave(cPaths, cx, cy, r * 0.56, spec.lampPattern, `coaster-${idx}`);
+
+    return normalizePanelGeometry({
+      id: `coaster-item-${idx + 1}`,
+      label: `Porta-Copo #${idx + 1}`,
+      widthMm: coasterSize,
+      heightMm: coasterSize,
+      nestedX: 0,
+      nestedY: 0,
+      paths: cPaths,
+      transform3D: {
+        position: [0, t + idx * t + t / 2, t / 2],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, 26 + idx * 14, 18],
+      },
+    });
+  };
+
+  const panels: CadPanel[] = [
+    normalizePanelGeometry({
+      id: 'coaster-base',
+      label: 'Base Porta-Copos',
+      widthMm: baseW,
+      heightMm: baseD,
+      nestedX: 0,
+      nestedY: 0,
+      paths: basePaths,
+      transform3D: {
+        position: [0, t / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, -24, 0],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'coaster-back',
+      label: 'Parede Traseira Suporte',
+      widthMm: baseW,
+      heightMm: holderH + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: backPaths,
+      transform3D: {
+        position: [0, t + holderH / 2, -(baseD / 2 - inset - t / 2)],
+        rotation: [0, Math.PI, 0],
+        explodeVector: [0, 8, -30],
+      },
+    }),
+    makeHolderSide('left'),
+    makeHolderSide('right'),
+  ];
+
+  for (let i = 0; i < count; i++) {
+    panels.push(makeCoaster(i));
+  }
+  return panels;
+}
+
+// ─── MODEL 10: Porta-Retrato com Cavalete ─────────────────────────────────────
+
+function buildPhotoFramePanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT, clearance, slotSpan } = getJointCalibration(material, spec);
+  const rawW = Math.max(100, Math.min(260, Math.round(spec.widthMm)));
+  const rawH = Math.max(110, Math.min(280, Math.round(spec.heightMm)));
+  const W = spec.frameOrientation === 'landscape' ? Math.max(rawW, rawH) : Math.min(rawW, rawH);
+  const H = spec.frameOrientation === 'landscape' ? Math.min(rawW, rawH) : Math.max(rawW, rawH);
+  const border = Math.max(16, Math.min(36, Math.round(spec.frontHeightMm || 22)));
+  const cleanText = spec.engraveText.trim();
+  const bottomBorder = cleanText ? Math.max(border + 8, 28) : border;
+  const winW = Math.max(50, W - 2 * border);
+  const winH = Math.max(50, H - border - bottomBorder);
+
+  const tabW = r3(Math.max(18, Math.min(34, W * 0.22)));
+  const baseRowGap = Math.max(5.0, t * 1.15);
+  const frontRowY = Math.max(8, t * 1.4);
+  const backRowY = r3(frontRowY + slotT + baseRowGap);
+  const easelSlotGap = Math.max(6, t * 1.2);
+  const easelBaseTabW = r3(Math.max(16, Math.min(28, (spec.depthMm || 78) * 0.34)));
+  const easelBackTabH = r3(Math.max(16, Math.min(28, H * 0.16)));
+  const baseD = r3(
+    Math.max(
+      spec.depthMm || 78,
+      backRowY + slotT + easelSlotGap + easelBaseTabW + clearance + Math.max(8, t * 1.5)
+    )
+  );
+  const baseW = r3(W + 16);
+  const frameInsetX = (baseW - W) / 2;
+
+  const frontTabs = computeEvenTabs(8, W - 8, 2, tabW);
+  const backTabs = frontTabs; // Identical widths guarantee 1:1 matching across front, back & base
+
+  const easelLeftX = r3(frameInsetX + Math.max(10, W * 0.16));
+  const easelRightX = r3(frameInsetX + W - Math.max(10, W * 0.16) - slotT);
+  const easelBaseY = r3(backRowY + slotT + easelSlotGap);
+  const easelBackSlotY = r3(H - Math.max(20, H * 0.18) - easelBackTabH - clearance);
+
+  // 1. Moldura Frontal
+  const frontPaths: VectorPath[] = [
+    {
+      id: 'photo-front-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(0, 0, W, H, t, kerfAdj, {
+        bottom: frontTabs,
+      }),
+    },
+    {
+      id: 'photo-front-window',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: true,
+      points: makeRoundedRectPoints(border, border, winW, winH, 3, 4),
+    },
+    {
+      id: 'photo-front-bezel',
+      layerId: 'layer-engrave',
+      role: 'engrave',
+      closed: true,
+      isHole: false,
+      points: makeRoundedRectPoints(border - 3.5, border - 3.5, winW + 7, winH + 7, 4, 4),
+    },
+  ];
+  addCenteredEngraveText(
+    frontPaths,
+    cleanText,
+    W / 2,
+    border + winH + bottomBorder * 0.52,
+    W - 24,
+    Math.min(10, bottomBorder * 0.38),
+    'photo-txt'
+  );
+
+  // 2. Fundo Protetor
+  const backPaths: VectorPath[] = [
+    {
+      id: 'photo-back-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(0, 0, W, H, t, kerfAdj, {
+        bottom: backTabs,
+      }),
+    },
+    makeRectPath(
+      'photo-back-easel-slot-l',
+      easelLeftX - frameInsetX + (t - slotT) * 0.5,
+      easelBackSlotY,
+      slotT,
+      r3(easelBackTabH + clearance),
+      true
+    ),
+    makeRectPath(
+      'photo-back-easel-slot-r',
+      easelRightX - frameInsetX + (t - slotT) * 0.5,
+      easelBackSlotY,
+      slotT,
+      r3(easelBackTabH + clearance),
+      true
+    ),
+    {
+      id: 'photo-back-guide',
+      layerId: 'layer-engrave',
+      role: 'engrave',
+      closed: true,
+      isHole: false,
+      points: makeRoundedRectPoints(border - 1, border - 1, winW + 2, winH + 2, 2, 4),
+    },
+  ];
+
+  // 3. Base de Apoio
+  const basePaths: VectorPath[] = [
+    {
+      id: 'photo-base-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: makeRoundedRectPoints(0, 0, baseW, baseD, 6),
+    },
+  ];
+  frontTabs.forEach((iv, i) => {
+    const sp = slotSpan(iv);
+    basePaths.push(
+      makeRectPath(`photo-base-fslot-${i}`, frameInsetX + sp.s, frontRowY, sp.len, slotT, true)
+    );
+  });
+  backTabs.forEach((iv, i) => {
+    const sp = slotSpan(iv);
+    basePaths.push(
+      makeRectPath(`photo-base-bslot-${i}`, frameInsetX + sp.s, backRowY, sp.len, slotT, true)
+    );
+  });
+  basePaths.push(
+    makeRectPath('photo-base-easel-l', easelLeftX, easelBaseY, slotT, r3(easelBaseTabW + clearance), true),
+    makeRectPath('photo-base-easel-r', easelRightX, easelBaseY, slotT, r3(easelBaseTabW + clearance), true)
+  );
+
+  // 4 & 5. Apoios Traseiros (mãos-francesas)
+  const easelDepth = r3(baseD - (backRowY + slotT) - 6);
+  const easelHeight = r3(Math.max(easelBackTabH + 24, H * 0.44));
+  const halfK = kerfAdj / 2;
+  const makeEasel = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const x3D = isLeft ? -(baseW / 2 - easelLeftX - t / 2) : baseW / 2 - (baseW - easelRightX) + t / 2;
+    const btStart = r3(easelSlotGap);
+    const btEnd = r3(btStart + easelBaseTabW);
+    const vtStart = r3(Math.max(10, easelHeight - (H - easelBackSlotY)));
+    const vtEnd = r3(vtStart + easelBackTabH);
+    const outline = ensureClosedRing(
+      [
+        { x: 0, y: 0 },
+        { x: 8, y: 0 },
+        { x: easelDepth, y: easelHeight - 8 },
+        { x: easelDepth, y: easelHeight },
+        // Bottom tab into Base
+        { x: btEnd + halfK, y: easelHeight },
+        { x: btEnd + halfK, y: easelHeight + t },
+        { x: btStart - halfK, y: easelHeight + t },
+        { x: btStart - halfK, y: easelHeight },
+        { x: 0, y: easelHeight },
+        // Front vertical tab into Back Panel
+        { x: 0, y: vtEnd + halfK },
+        { x: -t, y: vtEnd + halfK },
+        { x: -t, y: vtStart - halfK },
+        { x: 0, y: vtStart - halfK },
+      ],
+      0.25
+    );
+    return normalizePanelGeometry({
+      id: `photo-easel-${side}`,
+      label: isLeft ? 'Apoio Traseiro Esq.' : 'Apoio Traseiro Dir.',
+      widthMm: easelDepth + t,
+      heightMm: easelHeight + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: [
+        {
+          id: `photo-easel-${side}-outer`,
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: true,
+          isHole: false,
+          points: outline,
+        },
+      ],
+      transform3D: {
+        position: [x3D, t + easelHeight / 2, -(easelDepth / 2 - (baseD / 2 - backRowY - slotT))],
+        rotation: [0, Math.PI / 2, 0],
+        explodeVector: [isLeft ? -26 : 26, 0, -28],
+      },
+    });
+  };
+
+  const frontZ3D = r3(baseD / 2 - frontRowY - slotT / 2);
+  const backZ3D = r3(baseD / 2 - backRowY - slotT / 2);
+
+  return [
+    normalizePanelGeometry({
+      id: 'photo-base',
+      label: 'Base de Apoio',
+      widthMm: baseW,
+      heightMm: baseD,
+      nestedX: 0,
+      nestedY: 0,
+      paths: basePaths,
+      transform3D: {
+        position: [0, t / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, -24, 0],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'photo-front',
+      label: 'Moldura Frontal',
+      widthMm: W,
+      heightMm: H + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: frontPaths,
+      transform3D: {
+        position: [0, t + H / 2, frontZ3D],
+        rotation: [0, 0, 0],
+        explodeVector: [0, 8, 32],
+      },
+    }),
+    normalizePanelGeometry({
+      id: 'photo-back',
+      label: 'Fundo Protetor',
+      widthMm: W,
+      heightMm: H + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: backPaths,
+      transform3D: {
+        position: [0, t + H / 2, backZ3D],
+        rotation: [0, Math.PI, 0],
+        explodeVector: [0, 8, -14],
+      },
+    }),
+    makeEasel('left'),
+    makeEasel('right'),
+  ];
+}
+
+// ─── MODEL 11: Caixa Organizadora com Gaveta ──────────────────────────────────
+
+function buildDrawerOrganizerPanels(
+  spec: ParametricModelSpec,
+  material: MaterialPreset
+): CadPanel[] {
+  const { t, kerfAdj, slotT, slotSpan } = getJointCalibration(material, spec);
+  const W = Math.max(108, Math.min(280, Math.round(spec.widthMm)));
+  const D = Math.max(96, Math.min(240, Math.round(spec.depthMm)));
+  const H = Math.max(66, Math.min(180, Math.round(spec.heightMm)));
+
+  // Outer shell margins keep every mortise slot safely away from panel borders (even at 6mm MDF)
+  const shellPad = Math.max(6, t * 1.15);
+  const cavityW = W - 2 * shellPad - 2 * t;
+  const cavityD = D - shellPad - t;
+  const cavityH = H - 2 * t;
+
+  const shellBackTabs = computeEvenTabs(shellPad + t + 6, W - shellPad - t - 6, 2, 22);
+  const shellSideDepthTabs = computeEvenTabs(shellPad + t + 6, D - 8, 2, 22);
+  const shellVertTabs = computeEvenTabs(t + 6, H - t - 6, 2, 18);
+
+  // Outer Shell: Bottom & Top (W × D)
+  const makeShellHoriz = (which: 'bottom' | 'top'): CadPanel => {
+    const isTop = which === 'top';
+    const paths: VectorPath[] = [
+      {
+        id: `drawer-shell-${which}-outer`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: false,
+        points: makeRoundedRectPoints(0, 0, W, D, 4),
+      },
+    ];
+    shellBackTabs.forEach((iv, i) => {
+      const sp = slotSpan(iv);
+      paths.push(
+        makeRectPath(`drawer-shell-${which}-bslot-${i}`, sp.s, shellPad, sp.len, slotT, true)
+      );
+    });
+    shellSideDepthTabs.forEach((iv, i) => {
+      const sp = slotSpan(iv);
+      paths.push(
+        makeRectPath(`drawer-shell-${which}-lslot-${i}`, shellPad, sp.s, slotT, sp.len, true),
+        makeRectPath(
+          `drawer-shell-${which}-rslot-${i}`,
+          W - shellPad - slotT,
+          sp.s,
+          slotT,
+          sp.len,
+          true
+        )
+      );
+    });
+    return normalizePanelGeometry({
+      id: `drawer-shell-${which}`,
+      label: isTop ? 'Topo Externo (Gabinete)' : 'Base Externa (Gabinete)',
+      widthMm: W,
+      heightMm: D,
+      nestedX: 0,
+      nestedY: 0,
+      paths,
+      transform3D: {
+        position: [0, isTop ? H - t / 2 : t / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, isTop ? 36 : -30, 0],
+      },
+    });
+  };
+
+  // Outer Shell: Back (W × H)
+  const shellBackPaths: VectorPath[] = [
+    {
+      id: 'drawer-shell-back-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: buildTabbedRectOutline(0, 0, W, H, t, kerfAdj, {
+        top: shellBackTabs,
+        bottom: shellBackTabs,
+      }),
+    },
+  ];
+  shellVertTabs.forEach((iv, i) => {
+    const sp = slotSpan(iv);
+    shellBackPaths.push(
+      makeRectPath(`drawer-shell-back-lslot-${i}`, shellPad, sp.s, slotT, sp.len, true),
+      makeRectPath(
+        `drawer-shell-back-rslot-${i}`,
+        W - shellPad - slotT,
+        sp.s,
+        slotT,
+        sp.len,
+        true
+      )
+    );
+  });
+
+  // Outer Shell: Left & Right sides (cavityD × cavityH core with top, bottom & rear tabs)
+  const makeShellSide = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const x3D = isLeft ? -(W / 2 - shellPad - t / 2) : W / 2 - shellPad - t / 2;
+    const localDepthTabs = shellSideDepthTabs.map((iv) => ({
+      start: r3(iv.start - (shellPad + t)),
+      end: r3(iv.end - (shellPad + t)),
+    }));
+    const localVertTabs = shellVertTabs.map((iv) => ({
+      start: r3(iv.start - t),
+      end: r3(iv.end - t),
+    }));
+    return normalizePanelGeometry({
+      id: `drawer-shell-${side}`,
+      label: isLeft ? 'Lateral Esq. Gabinete' : 'Lateral Dir. Gabinete',
+      widthMm: cavityD + t,
+      heightMm: cavityH + 2 * t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: [
+        {
+          id: `drawer-shell-${side}-outer`,
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: true,
+          isHole: false,
+          points: buildTabbedRectOutline(0, 0, cavityD, cavityH, t, kerfAdj, {
+            top: localDepthTabs,
+            bottom: localDepthTabs,
+            left: localVertTabs,
+          }),
+        },
+      ],
+      transform3D: {
+        position: [x3D, H / 2, (shellPad + t) / 2],
+        rotation: [0, Math.PI / 2, 0],
+        explodeVector: [isLeft ? -34 : 34, 0, 0],
+      },
+    });
+  };
+
+  // Sliding Drawer Box (5 panels with real clearance & smooth 3D slide animation)
+  const slideGap = 1.6;
+  const topGap = 2.6;
+  const backGap = 2.2;
+  const dW = r3(Math.max(46, cavityW - slideGap * 2));
+  const dD = r3(Math.max(50, cavityD - backGap));
+  const dH = r3(Math.max(36, cavityH - topGap));
+  const dPad = Math.max(5.5, t * 1.1);
+  const dSlideVec: [number, number, number] = [0, 0, Math.round(dD * 0.62)];
+
+  const dFrontBackTabs = computeEvenTabs(dPad + t + 5, dW - dPad - t - 5, 2, 16);
+  const dSideTabs = computeEvenTabs(dPad + t + 5, dD - dPad - t - 5, 2, 16);
+  const dVertTabs = computeEvenTabs(8, dH - 8, 1, Math.min(20, Math.max(12, dH * 0.4)));
+  const dInnerLen = dD - 2 * dPad - 2 * t;
+
+  const dBottomPaths: VectorPath[] = [
+    {
+      id: 'drawer-box-bottom-outer',
+      layerId: 'layer-cut',
+      role: 'cut',
+      closed: true,
+      isHole: false,
+      points: makeRoundedRectPoints(0, 0, dW, dD, 3),
+    },
+  ];
+  dFrontBackTabs.forEach((iv, i) => {
+    const sp = slotSpan(iv);
+    dBottomPaths.push(
+      makeRectPath(`drawer-box-bslot-${i}`, sp.s, dPad, sp.len, slotT, true),
+      makeRectPath(`drawer-box-fslot-${i}`, sp.s, dD - dPad - slotT, sp.len, slotT, true)
+    );
+  });
+  dSideTabs.forEach((iv, i) => {
+    const sp = slotSpan(iv);
+    dBottomPaths.push(
+      makeRectPath(`drawer-box-lslot-${i}`, dPad, sp.s, slotT, sp.len, true),
+      makeRectPath(`drawer-box-rslot-${i}`, dW - dPad - slotT, sp.s, slotT, sp.len, true)
+    );
+  });
+
+  const makeDrawerEndWall = (which: 'front' | 'back'): CadPanel => {
+    const isFront = which === 'front';
+    const paths: VectorPath[] = [];
+    if (isFront) {
+      // Sleek half-moon pull notch centered on top edge of drawer front
+      const notchW = Math.min(34, dW * 0.34);
+      const notchH = Math.min(13, dH * 0.28);
+      const cx = dW / 2;
+      const basePts = buildTabbedRectOutline(0, 0, dW, dH, t, kerfAdj, {
+        bottom: dFrontBackTabs,
+      });
+      // Replace top straight edge (index 0 -> 1) with curved pull scoop
+      const scoopPts: Point2D[] = [];
+      for (let i = 0; i <= 10; i++) {
+        const a = Math.PI - (i / 10) * Math.PI;
+        scoopPts.push({
+          x: r3(cx + Math.cos(a) * (notchW / 2)),
+          y: r3(Math.sin(a) * notchH),
+        });
+      }
+      const outerWithScoop = ensureClosedRing(
+        [basePts[0], ...scoopPts, ...basePts.slice(1)],
+        0.25
+      );
+      paths.push({
+        id: `drawer-box-${which}-outer`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: false,
+        points: outerWithScoop,
+      });
+      addCenteredEngraveText(
+        paths,
+        spec.engraveText,
+        dW / 2,
+        dH * 0.62,
+        dW - 24,
+        Math.min(10, dH * 0.22),
+        'drawer-txt'
+      );
+    } else {
+      paths.push({
+        id: `drawer-box-${which}-outer`,
+        layerId: 'layer-cut',
+        role: 'cut',
+        closed: true,
+        isHole: false,
+        points: buildTabbedRectOutline(0, 0, dW, dH, t, kerfAdj, {
+          bottom: dFrontBackTabs,
+        }),
+      });
+    }
+    dVertTabs.forEach((iv, i) => {
+      const sp = slotSpan(iv);
+      paths.push(
+        makeRectPath(`drawer-box-${which}-lslot-${i}`, dPad, sp.s, slotT, sp.len, true),
+        makeRectPath(`drawer-box-${which}-rslot-${i}`, dW - dPad - slotT, sp.s, slotT, sp.len, true)
+      );
+    });
+    const zPos = isFront ? D / 2 - dPad - t / 2 : D / 2 - dD + dPad + t / 2;
+    return normalizePanelGeometry({
+      id: `drawer-box-${which}`,
+      label: isFront ? 'Frente da Gaveta' : 'Traseira da Gaveta',
+      widthMm: dW,
+      heightMm: dH + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths,
+      transform3D: {
+        position: [0, t + dH / 2, zPos],
+        rotation: [0, isFront ? 0 : Math.PI, 0],
+        explodeVector: [0, 0, isFront ? 64 : 18],
+        lidAnimation: { kind: 'sliding', openSlideVec: dSlideVec },
+      },
+    });
+  };
+
+  const makeDrawerSide = (side: 'left' | 'right'): CadPanel => {
+    const isLeft = side === 'left';
+    const localSTabs = dSideTabs.map((iv) => ({
+      start: r3(iv.start - (dPad + t)),
+      end: r3(iv.end - (dPad + t)),
+    }));
+    const xPos = isLeft ? -(dW / 2 - dPad - t / 2) : dW / 2 - dPad - t / 2;
+    return normalizePanelGeometry({
+      id: `drawer-box-${side}`,
+      label: isLeft ? 'Lateral Esq. Gaveta' : 'Lateral Dir. Gaveta',
+      widthMm: dInnerLen + 2 * t,
+      heightMm: dH + t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: [
+        {
+          id: `drawer-box-${side}-outer`,
+          layerId: 'layer-cut',
+          role: 'cut',
+          closed: true,
+          isHole: false,
+          points: buildTabbedRectOutline(0, 0, dInnerLen, dH, t, kerfAdj, {
+            left: dVertTabs,
+            right: dVertTabs,
+            bottom: localSTabs,
+          }),
+        },
+      ],
+      transform3D: {
+        position: [xPos, t + dH / 2, D / 2 - dD / 2],
+        rotation: [0, Math.PI / 2, 0],
+        explodeVector: [isLeft ? -24 : 24, 0, 40],
+        lidAnimation: { kind: 'sliding', openSlideVec: dSlideVec },
+      },
+    });
+  };
+
+  return [
+    makeShellHoriz('bottom'),
+    makeShellHoriz('top'),
+    normalizePanelGeometry({
+      id: 'drawer-shell-back',
+      label: 'Traseira Externa (Gabinete)',
+      widthMm: W,
+      heightMm: H + 2 * t,
+      nestedX: 0,
+      nestedY: 0,
+      paths: shellBackPaths,
+      transform3D: {
+        position: [0, H / 2, -(D / 2 - shellPad - t / 2)],
+        rotation: [0, Math.PI, 0],
+        explodeVector: [0, 0, -34],
+      },
+    }),
+    makeShellSide('left'),
+    makeShellSide('right'),
+    normalizePanelGeometry({
+      id: 'drawer-box-bottom',
+      label: 'Fundo da Gaveta',
+      widthMm: dW,
+      heightMm: dD,
+      nestedX: 0,
+      nestedY: 0,
+      paths: dBottomPaths,
+      transform3D: {
+        position: [0, t + t / 2, D / 2 - dD / 2],
+        rotation: [-Math.PI / 2, 0, 0],
+        explodeVector: [0, -10, 40],
+        lidAnimation: { kind: 'sliding', openSlideVec: dSlideVec },
+      },
+    }),
+    makeDrawerEndWall('front'),
+    makeDrawerEndWall('back'),
+    makeDrawerSide('left'),
+    makeDrawerSide('right'),
+  ];
+}
+
 // ─── Unified Entry Point ──────────────────────────────────────────────────────
 
 export function generateParametricModelPanels(
@@ -2639,28 +3898,44 @@ export function generateParametricModelPanels(
   sheetConfig: SheetConfig = DEFAULT_SHEET_CONFIG
 ): CadPanel[] {
   let panels: CadPanel[];
-  switch (spec.modelId) {
-    case 'phone-stand':
-      panels = buildPhoneStandPanels(spec, material);
-      break;
-    case 'headphone-stand':
-      panels = buildHeadphoneStandPanels(spec, material);
-      break;
-    case 'desk-organizer':
-      panels = buildDeskOrganizerPanels(spec, material);
-      break;
-    case 'table-lamp':
-      panels = buildTableLampPanels(spec, material);
-      break;
-    case 'key-holder':
-      panels = buildKeyHolderPanels(spec, material);
-      break;
-    case 'coffee-dispenser':
-      panels = buildCoffeeDispenserPanels(spec, material);
-      break;
-    case 'wine-bottle-carrier':
-      panels = buildWineBottleCarrierPanels(spec, material);
-      break;
+  if (isExtendedModelId(spec.modelId)) {
+    panels = generateExtendedModelPanels(spec, material);
+  } else {
+    switch (spec.modelId) {
+      case 'phone-stand':
+        panels = buildPhoneStandPanels(spec, material);
+        break;
+      case 'headphone-stand':
+        panels = buildHeadphoneStandPanels(spec, material);
+        break;
+      case 'desk-organizer':
+        panels = buildDeskOrganizerPanels(spec, material);
+        break;
+      case 'table-lamp':
+        panels = buildTableLampPanels(spec, material);
+        break;
+      case 'key-holder':
+        panels = buildKeyHolderPanels(spec, material);
+        break;
+      case 'coffee-dispenser':
+        panels = buildCoffeeDispenserPanels(spec, material);
+        break;
+      case 'wine-bottle-carrier':
+        panels = buildWineBottleCarrierPanels(spec, material);
+        break;
+      case 'laptop-stand':
+        panels = buildLaptopStandPanels(spec, material);
+        break;
+      case 'coaster-set':
+        panels = buildCoasterSetPanels(spec, material);
+        break;
+      case 'photo-frame':
+        panels = buildPhotoFramePanels(spec, material);
+        break;
+      case 'drawer-organizer':
+        panels = buildDrawerOrganizerPanels(spec, material);
+        break;
+    }
   }
 
   const effW = Math.min(sheetConfig.widthMm, machine.bedWidthMm);

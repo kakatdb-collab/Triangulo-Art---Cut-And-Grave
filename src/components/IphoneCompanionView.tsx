@@ -68,6 +68,12 @@ import {
   subscribeLiveRelayFeeds,
 } from '../lib/liveRelay';
 import { isTimestampFresh } from '../lib/remoteStationMerge';
+import {
+  createDemoLiveCutFeed,
+  sendLocalCompanionCameraCommand,
+  sendLocalCompanionJobCommand,
+  subscribeLocalCompanionFeed,
+} from '../lib/localCompanionBridge';
 import { IphoneLiveCutSim } from './IphoneLiveCutSim';
 import { IphoneWebcamFeed } from './IphoneWebcamFeed';
 import {
@@ -118,6 +124,16 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
 
+  const [localCompanionMode, setLocalCompanionMode] = useState<
+    'off' | 'local-station' | 'demo-sim'
+  >('off');
+  const [localBridgeFeed, setLocalBridgeFeed] = useState<RemoteLiveFeedDoc | null>(null);
+  const [demoTick, setDemoTick] = useState(12);
+  const [demoPaused, setDemoPaused] = useState(false);
+  const [demoCamActive, setDemoCamActive] = useState(false);
+  const [demoSnapFrameUrl, setDemoSnapFrameUrl] = useState<string | undefined>(undefined);
+  const demoStartedAtRef = useRef<number>(Date.now() - 24_000);
+
   const [stations, setStations] = useState<RemoteCutStation[]>([]);
   const [jobs, setJobs] = useState<RemoteCutJob[]>([]);
   const [monitorSessions, setMonitorSessions] = useState<RemoteMonitorSession[]>([]);
@@ -167,10 +183,55 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   const initialFeedsLoadedRef = useRef(false);
   const { isInstalled, isIOS, canInstallNatively, promptInstall } = usePWAInstall();
 
-  const liveFeeds = useMemo(
-    () => mergeLiveFeeds(firestoreLiveFeeds, relayLiveFeeds),
-    [firestoreLiveFeeds, relayLiveFeeds]
-  );
+  // Always listen for same-browser desktop station updates (zero-latency companion bridge)
+  useEffect(() => {
+    return subscribeLocalCompanionFeed((feed) => {
+      setLocalBridgeFeed(feed);
+    });
+  }, []);
+
+  // Interactive Demo Ticker when user chooses "Simular Corte + Câmera Remota (Demo ao Vivo)"
+  useEffect(() => {
+    if (localCompanionMode !== 'demo-sim' || demoPaused) return;
+    const id = window.setInterval(() => {
+      setDemoTick((t) => t + 1);
+    }, 900);
+    return () => window.clearInterval(id);
+  }, [localCompanionMode, demoPaused]);
+
+  const demoFeed = useMemo<RemoteLiveFeedDoc | null>(() => {
+    if (localCompanionMode !== 'demo-sim') return null;
+    const generated = createDemoLiveCutFeed(demoTick, demoCamActive, {
+      includeRenderedFrame: demoCamActive,
+      paused: demoPaused,
+      startedAtMs: demoStartedAtRef.current,
+    });
+    if (!demoCamActive && demoSnapFrameUrl) {
+      return { ...generated, frameDataUrl: demoSnapFrameUrl };
+    }
+    return generated;
+  }, [localCompanionMode, demoTick, demoCamActive, demoPaused, demoSnapFrameUrl]);
+
+  const liveFeeds = useMemo(() => {
+    if (localCompanionMode === 'demo-sim' && demoFeed) {
+      return [demoFeed];
+    }
+    if (!user && localCompanionMode === 'local-station') {
+      return localBridgeFeed ? [localBridgeFeed] : [];
+    }
+    const cloudMerged = mergeLiveFeeds(firestoreLiveFeeds, relayLiveFeeds);
+    if (localBridgeFeed) {
+      return mergeLiveFeeds(cloudMerged, [localBridgeFeed]);
+    }
+    return cloudMerged;
+  }, [
+    localCompanionMode,
+    demoFeed,
+    user,
+    localBridgeFeed,
+    firestoreLiveFeeds,
+    relayLiveFeeds,
+  ]);
 
   const handleToggleLayoutMode = () => {
     setLayoutMode((prev) => {
@@ -832,6 +893,19 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
   const handleRemoteControl = async (jobId: string, cmd: 'pause' | 'resume' | 'cancel') => {
     setCmdBusyId(jobId);
     try {
+      if (localCompanionMode === 'demo-sim') {
+        if (cmd === 'pause') setDemoPaused(true);
+        else if (cmd === 'resume') setDemoPaused(false);
+        else if (cmd === 'cancel') {
+          setDemoPaused(true);
+          setDemoTick(0);
+        }
+        return;
+      }
+      if (!user && localCompanionMode === 'local-station') {
+        sendLocalCompanionJobCommand(connectedMachine?.stationId || '*', cmd);
+        return;
+      }
       if (cmd === 'cancel') {
         await cancelAndRemoveRemoteCutJob(jobId, true);
       } else {
@@ -886,8 +960,29 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
     command: RemoteCameraCommand,
     fallbackMeta?: { stationName?: string; machineName?: string }
   ) => {
-    void sendRelayCameraCommand(stationId, command);
-    void sendRemoteCameraCommand(stationId, command, fallbackMeta);
+    if (localCompanionMode === 'demo-sim') {
+      if (command === 'start') {
+        setDemoCamActive(true);
+      } else if (command === 'stop') {
+        setDemoCamActive(false);
+      } else if (command === 'snapshot') {
+        const snap = createDemoLiveCutFeed(demoTick, true, {
+          includeRenderedFrame: true,
+          paused: demoPaused,
+          startedAtMs: demoStartedAtRef.current,
+        });
+        if (snap.frameDataUrl) {
+          setDemoSnapFrameUrl(snap.frameDataUrl);
+        }
+      }
+      return;
+    }
+    // Always notify same-browser local station bridge too for instant frame capture
+    sendLocalCompanionCameraCommand(stationId, command);
+    if (user) {
+      void sendRelayCameraCommand(stationId, command);
+      void sendRemoteCameraCommand(stationId, command, fallbackMeta);
+    }
   };
 
   // SVG circular gauge & real-time elapsed / estimated / remaining calculations
@@ -1095,66 +1190,148 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
 
         {!authReady ? (
           <div className="py-16 text-center text-xs text-slate-400">Carregando sessão...</div>
-        ) : !user ? (
-          /* Mobile Login Card */
-          <div className="rounded-2xl bg-[#111827] border border-slate-800 p-5 space-y-4">
-            <div className="space-y-1">
-              <h1 className="font-display font-bold text-lg">Conectar à sua Oficina</h1>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Entre com a mesma conta do computador conectado à sua máquina laser para acompanhar cortes e receber
-                aviso ao finalizar.
-              </p>
-            </div>
+        ) : !user && localCompanionMode === 'off' ? (
+          <div className="space-y-3.5">
+            {/* Mobile Login Card */}
+            <div className="rounded-2xl bg-[#111827] border border-slate-800 p-5 space-y-4">
+              <div className="space-y-1">
+                <h1 className="font-display font-bold text-lg">Conectar à sua Oficina</h1>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Entre com a mesma conta do computador conectado à sua máquina laser para acompanhar cortes e receber
+                  aviso ao finalizar.
+                </p>
+              </div>
 
-            <button
-              type="button"
-              disabled={authLoading}
-              onClick={() => void handleGoogleLogin()}
-              className="w-full py-3 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
-            >
-              <LogIn className="w-4 h-4" />
-              Entrar com Google
-            </button>
-
-            <div className="flex items-center gap-2 text-[11px] text-slate-500">
-              <div className="flex-1 h-px bg-slate-800" />
-              <span>ou e-mail e senha</span>
-              <div className="flex-1 h-px bg-slate-800" />
-            </div>
-
-            <form onSubmit={handleEmailLogin} className="space-y-2.5">
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="Seu e-mail"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm focus:border-emerald-500 focus:outline-none"
-              />
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Sua senha"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm focus:border-emerald-500 focus:outline-none"
-              />
-              {authError && (
-                <div className="text-xs text-red-300 bg-red-950/60 border border-red-500/40 rounded-xl p-2.5">
-                  {authError}
-                </div>
-              )}
               <button
-                type="submit"
+                type="button"
                 disabled={authLoading}
-                className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold text-sm disabled:opacity-50"
+                onClick={() => void handleGoogleLogin()}
+                className="w-full py-3 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
               >
-                {authLoading ? 'Entrando...' : 'Entrar com E-mail'}
+                <LogIn className="w-4 h-4" />
+                Entrar com Google
               </button>
-            </form>
+
+              <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                <div className="flex-1 h-px bg-slate-800" />
+                <span>ou e-mail e senha</span>
+                <div className="flex-1 h-px bg-slate-800" />
+              </div>
+
+              <form onSubmit={handleEmailLogin} className="space-y-2.5">
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Seu e-mail"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm focus:border-emerald-500 focus:outline-none"
+                />
+                <input
+                  type="password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Sua senha"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm focus:border-emerald-500 focus:outline-none"
+                />
+                {authError && (
+                  <div className="text-xs text-red-300 bg-red-950/60 border border-red-500/40 rounded-xl p-2.5">
+                    {authError}
+                  </div>
+                )}
+                <button
+                  type="submit"
+                  disabled={authLoading}
+                  className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold text-sm disabled:opacity-50"
+                >
+                  {authLoading ? 'Entrando...' : 'Entrar com E-mail'}
+                </button>
+              </form>
+            </div>
+
+            {/* Instant Local Companion / Demo Testing Card (works without cloud login!) */}
+            <div
+              className={`rounded-2xl border p-4 space-y-2.5 ${
+                localBridgeFeed
+                  ? 'bg-cyan-950/45 border-cyan-400/60'
+                  : 'bg-[#0f172a] border-slate-700/80'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-cyan-200">
+                  <Radio
+                    className={`w-4 h-4 ${
+                      localBridgeFeed ? 'text-emerald-400 animate-pulse' : 'text-cyan-400'
+                    }`}
+                  />
+                  Modo Local / Teste Instantâneo
+                </div>
+                {localBridgeFeed && (
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-[9px] font-mono font-bold text-emerald-300">
+                    ESTAÇÃO DETECTADA
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                {localBridgeFeed
+                  ? `Estação aberta neste navegador: "${localBridgeFeed.stationName}" (${localBridgeFeed.projectName}). Acompanhe o corte ao vivo e capture quadros agora.`
+                  : 'Teste a simulação de corte em tempo real e a inspeção de quadros da câmera mesmo antes de fazer login na nuvem.'}
+              </p>
+              <div className="space-y-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalCompanionMode('local-station');
+                    if (localBridgeFeed) setSelectedStationId(localBridgeFeed.stationId);
+                    setHeroView('sim');
+                  }}
+                  className="w-full py-2.5 px-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-95"
+                >
+                  <Laptop className="w-4 h-4" />
+                  Acompanhar Estação Local deste Navegador
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    demoStartedAtRef.current = Date.now() - 24_000;
+                    setDemoTick(18);
+                    setDemoPaused(false);
+                    setDemoCamActive(false);
+                    setDemoSnapFrameUrl(undefined);
+                    setLocalCompanionMode('demo-sim');
+                    setSelectedStationId('demo-local-station');
+                    setHeroView('sim');
+                  }}
+                  className="w-full py-2.5 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 font-semibold text-xs flex items-center justify-center gap-1.5 active:scale-95"
+                >
+                  <Flame className="w-4 h-4 text-amber-300" />
+                  Simular Corte + Câmera Remota (Demo ao Vivo)
+                </button>
+              </div>
+            </div>
           </div>
         ) : (
           <>
+            {!user && localCompanionMode !== 'off' && (
+              <div className="rounded-2xl px-3.5 py-2.5 border border-cyan-500/45 bg-cyan-950/40 flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-cyan-100 font-medium truncate">
+                  {localCompanionMode === 'demo-sim'
+                    ? 'Modo Demo ao Vivo (simulação interativa)'
+                    : 'Modo Estação Local deste Navegador'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalCompanionMode('off');
+                    setDemoCamActive(false);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-900 border border-cyan-400/40 text-cyan-200 font-semibold shrink-0 active:scale-95"
+                >
+                  Conectar Conta na Nuvem
+                </button>
+              </div>
+            )}
             {/* Alert Arming Card (True Lock-Screen Web Push + Sound) */}
             <div
               className={`w-full rounded-2xl p-3.5 border space-y-2 transition-colors ${
@@ -1316,7 +1493,9 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                     <div className="text-[10px] text-slate-400 truncate">
                       {connectedMachine?.projectName
                         ? `Projeto: ${connectedMachine.projectName}`
-                        : `Conta: ${user.email || 'conectada'}`}
+                        : user
+                          ? `Conta: ${user.email || 'conectada'}`
+                          : 'Modo Local / Demo Ativo'}
                     </div>
                   </div>
                 </button>
@@ -1350,7 +1529,9 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
                   {accountMachines.length === 0 ? (
                     <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 text-[11px] text-slate-400 leading-relaxed">
                       Abra o <strong className="text-slate-200">Cut And Grave</strong> no computador com o{' '}
-                      <strong className="text-emerald-300">mesmo login ({user.email || 'sua conta'})</strong>. Assim que ele abrir, aparecerá aqui automaticamente para você escolher e conectar!
+                      <strong className="text-emerald-300">
+                        {user ? `mesmo login (${user.email || 'sua conta'})` : 'editor desktop aberto neste navegador'}
+                      </strong>. Assim que ele abrir, aparecerá aqui automaticamente para você escolher e conectar!
                     </div>
                   ) : (
                     accountMachines.map((m) => {
@@ -2073,7 +2254,11 @@ export const IphoneCompanionView: React.FC<IphoneCompanionViewProps> = ({
               </h2>
               {accountMachines.length === 0 ? (
                 <div className="rounded-2xl bg-[#111827] border border-slate-800 p-4 text-xs text-slate-400">
-                  Nenhum computador encontrado com o login <strong className="text-slate-200">{user.email}</strong>. Abra o Cut And Grave no computador da laser para aparecer aqui automaticamente.
+                  {user ? (
+                    <>Nenhum computador encontrado com o login <strong className="text-slate-200">{user.email}</strong>. Abra o Cut And Grave no computador da laser para aparecer aqui automaticamente.</>
+                  ) : (
+                    <>Nenhuma estação local detectada neste navegador ainda. Abra o editor desktop ou use o <strong className="text-amber-300">Modo Demo ao Vivo</strong>.</>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-2">

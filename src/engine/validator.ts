@@ -11,6 +11,7 @@ import {
   PreCutGateReport,
   SheetConfig,
   ValidationIssue,
+  VectorPath,
 } from '../types/cad';
 import { computeSafeSlotWidthMm } from './boxGenerator';
 import { chainOpenContours, tagInnerHoles } from './cadParsers';
@@ -20,23 +21,45 @@ import {
   getPathBounds,
   insertStencilSupportBridge,
   isOpenCutPath,
+  isTrueRectangularSlot,
   listOpenCutEndpoints,
   pointInPolygon,
   polygonSignedArea,
+  removeMicroSegments,
+  repairPanelBridgeRisks,
+  simplifyCollinearPoints,
+  stitchOpenContoursAcrossPanels,
+  stripDuplicateCutPaths,
 } from './vectorRepair';
+
+function isDecorativeSource(src?: VectorPath['source']): boolean {
+  return (
+    src === 'pattern' ||
+    src === 'text' ||
+    src === 'artwork' ||
+    src === 'qrcode' ||
+    src === 'calibration'
+  );
+}
+
+function isTSlotBoltHole(path: VectorPath): boolean {
+  return path.label === 't-slot-bolt' || /-m3-/.test(path.id);
+}
+
+function canFitHoleInsidePanel(
+  bw: number,
+  bh: number,
+  panelW: number,
+  panelH: number,
+  safeMargin: number
+): boolean {
+  return bw + safeMargin * 2 <= panelW && bh + safeMargin * 2 <= panelH;
+}
 
 function segKey(ax: number, ay: number, bx: number, by: number): string {
   const p1 = `${ax.toFixed(1)},${ay.toFixed(1)}`;
   const p2 = `${bx.toFixed(1)},${by.toFixed(1)}`;
   return p1 < p2 ? `${p1}|${p2}` : `${p2}|${p1}`;
-}
-
-function closedPathSignature(panel: CadPanel, pts: Array<{ x: number; y: number }>): string {
-  const b = getPathBounds(pts);
-  const sheet = panel.sheetIndex ?? 0;
-  return `s${sheet}:${(panel.nestedX + b.minX).toFixed(1)},${(panel.nestedY + b.minY).toFixed(1)},${b.width.toFixed(
-    1
-  )},${b.height.toFixed(1)},${pts.length}`;
 }
 
 function stripClosingPoint(pts: Point2D[]): Point2D[] {
@@ -324,6 +347,9 @@ export function validatePanels(
     const maxY = panel.nestedY + panel.heightMm;
 
     // Rule 6A: Out of configured Sheet bounds (e.g. 400x400 mm)
+    const fitsSheet =
+      (panel.widthMm <= sheetConfig.widthMm && panel.heightMm <= sheetConfig.heightMm) ||
+      (panel.heightMm <= sheetConfig.widthMm && panel.widthMm <= sheetConfig.heightMm);
     if (
       panel.nestedX < -0.05 ||
       panel.nestedY < -0.05 ||
@@ -336,18 +362,20 @@ export function validatePanels(
         severity: 'critical',
         title: `Peça excede a chapa ${sheetConfig.widthMm}×${sheetConfig.heightMm} mm (Chapa ${pSheet + 1})`,
         message: `"${panel.label}" alcança ${maxX.toFixed(0)}×${maxY.toFixed(0)} mm na Chapa ${pSheet + 1}.`,
-        suggestedFix:
-          panel.widthMm <= sheetConfig.widthMm && panel.heightMm <= sheetConfig.heightMm
-            ? 'Clique em Auto-Corrigir para distribuir automaticamente em chapas sem cortar fora da borda.'
-            : 'Reduza as dimensões da peça ou aumente o tamanho da chapa configurada.',
+        suggestedFix: fitsSheet
+          ? 'Clique em Auto-Corrigir para distribuir (com rotação 90° se necessário) em chapas sem cortar fora da borda.'
+          : 'Reduza as dimensões da peça ou aumente o tamanho da chapa configurada.',
         locationMm: { x: panel.nestedX + panel.widthMm / 2, y: panel.nestedY + panel.heightMm / 2 },
         panelId: panel.id,
         sheetIndex: pSheet,
-        autoFixable: panel.widthMm <= sheetConfig.widthMm && panel.heightMm <= sheetConfig.heightMm,
+        autoFixable: fitsSheet,
       });
     }
 
     // Rule 6B: Out of physical machine bed bounds
+    const fitsBed =
+      (panel.widthMm <= machine.bedWidthMm && panel.heightMm <= machine.bedHeightMm) ||
+      (panel.heightMm <= machine.bedWidthMm && panel.widthMm <= machine.bedHeightMm);
     if (
       panel.nestedX < -0.05 ||
       panel.nestedY < -0.05 ||
@@ -360,14 +388,13 @@ export function validatePanels(
         severity: 'critical',
         title: `Peça fora da área útil da máquina (${machine.bedWidthMm}×${machine.bedHeightMm} mm)`,
         message: `"${panel.label}" na Chapa ${pSheet + 1} ultrapassa a mesa física da ${machine.name}.`,
-        suggestedFix:
-          panel.widthMm <= machine.bedWidthMm && panel.heightMm <= machine.bedHeightMm
-            ? 'Clique em Auto-Corrigir para reposicionar a peça dentro da mesa útil.'
-            : 'Reduza a peça para caber na área útil da sua máquina laser.',
+        suggestedFix: fitsBed
+          ? 'Clique em Auto-Corrigir para reposicionar (ou rotacionar 90°) a peça dentro da mesa útil.'
+          : 'Reduza a peça para caber na área útil da sua máquina laser.',
         locationMm: { x: panel.nestedX + panel.widthMm / 2, y: panel.nestedY + panel.heightMm / 2 },
         panelId: panel.id,
         sheetIndex: pSheet,
-        autoFixable: panel.widthMm <= machine.bedWidthMm && panel.heightMm <= machine.bedHeightMm,
+        autoFixable: fitsBed,
       });
     }
 
@@ -385,12 +412,18 @@ export function validatePanels(
         suggestedFix: 'Clique em Auto-Corrigir para criar uma ponte estrutural (stencil) segurando o miolo.',
         locationMm: island.locationMm,
         panelId: panel.id,
+        pathId: island.islandPathId,
         sheetIndex: pSheet,
         autoFixable: true,
       });
     }
 
     for (const risk of bridgeRisks) {
+      const pA = panel.paths.find((p) => p.id === risk.pathAId);
+      const pB = panel.paths.find((p) => p.id === risk.pathBId);
+      const bothSlots =
+        Boolean(pA && isTrueRectangularSlot(pA.points)) &&
+        Boolean(pB && isTrueRectangularSlot(pB.points));
       issues.push({
         id: `bridge-${panel.id}-${risk.pathAId}-${risk.pathBId}`,
         ruleCode: 'OVERLAPPING_CUTOUTS',
@@ -401,11 +434,16 @@ export function validatePanels(
         message: risk.overlapping
           ? `Dois cortes vazados em "${panel.label}" se sobrepõem — a parede entre eles desaparecerá no corte.`
           : `Distância de apenas ${risk.minDistanceMm.toFixed(2)} mm entre dois vazados em "${panel.label}" (mínimo seguro: ${minSafeBridgeMm.toFixed(1)} mm). Risco de queimar e romper a ponte.`,
-        suggestedFix: 'Clique em Auto-Corrigir para afastar os vazados e preservar a resistência do material.',
+        suggestedFix: bothSlots
+          ? 'Reposicione ou regenere a peça para aumentar a ponte entre os rasgos estruturais.'
+          : risk.overlapping
+            ? 'Clique em Auto-Corrigir para unir os vazados sobrepostos em um único contorno limpo.'
+            : 'Clique em Auto-Corrigir para afastar os vazados e preservar a resistência do material.',
         locationMm: risk.locationMm,
         panelId: panel.id,
+        pathId: risk.pathBId,
         sheetIndex: pSheet,
-        autoFixable: true,
+        autoFixable: !bothSlots,
       });
     }
 
@@ -428,6 +466,7 @@ export function validatePanels(
           suggestedFix: `Selecione material de ${medianDepth.toFixed(1)} mm ou gere novamente o projeto para ${material.thicknessMm.toFixed(1)} mm antes de cortar.`,
           locationMm: { x: panelTabs[0].cx, y: panelTabs[0].cy },
           panelId: panel.id,
+          detectedThicknessMm: Number(medianDepth.toFixed(2)),
           sheetIndex: pSheet,
           autoFixable: false,
         });
@@ -456,7 +495,9 @@ export function validatePanels(
           if (d1 < nearestOtherDist) nearestOtherDist = d1;
           if (d2 < nearestOtherDist) nearestOtherDist = d2;
         }
-        const stitchable = gap <= 15.0 || nearestOtherDist <= 12.0;
+        const segLen = pts.length === 2 ? gap : Infinity;
+        const isTinyNoise = pts.length === 2 && segLen < 1.5;
+        const stitchable = gap <= 25.0 || nearestOtherDist <= 12.0 || isTinyNoise;
 
         issues.push({
           id: `open-${panel.id}-${path.id}`,
@@ -472,6 +513,7 @@ export function validatePanels(
             : 'Use a ferramenta Laço Unir no canvas 2D circulando as pontas vermelhas para soldar o contorno.',
           locationMm: { x: panel.nestedX + last.x, y: panel.nestedY + last.y },
           panelId: panel.id,
+          pathId: path.id,
           sheetIndex: pSheet,
           autoFixable: stitchable,
         });
@@ -503,6 +545,7 @@ export function validatePanels(
                 suggestedFix: 'Clique em Auto-Corrigir para limpar micro-segmentos e suavizar o corte.',
                 locationMm: { x: panel.nestedX + pt.x, y: panel.nestedY + pt.y },
                 panelId: panel.id,
+                pathId: path.id,
                 sheetIndex: pSheet,
                 autoFixable: true,
               });
@@ -532,6 +575,7 @@ export function validatePanels(
                     y: panel.nestedY + (prev.y + pt.y) / 2,
                   },
                   panelId: panel.id,
+                  pathId: path.id,
                   sheetIndex: pSheet,
                   autoFixable: true,
                 });
@@ -554,41 +598,48 @@ export function validatePanels(
           severity: 'warning',
           title: 'Furo muito pequeno (< 1.2 mm)',
           message: `Furo de ${bw.toFixed(2)}×${bh.toFixed(2)} mm em "${panel.label}" pode fundir ou perder precisão com kerf de ${material.kerfMm} mm.`,
-          suggestedFix: 'Aumente o diâmetro do furo acima de 1.5 mm ou converta este detalhe para gravação.',
+          suggestedFix: 'Clique em Auto-Corrigir para converter este micro-furo em gravação (evita fundir o material).',
           locationMm: { x: panel.nestedX + (pMinX + pMaxX) / 2, y: panel.nestedY + (pMinY + pMaxY) / 2 },
           panelId: panel.id,
+          pathId: path.id,
           sheetIndex: pSheet,
-          autoFixable: false,
+          autoFixable: true,
         });
       }
 
-      // Rule 5: Slot vs material thickness/kerf compatibility
-      if (path.role === 'cut' && path.isHole && !isCalibrationOrTestPanel(panel)) {
+      const isDecor = isDecorativeSource(path.source);
+      const isStructuralSlot =
+        path.role === 'cut' &&
+        Boolean(path.isHole) &&
+        !isCalibrationOrTestPanel(panel) &&
+        !isDecor &&
+        isTrueRectangularSlot(pts) &&
+        Math.abs(Math.min(bw, bh) - material.thicknessMm) < 1.1;
+
+      // Rule 5: Slot vs material thickness/kerf compatibility (strictly true rectangular slots!)
+      if (isStructuralSlot) {
         const minDim = Math.min(bw, bh);
         const maxDim = Math.max(bw, bh);
-        const isRectLike = pts.length >= 4 && pts.length <= 6;
         const minMargin = Math.min(pMinX, pMinY, panel.widthMm - pMaxX, panel.heightMm - pMaxY);
 
-        if (maxDim > minDim * 1.8 && Math.abs(minDim - material.thicknessMm) < 1.1) {
+        if (maxDim > minDim * 1.8) {
           // GOLDEN RULE: mortise slots MUST NEVER be smaller than programmed material thickness,
           // and must carry a light positive clearance (target = thickness + 0.10 mm).
           const targetSlotW = computeSafeSlotWidthMm(material.thicknessMm, 0.10);
           const clearanceOverMat = minDim - material.thicknessMm;
 
-          if (isRectLike) {
-            allSlots.push({
-              panelId: panel.id,
-              panelLabel: panel.label,
-              pathId: path.id,
-              sheetIndex: pSheet,
-              lengthMm: maxDim,
-              widthMm: minDim,
-              minMarginMm: minMargin,
-              cx: panel.nestedX + (pMinX + pMaxX) / 2,
-              cy: panel.nestedY + (pMinY + pMaxY) / 2,
-              isRectLike,
-            });
-          }
+          allSlots.push({
+            panelId: panel.id,
+            panelLabel: panel.label,
+            pathId: path.id,
+            sheetIndex: pSheet,
+            lengthMm: maxDim,
+            widthMm: minDim,
+            minMarginMm: minMargin,
+            cx: panel.nestedX + (pMinX + pMaxX) / 2,
+            cy: panel.nestedY + (pMinY + pMaxY) / 2,
+            isRectLike: true,
+          });
 
           if (clearanceOverMat < -0.005) {
             issues.push({
@@ -597,13 +648,12 @@ export function validatePanels(
               severity: 'critical',
               title: 'Furo/rasgo menor que a espessura da madeira (bloqueado)',
               message: `Rasgo de ${minDim.toFixed(2)} mm em "${panel.label}" está ${Math.abs(clearanceOverMat).toFixed(2)} mm abaixo da espessura programada (${material.thicknessMm.toFixed(2)} mm) — o encaixe ficará apertado ou vai quebrar a peça.`,
-              suggestedFix: isRectLike
-                ? `Clique em Auto-Corrigir para abrir o rasgo para ${targetSlotW.toFixed(2)} mm (${material.thicknessMm.toFixed(2)} mm + folga leve de 0,10 mm).`
-                : `Aumente a largura do rasgo para no mínimo ${targetSlotW.toFixed(2)} mm.`,
+              suggestedFix: `Clique em Auto-Corrigir para abrir o rasgo para ${targetSlotW.toFixed(2)} mm (${material.thicknessMm.toFixed(2)} mm + folga leve de 0,10 mm).`,
               locationMm: { x: panel.nestedX + (pMinX + pMaxX) / 2, y: panel.nestedY + (pMinY + pMaxY) / 2 },
               panelId: panel.id,
+              pathId: path.id,
               sheetIndex: pSheet,
-              autoFixable: isRectLike,
+              autoFixable: true,
             });
           } else if (clearanceOverMat < 0.03) {
             issues.push({
@@ -612,13 +662,12 @@ export function validatePanels(
               severity: 'warning',
               title: 'Furo/rasgo muito justo (sem folga leve)',
               message: `Rasgo de ${minDim.toFixed(2)} mm em "${panel.label}" está praticamente sem folga para ${material.name} (${material.thicknessMm.toFixed(2)} mm).`,
-              suggestedFix: isRectLike
-                ? `Clique em Auto-Corrigir para aplicar folga leve padrão (${targetSlotW.toFixed(2)} mm).`
-                : `Adicione folga leve de +0,05 a +0,15 mm acima da espessura da madeira.`,
+              suggestedFix: `Clique em Auto-Corrigir para aplicar folga leve padrão (${targetSlotW.toFixed(2)} mm).`,
               locationMm: { x: panel.nestedX + (pMinX + pMaxX) / 2, y: panel.nestedY + (pMinY + pMaxY) / 2 },
               panelId: panel.id,
+              pathId: path.id,
               sheetIndex: pSheet,
-              autoFixable: isRectLike,
+              autoFixable: true,
             });
           } else if (clearanceOverMat > 0.55) {
             issues.push({
@@ -627,13 +676,12 @@ export function validatePanels(
               severity: 'critical',
               title: 'Rasgo folgado demais (encaixe não trava)',
               message: `Rasgo de ${minDim.toFixed(2)} mm em "${panel.label}" para ${material.name} (${material.thicknessMm.toFixed(2)} mm) tem folga excessiva de +${clearanceOverMat.toFixed(2)} mm.`,
-              suggestedFix: isRectLike
-                ? `Clique em Auto-Corrigir para ajustar o rasgo para ${targetSlotW.toFixed(2)} mm com folga leve controlada.`
-                : 'Reduza a largura do rasgo para a espessura da madeira + folga leve.',
+              suggestedFix: `Clique em Auto-Corrigir para ajustar o rasgo para ${targetSlotW.toFixed(2)} mm com folga leve controlada.`,
               locationMm: { x: panel.nestedX + (pMinX + pMaxX) / 2, y: panel.nestedY + (pMinY + pMaxY) / 2 },
               panelId: panel.id,
+              pathId: path.id,
               sheetIndex: pSheet,
-              autoFixable: isRectLike,
+              autoFixable: true,
             });
           }
 
@@ -648,6 +696,7 @@ export function validatePanels(
               suggestedFix: 'Aumente a margem do rasgo ou regenere a peça com proporções seguras.',
               locationMm: { x: panel.nestedX + (pMinX + pMaxX) / 2, y: panel.nestedY + (pMinY + pMaxY) / 2 },
               panelId: panel.id,
+              pathId: path.id,
               sheetIndex: pSheet,
               autoFixable: false,
             });
@@ -655,22 +704,42 @@ export function validatePanels(
         }
       }
 
-      // Rule 4: Thin bridge / wall near panel edge
-      if (path.role === 'cut' && path.isHole) {
+      // Rule 4: Thin bridge / wall near panel edge (excludes intentional T-slot bolt holes & already-reported slots)
+      if (path.role === 'cut' && path.isHole && !isTSlotBoltHole(path) && !isStructuralSlot) {
         const minMargin = Math.min(pMinX, pMinY, panel.widthMm - pMaxX, panel.heightMm - pMaxY);
         const minSafeWall = Math.max(1.4, material.thicknessMm * 0.45);
-        if (minMargin >= 0.85 && minMargin < minSafeWall) {
+        const canShift = !isDecor && canFitHoleInsidePanel(bw, bh, panel.widthMm, panel.heightMm, minSafeWall + 0.15);
+        if (minMargin < 0.85) {
+          issues.push({
+            id: `wall-crit-${panel.id}-${path.id}`,
+            ruleCode: 'THIN_WALL',
+            severity: 'critical',
+            title: 'Furo rompe ou encosta na borda externa',
+            message: `Furo em "${panel.label}" está a apenas ${Math.max(0, minMargin).toFixed(2)} mm da borda externa (mínimo seguro: ${minSafeWall.toFixed(1)} mm) — risco de rasgar a peça.`,
+            suggestedFix: canShift
+              ? 'Clique em Auto-Corrigir para afastar o furo para dentro da margem segura.'
+              : 'Reduza ou reposicione o furo manualmente para longe da borda.',
+            locationMm: { x: panel.nestedX + (pMinX + pMaxX) / 2, y: panel.nestedY + (pMinY + pMaxY) / 2 },
+            panelId: panel.id,
+            pathId: path.id,
+            sheetIndex: pSheet,
+            autoFixable: canShift,
+          });
+        } else if (minMargin < minSafeWall) {
           issues.push({
             id: `wall-${panel.id}-${path.id}`,
             ruleCode: 'THIN_WALL',
             severity: 'warning',
             title: 'Parede / ponte fina próxima à borda',
             message: `Distância de ${minMargin.toFixed(2)} mm entre furo e borda em "${panel.label}" (recomendado ≥ ${minSafeWall.toFixed(1)} mm para ${material.name}).`,
-            suggestedFix: 'Afaste o corte interno da borda para evitar que a parede parta no destaque.',
+            suggestedFix: canShift
+              ? 'Clique em Auto-Corrigir para afastar o furo para dentro da margem segura.'
+              : 'Afaste o corte interno da borda para evitar que a parede parta no destaque.',
             locationMm: { x: panel.nestedX + pMinX, y: panel.nestedY + pMinY },
             panelId: panel.id,
+            pathId: path.id,
             sheetIndex: pSheet,
-            autoFixable: false,
+            autoFixable: canShift,
           });
         }
       }
@@ -690,6 +759,16 @@ export function validatePanels(
 
       const hasMatchingTab = otherTabs.some((t) => Math.abs(t.widthMm - slot.lengthMm) <= 0.65);
       if (!hasMatchingTab) {
+        let closestTab: DetectedEdgeTab | null = null;
+        let closestRelDiff = Infinity;
+        for (const tab of otherTabs) {
+          const rel = Math.abs(tab.widthMm - slot.lengthMm) / Math.max(tab.widthMm, slot.lengthMm);
+          if (rel < closestRelDiff) {
+            closestRelDiff = rel;
+            closestTab = tab;
+          }
+        }
+        const canAutoCalibrate = Boolean(closestTab && closestRelDiff <= 0.22);
         mismatchReported++;
         if (mismatchReported <= 3) {
           issues.push({
@@ -699,11 +778,14 @@ export function validatePanels(
             title: 'Rasgo sem aba correspondente nas outras peças',
             message: `Rasgo de ${slot.lengthMm.toFixed(1)}×${slot.widthMm.toFixed(2)} mm em "${slot.panelLabel}" não bate com nenhuma aba das outras peças — provável redimensionamento fora de proporção.`,
             suggestedFix:
-              'Desfaça o redimensionamento individual ou gere novamente o conjunto paramétrico para sincronizar todos os encaixes.',
+              canAutoCalibrate && closestTab
+                ? `Clique em Auto-Corrigir para recalibrar o comprimento do rasgo para ${(closestTab.widthMm + 0.10).toFixed(2)} mm (aba correspondente de ${closestTab.widthMm.toFixed(1)} mm).`
+                : 'Desfaça o redimensionamento individual ou gere novamente o conjunto paramétrico para sincronizar todos os encaixes.',
             locationMm: { x: slot.cx, y: slot.cy },
             panelId: slot.panelId,
+            pathId: slot.pathId,
             sheetIndex: slot.sheetIndex,
-            autoFixable: false,
+            autoFixable: canAutoCalibrate,
           });
         }
       }
@@ -765,300 +847,465 @@ export function validatePanels(
   return issues;
 }
 
+export interface AutoFixResult {
+  panels: CadPanel[];
+  fixedCount: number;
+  fixDetails: string[];
+  resolvedCount: number;
+  remainingCount: number;
+}
+
+function buildFallbackMaterial(material?: MaterialPreset): MaterialPreset {
+  if (material) return material;
+  return {
+    id: 'fallback-mdf-3',
+    name: 'MDF 3mm',
+    category: 'mdf',
+    thicknessMm: 3,
+    kerfMm: 0.14,
+    cutSpeedMmMin: 600,
+    cutPowerPct: 85,
+    cutPasses: 1,
+    zStepMm: 0,
+    engraveSpeedMmMin: 3000,
+    engravePowerPct: 25,
+    sheetCostPerM2: 45,
+    colorHex: '#c8a675',
+    edgeBurnHex: '#3b2410',
+  };
+}
+
+function adjustSlotDimension(
+  path: VectorPath,
+  targetNarrowMm?: number,
+  targetLongMm?: number
+): VectorPath {
+  const b = getPathBounds(path.points);
+  const narrowIsX = b.width < b.height;
+  const scaleX = narrowIsX
+    ? targetNarrowMm !== undefined
+      ? targetNarrowMm / Math.max(0.1, b.width)
+      : 1
+    : targetLongMm !== undefined
+      ? targetLongMm / Math.max(0.1, b.width)
+      : 1;
+  const scaleY = !narrowIsX
+    ? targetNarrowMm !== undefined
+      ? targetNarrowMm / Math.max(0.1, b.height)
+      : 1
+    : targetLongMm !== undefined
+      ? targetLongMm / Math.max(0.1, b.height)
+      : 1;
+  const adjusted = path.points.map((pt) => ({
+    x: Number((b.cx + (pt.x - b.cx) * scaleX).toFixed(3)),
+    y: Number((b.cy + (pt.y - b.cy) * scaleY).toFixed(3)),
+  }));
+  if (adjusted.length >= 3) {
+    const first = adjusted[0];
+    const last = adjusted[adjusted.length - 1];
+    if (Math.hypot(first.x - last.x, first.y - last.y) > 0.002) {
+      adjusted.push({ x: first.x, y: first.y });
+    } else {
+      adjusted[adjusted.length - 1] = { x: first.x, y: first.y };
+    }
+  }
+  return { ...path, points: adjusted };
+}
+
+function shiftHoleInsideMargins(
+  path: VectorPath,
+  panelW: number,
+  panelH: number,
+  safeMargin: number
+): { path: VectorPath; shifted: boolean } {
+  const b = getPathBounds(path.points);
+  if (!canFitHoleInsidePanel(b.width, b.height, panelW, panelH, safeMargin)) {
+    return { path, shifted: false };
+  }
+  let dx = 0;
+  let dy = 0;
+  if (b.minX < safeMargin) dx = safeMargin - b.minX;
+  else if (b.maxX > panelW - safeMargin) dx = panelW - safeMargin - b.maxX;
+  if (b.minY < safeMargin) dy = safeMargin - b.minY;
+  else if (b.maxY > panelH - safeMargin) dy = panelH - safeMargin - b.maxY;
+  if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) {
+    return { path, shifted: false };
+  }
+  const shiftedPts = path.points.map((pt) => ({
+    x: Number((pt.x + dx).toFixed(3)),
+    y: Number((pt.y + dy).toFixed(3)),
+  }));
+  if (path.closed && shiftedPts.length >= 3) {
+    shiftedPts[shiftedPts.length - 1] = { ...shiftedPts[0] };
+  }
+  return { path: { ...path, points: shiftedPts }, shifted: true };
+}
+
 export function autoFixPanels(
   panels: CadPanel[],
   machine: MachineProfile,
   sheetConfig: SheetConfig = DEFAULT_SHEET_CONFIG,
   material?: MaterialPreset
-): { panels: CadPanel[]; fixedCount: number; fixDetails: string[] } {
+): AutoFixResult {
+  const evalMaterial = buildFallbackMaterial(material);
+  const beforeIssues = validatePanels(panels, evalMaterial, machine, sheetConfig);
+  const beforeCount = beforeIssues.length;
+
   let fixedCount = 0;
   let openStitchedCount = 0;
   let bridgesCreatedCount = 0;
+  let cutoutsMergedCount = 0;
   let cutoutsSeparatedCount = 0;
   let duplicatesRemovedCount = 0;
   let slotsAdjustedCount = 0;
+  let slotLengthsCalibratedCount = 0;
   let microCleanedCount = 0;
+  let tinyHolesConvertedCount = 0;
+  let thinWallsShiftedCount = 0;
+  let sheetsRepacked = false;
+  let rotatedForFit = false;
+  let hadOverlapOverall = false;
 
-  const thicknessMm = material?.thicknessMm ?? 3;
-  const kerfMm = material?.kerfMm ?? 0.14;
+  const thicknessMm = evalMaterial.thicknessMm;
+  const kerfMm = evalMaterial.kerfMm;
   const minSafeBridgeMm = Math.max(1.0, thicknessMm * 0.35);
+  const minSafeWall = Math.max(1.4, thicknessMm * 0.45);
   const stencilBridgeWidthMm = Math.max(2.0, thicknessMm * 0.78);
-
-  const seenGlobal = new Set<string>();
-  const seenClosedSigs = new Set<string>();
-
-  let cleaned = panels.map((panel) => {
-    try {
-      const pSheet = panel.sheetIndex ?? 0;
-
-      // 1. Drop exact duplicate single-segment cut lines & identical closed cut loops (scoped per sheet),
-      //    sanitize non-finite points, and remove micro-segments (< 0.16 mm) while preserving exact closure
-      let workingPaths = (panel.paths ?? [])
-        .map((path) => {
-          const pts = (path.points ?? []).filter(
-            (pt) => pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)
-          );
-          if (pts.length < 2) return null;
-
-          // Drop exact duplicate single-segment paths
-          if (path.role === 'cut' && pts.length === 2) {
-            const key = `s${pSheet}:${segKey(
-              panel.nestedX + pts[0].x,
-              panel.nestedY + pts[0].y,
-              panel.nestedX + pts[1].x,
-              panel.nestedY + pts[1].y
-            )}`;
-            if (seenGlobal.has(key)) {
-              fixedCount++;
-              duplicatesRemovedCount++;
-              return null;
-            }
-            seenGlobal.add(key);
-          }
-
-        // Drop exact duplicate closed cut paths
-        if (path.role === 'cut' && path.closed && pts.length >= 3) {
-          const sig = closedPathSignature(panel, pts);
-          if (seenClosedSigs.has(sig)) {
-            fixedCount++;
-            duplicatesRemovedCount++;
-            return null;
-          }
-          seenClosedSigs.add(sig);
-        }
-
-        // Remove micro-segments (< 0.16 mm)
-        const filtered = [pts[0]];
-        for (let i = 1; i < pts.length; i++) {
-          const lastKept = filtered[filtered.length - 1];
-          if (Math.hypot(pts[i].x - lastKept.x, pts[i].y - lastKept.y) >= 0.16 || i === pts.length - 1) {
-            filtered.push(pts[i]);
-          } else {
-            fixedCount++;
-            microCleanedCount++;
-          }
-        }
-
-        // Guarantee exact closure vertex when path is already flagged closed and gap is tiny
-        if (path.closed && filtered.length >= 3) {
-          const f0 = filtered[0];
-          const fLast = filtered[filtered.length - 1];
-          const cGap = Math.hypot(f0.x - fLast.x, f0.y - fLast.y);
-          if (cGap > 0.002 && cGap <= 0.18) {
-            filtered[filtered.length - 1] = { x: f0.x, y: f0.y };
-          }
-        }
-
-        // Record segment keys of multi-point paths so single-line overlays get caught
-        if (path.role === 'cut' && filtered.length >= 3) {
-          for (let i = 1; i < filtered.length; i++) {
-            seenGlobal.add(
-              `s${pSheet}:${segKey(
-                panel.nestedX + filtered[i - 1].x,
-                panel.nestedY + filtered[i - 1].y,
-                panel.nestedX + filtered[i].x,
-                panel.nestedY + filtered[i].y
-              )}`
-            );
-          }
-        }
-
-        return { ...path, points: filtered };
-      })
-      .filter((p): p is NonNullable<typeof p> => p !== null);
-
-    // 2. Stitch multi-segment open cut contours (first strict 6 mm, then 12 mm if still open)
-    const openBeforeStitch = workingPaths.filter((p) => isOpenCutPath(p)).length;
-    if (openBeforeStitch > 0) {
-      let stitched = chainOpenContours(workingPaths, 6.0);
-      if (stitched.filter((p) => isOpenCutPath(p)).length > 1) {
-        stitched = chainOpenContours(stitched, 12.0);
-      }
-      if (stitched.length < workingPaths.length) {
-        const joinedDelta = workingPaths.length - stitched.length;
-        fixedCount += joinedDelta;
-        openStitchedCount += joinedDelta;
-      }
-      workingPaths = stitched;
-    }
-
-    // 3. Close single remaining open cut contours with gap <= 20.0 mm (guaranteeing 0.000 mm closure)
-    workingPaths = workingPaths.map((path) => {
-      if (path.role === 'cut' && path.points.length >= 3 && isOpenCutPath(path)) {
-        const pts = [...path.points];
-        const gap = Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y);
-        if (gap <= 20.0) {
-          if (gap <= 0.6) {
-            pts[pts.length - 1] = { x: pts[0].x, y: pts[0].y };
-          } else {
-            pts.push({ x: pts[0].x, y: pts[0].y });
-          }
-          fixedCount++;
-          openStitchedCount++;
-          return { ...path, points: pts, closed: true };
-        }
-      }
-      return path;
-    });
-
-    // Re-tag inner holes before cutout support analysis
-    workingPaths = tagInnerHoles(workingPaths);
-
-    // 4. Auto-fix FLOATING_ISLAND: insert solid stencil support bridges connecting islands to enclosing cutout!
-    let tempPanel: CadPanel = { ...panel, paths: workingPaths };
-    for (let pass = 0; pass < 12; pass++) {
-      const { floatingIslands } = analyzePanelCutouts(tempPanel, minSafeBridgeMm);
-      if (floatingIslands.length === 0) break;
-
-      const target = floatingIslands[0];
-      const holeIdx = tempPanel.paths.findIndex((p) => p.id === target.enclosingHolePathId);
-      const islandIdx = tempPanel.paths.findIndex((p) => p.id === target.islandPathId);
-      if (holeIdx < 0 || islandIdx < 0) break;
-
-      const holePath = tempPanel.paths[holeIdx];
-      const islandPath = tempPanel.paths[islandIdx];
-      const bridgedPts = insertStencilSupportBridge(
-        holePath.points,
-        islandPath.points,
-        stencilBridgeWidthMm
-      );
-
-      const updatedPaths = tempPanel.paths
-        .map((p, idx) =>
-          idx === holeIdx ? { ...p, points: bridgedPts, closed: true, isHole: true } : p
-        )
-        .filter((_, idx) => idx !== islandIdx);
-
-      tempPanel = { ...tempPanel, paths: tagInnerHoles(updatedPaths) };
-      fixedCount++;
-      bridgesCreatedCount++;
-    }
-
-    // 5. Auto-fix OVERLAPPING_CUTOUTS / too-thin bridges between adjacent holes
-    const { bridgeRisks } = analyzePanelCutouts(tempPanel, minSafeBridgeMm);
-    if (bridgeRisks.length > 0) {
-      const shrinkIds = new Set<string>();
-      for (const risk of bridgeRisks) {
-        shrinkIds.add(risk.pathBId);
-      }
-      tempPanel = {
-        ...tempPanel,
-        paths: tempPanel.paths.map((p) => {
-          if (!shrinkIds.has(p.id)) return p;
-          const b = getPathBounds(p.points);
-          const minSpan = Math.min(b.width, b.height);
-          if (minSpan < 2.2) return p;
-          const shrinkRatio = Math.max(0.76, (minSpan - minSafeBridgeMm * 1.15) / minSpan);
-          cutoutsSeparatedCount++;
-          fixedCount++;
-          const scaledPts = p.points.map((pt) => ({
-            x: Number((b.cx + (pt.x - b.cx) * shrinkRatio).toFixed(3)),
-            y: Number((b.cy + (pt.y - b.cy) * shrinkRatio).toFixed(3)),
-          }));
-          if (p.closed && scaledPts.length >= 3) {
-            scaledPts[scaledPts.length - 1] = { ...scaledPts[0] };
-          }
-          return {
-            ...p,
-            points: scaledPts,
-          };
-        }),
-      };
-    }
-
-    // 6. Auto-calibrate rectangular mortise slots (NEVER < thickness, always light positive clearance +0.10 mm!)
-    if (material && !isCalibrationOrTestPanel(tempPanel)) {
-      const targetSlotW = computeSafeSlotWidthMm(material.thicknessMm, 0.10);
-      tempPanel = {
-        ...tempPanel,
-        paths: tempPanel.paths.map((p) => {
-          if (p.role !== 'cut' || !p.isHole || !p.closed || p.points.length < 4 || p.points.length > 6) {
-            return p;
-          }
-          const b = getPathBounds(p.points);
-          const minDim = Math.min(b.width, b.height);
-          const maxDim = Math.max(b.width, b.height);
-          if (maxDim <= minDim * 1.8 || Math.abs(minDim - material.thicknessMm) >= 1.1) return p;
-          const clearanceOverMat = minDim - material.thicknessMm;
-          // Only adjust if undersized/too tight (< +0.03 mm) or excessively loose (> +0.55 mm)
-          if (clearanceOverMat >= 0.03 && clearanceOverMat <= 0.55) return p;
-
-          const scaleX = b.width < b.height ? targetSlotW / Math.max(0.1, b.width) : 1;
-          const scaleY = b.height <= b.width ? targetSlotW / Math.max(0.1, b.height) : 1;
-          slotsAdjustedCount++;
-          fixedCount++;
-          const adjusted = p.points.map((pt) => ({
-            x: Number((b.cx + (pt.x - b.cx) * scaleX).toFixed(3)),
-            y: Number((b.cy + (pt.y - b.cy) * scaleY).toFixed(3)),
-          }));
-          if (adjusted.length >= 3) {
-            const first = adjusted[0];
-            const last = adjusted[adjusted.length - 1];
-            if (Math.hypot(first.x - last.x, first.y - last.y) > 0.002) {
-              adjusted.push({ x: first.x, y: first.y });
-            } else {
-              adjusted[adjusted.length - 1] = { x: first.x, y: first.y };
-            }
-          }
-          return {
-            ...p,
-            points: adjusted,
-          };
-        }),
-      };
-    }
-
-    return tempPanel;
-    } catch {
-      return panel;
-    }
-  });
-
-  // 7. Auto re-nest across sheets if any panel exceeds sheet/bed bounds OR collides with another panel
   const effW = Math.min(sheetConfig.widthMm, machine.bedWidthMm);
   const effH = Math.min(sheetConfig.heightMm, machine.bedHeightMm);
-  const outOfBounds = cleaned.some(
-    (p) =>
-      !p.hidden &&
-      (p.nestedX < -0.05 ||
-        p.nestedY < -0.05 ||
-        p.nestedX + p.widthMm > effW + 0.05 ||
-        p.nestedY + p.heightMm > effH + 0.05)
-  );
 
-  // Check for panel-to-panel overlap on same sheet
-  let hasOverlap = false;
-  for (let i = 0; i < cleaned.length && !hasOverlap; i++) {
-    const a = cleaned[i];
-    if (a.hidden) continue;
-    for (let j = i + 1; j < cleaned.length; j++) {
-      const b = cleaned[j];
-      if (b.hidden || (a.sheetIndex ?? 0) !== (b.sheetIndex ?? 0)) continue;
-      const ox =
-        Math.min(a.nestedX + a.widthMm, b.nestedX + b.widthMm) - Math.max(a.nestedX, b.nestedX);
-      const oy =
-        Math.min(a.nestedY + a.heightMm, b.nestedY + b.heightMm) - Math.max(a.nestedY, b.nestedY);
-      if (ox > 0.35 && oy > 0.35) {
-        const polyA = getPanelOuterContourWorld(a);
-        const polyB = getPanelOuterContourWorld(b);
-        if (!polyA || !polyB || polygonsOverlapWorld(polyA, polyB)) {
-          hasOverlap = true;
-          break;
+  let cleaned: CadPanel[] = panels.map((p) => ({
+    ...p,
+    paths: (p.paths ?? []).map((path) => ({
+      ...path,
+      points: (path.points ?? []).map((pt) => ({ ...pt })),
+    })),
+  }));
+
+  // Multi-pass convergence loop (up to 3 passes so closing contours reveals & fixes downstream islands/micro-segments)
+  for (let passIdx = 0; passIdx < 3; passIdx++) {
+    let passFixed = 0;
+
+    // 1. Order-independent duplicate & backtrack-spur removal BEFORE contour chaining!
+    const dedupRes = stripDuplicateCutPaths(cleaned);
+    if (dedupRes.removedCount > 0) {
+      cleaned = dedupRes.panels;
+      duplicatesRemovedCount += dedupRes.removedCount;
+      fixedCount += dedupRes.removedCount;
+      passFixed += dedupRes.removedCount;
+    }
+
+    // 2. Cross-panel open contour stitching BEFORE overlap re-nesting!
+    const stitchRes = stitchOpenContoursAcrossPanels(cleaned, [0.5, 4.0, 12.0]);
+    if (stitchRes.stitchedCount > 0) {
+      cleaned = stitchRes.panels;
+      openStitchedCount += stitchRes.stitchedCount;
+      fixedCount += stitchRes.stitchedCount;
+      passFixed += stitchRes.stitchedCount;
+    }
+
+    // 3. Per-panel cleanup, closure, islands, bridges, slots, tiny holes, and thin walls
+    cleaned = cleaned.map((panel) => {
+      try {
+        let workingPaths = (panel.paths ?? [])
+          .map((path) => {
+            const pts = (path.points ?? []).filter(
+              (pt) => pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)
+            );
+            if (pts.length < 2) return null;
+
+            // Drop stray open cut noise lines (< 1.5 mm)
+            if (
+              isOpenCutPath(path) &&
+              pts.length === 2 &&
+              Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) < 1.5
+            ) {
+              fixedCount++;
+              passFixed++;
+              microCleanedCount++;
+              return null;
+            }
+
+            if (path.role === 'cut' && !isDecorativeSource(path.source)) {
+              const simplified = simplifyCollinearPoints(pts, Boolean(path.closed), 0.015);
+              const microRes = removeMicroSegments(simplified, Boolean(path.closed), 0.20);
+              if (microRes.removed > 0) {
+                fixedCount += microRes.removed;
+                passFixed += microRes.removed;
+                microCleanedCount += microRes.removed;
+              }
+              return { ...path, points: microRes.points };
+            }
+
+            return { ...path, points: pts };
+          })
+          .filter((p): p is NonNullable<typeof p> => p !== null);
+
+        // Stitch remaining intra-panel open cut contours (6 mm then 12 mm)
+        const openBeforeStitch = workingPaths.filter((p) => isOpenCutPath(p)).length;
+        if (openBeforeStitch > 0) {
+          let stitched = chainOpenContours(workingPaths, 6.0);
+          if (stitched.filter((p) => isOpenCutPath(p)).length > 1) {
+            stitched = chainOpenContours(stitched, 12.0);
+          }
+          if (stitched.length < workingPaths.length) {
+            const joinedDelta = workingPaths.length - stitched.length;
+            fixedCount += joinedDelta;
+            passFixed += joinedDelta;
+            openStitchedCount += joinedDelta;
+          }
+          workingPaths = stitched;
+        }
+
+        // Close single remaining open cut contours with gap <= 25.0 mm (0.000 mm closure)
+        workingPaths = workingPaths.map((path) => {
+          if (path.role === 'cut' && path.points.length >= 3 && isOpenCutPath(path)) {
+            const pts = [...path.points];
+            const gap = Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y);
+            if (gap <= 25.0) {
+              if (gap <= 0.6) {
+                pts[pts.length - 1] = { x: pts[0].x, y: pts[0].y };
+              } else {
+                pts.push({ x: pts[0].x, y: pts[0].y });
+              }
+              fixedCount++;
+              passFixed++;
+              openStitchedCount++;
+              return { ...path, points: pts, closed: true };
+            }
+          }
+          return path;
+        });
+
+        // Re-tag inner holes before cutout support analysis
+        workingPaths = tagInnerHoles(workingPaths);
+
+        // 4. Auto-fix FLOATING_ISLAND (up to 40 islands per panel)
+        let tempPanel: CadPanel = { ...panel, paths: workingPaths };
+        for (let islandPass = 0; islandPass < 40; islandPass++) {
+          const { floatingIslands } = analyzePanelCutouts(tempPanel, minSafeBridgeMm);
+          if (floatingIslands.length === 0) break;
+
+          const target = floatingIslands[0];
+          const holeIdx = tempPanel.paths.findIndex((p) => p.id === target.enclosingHolePathId);
+          const islandIdx = tempPanel.paths.findIndex((p) => p.id === target.islandPathId);
+          if (holeIdx < 0 || islandIdx < 0) break;
+
+          const holePath = tempPanel.paths[holeIdx];
+          const islandPath = tempPanel.paths[islandIdx];
+          const bridgedPts = insertStencilSupportBridge(
+            holePath.points,
+            islandPath.points,
+            stencilBridgeWidthMm
+          );
+
+          const updatedPaths = tempPanel.paths
+            .map((p, idx) =>
+              idx === holeIdx ? { ...p, points: bridgedPts, closed: true, isHole: true } : p
+            )
+            .filter((_, idx) => idx !== islandIdx);
+
+          tempPanel = { ...tempPanel, paths: tagInnerHoles(updatedPaths) };
+          fixedCount++;
+          passFixed++;
+          bridgesCreatedCount++;
+        }
+
+        // 5. Auto-fix OVERLAPPING_CUTOUTS (boolean union) & thin bridges (iterative separate/shrink)
+        const bridgeRes = repairPanelBridgeRisks(tempPanel, minSafeBridgeMm, thicknessMm);
+        if (bridgeRes.fixedCount > 0) {
+          tempPanel = bridgeRes.panel;
+          fixedCount += bridgeRes.fixedCount;
+          passFixed += bridgeRes.fixedCount;
+          cutoutsMergedCount += bridgeRes.mergedCount;
+          cutoutsSeparatedCount += bridgeRes.separatedCount;
+        }
+
+        // 6. Auto-calibrate true rectangular mortise slots (NEVER < thickness, always +0.10 mm clearance)
+        if (material && !isCalibrationOrTestPanel(tempPanel)) {
+          const targetSlotW = computeSafeSlotWidthMm(material.thicknessMm, 0.10);
+          tempPanel = {
+            ...tempPanel,
+            paths: tempPanel.paths.map((p) => {
+              if (
+                p.role !== 'cut' ||
+                !p.isHole ||
+                !p.closed ||
+                isDecorativeSource(p.source) ||
+                !isTrueRectangularSlot(p.points)
+              ) {
+                return p;
+              }
+              const b = getPathBounds(p.points);
+              const minDim = Math.min(b.width, b.height);
+              const maxDim = Math.max(b.width, b.height);
+              if (maxDim <= minDim * 1.8 || Math.abs(minDim - material.thicknessMm) >= 1.1) {
+                return p;
+              }
+              const clearanceOverMat = minDim - material.thicknessMm;
+              if (clearanceOverMat >= 0.03 && clearanceOverMat <= 0.55) return p;
+
+              slotsAdjustedCount++;
+              fixedCount++;
+              passFixed++;
+              return adjustSlotDimension(p, targetSlotW, undefined);
+            }),
+          };
+        }
+
+        // 7. Auto-convert TINY_HOLE (< 1.2 mm) to engrave & shift non-slot THIN_WALL holes inside safe margin
+        tempPanel = {
+          ...tempPanel,
+          paths: tempPanel.paths.map((p) => {
+            if (p.ignored || p.role !== 'cut' || !p.isHole) return p;
+            const b = getPathBounds(p.points);
+            if (Math.max(b.width, b.height) < 1.2 && Math.max(b.width, b.height) > 0.05) {
+              tinyHolesConvertedCount++;
+              fixedCount++;
+              passFixed++;
+              return { ...p, role: 'engrave', layerId: 'layer-engrave', isHole: false };
+            }
+            const isSlot =
+              !isCalibrationOrTestPanel(tempPanel) &&
+              !isDecorativeSource(p.source) &&
+              isTrueRectangularSlot(p.points) &&
+              Math.abs(Math.min(b.width, b.height) - thicknessMm) < 1.1;
+            if (!isSlot && !isTSlotBoltHole(p) && !isDecorativeSource(p.source)) {
+              const minMargin = Math.min(b.minX, b.minY, tempPanel.widthMm - b.maxX, tempPanel.heightMm - b.maxY);
+              if (minMargin < minSafeWall) {
+                const res = shiftHoleInsideMargins(p, tempPanel.widthMm, tempPanel.heightMm, minSafeWall + 0.15);
+                if (res.shifted) {
+                  thinWallsShiftedCount++;
+                  fixedCount++;
+                  passFixed++;
+                  return res.path;
+                }
+              }
+            }
+            return p;
+          }),
+        };
+
+        return tempPanel;
+      } catch {
+        return panel;
+      }
+    });
+
+    // 6B. Cross-panel Rule 10C slot length calibration (only when unambiguous tab exists within ±22%)
+    const allTabs: DetectedEdgeTab[] = [];
+    for (const panel of cleaned) {
+      allTabs.push(...extractPanelOrthogonalTabs(panel));
+    }
+    const panelsWithTabs = new Set(allTabs.map((t) => t.panelId));
+    if (panelsWithTabs.size >= 2) {
+      cleaned = cleaned.map((panel) => {
+        if (panel.hidden || isCalibrationOrTestPanel(panel)) return panel;
+        const otherTabs = allTabs.filter((t) => t.panelId !== panel.id);
+        if (otherTabs.length === 0) return panel;
+        return {
+          ...panel,
+          paths: panel.paths.map((p) => {
+            if (
+              p.ignored ||
+              p.role !== 'cut' ||
+              !p.isHole ||
+              !p.closed ||
+              isDecorativeSource(p.source) ||
+              !isTrueRectangularSlot(p.points)
+            ) {
+              return p;
+            }
+            const b = getPathBounds(p.points);
+            const minDim = Math.min(b.width, b.height);
+            const maxDim = Math.max(b.width, b.height);
+            if (maxDim < 6.5 || Math.abs(minDim - thicknessMm) >= 1.1) return p;
+            if (otherTabs.some((t) => Math.abs(t.widthMm - maxDim) <= 0.65)) return p;
+            let closest: DetectedEdgeTab | null = null;
+            let relDiff = Infinity;
+            for (const tab of otherTabs) {
+              const r = Math.abs(tab.widthMm - maxDim) / Math.max(tab.widthMm, maxDim);
+              if (r < relDiff) {
+                relDiff = r;
+                closest = tab;
+              }
+            }
+            if (closest && relDiff <= 0.22) {
+              slotLengthsCalibratedCount++;
+              fixedCount++;
+              passFixed++;
+              return adjustSlotDimension(p, undefined, closest.widthMm + 0.10);
+            }
+            return p;
+          }),
+        };
+      });
+    }
+
+    // 8. Re-nest across sheets if out of bounds OR overlapping (with 90° rotation if required to fit)
+    const outOfBounds = cleaned.some(
+      (p) =>
+        !p.hidden &&
+        (p.nestedX < -0.05 ||
+          p.nestedY < -0.05 ||
+          p.nestedX + p.widthMm > effW + 0.05 ||
+          p.nestedY + p.heightMm > effH + 0.05)
+    );
+
+    let hasOverlap = false;
+    for (let i = 0; i < cleaned.length && !hasOverlap; i++) {
+      const a = cleaned[i];
+      if (a.hidden) continue;
+      for (let j = i + 1; j < cleaned.length; j++) {
+        const b = cleaned[j];
+        if (b.hidden || (a.sheetIndex ?? 0) !== (b.sheetIndex ?? 0)) continue;
+        const ox =
+          Math.min(a.nestedX + a.widthMm, b.nestedX + b.widthMm) - Math.max(a.nestedX, b.nestedX);
+        const oy =
+          Math.min(a.nestedY + a.heightMm, b.nestedY + b.heightMm) - Math.max(a.nestedY, b.nestedY);
+        if (ox > 0.35 && oy > 0.35) {
+          const polyA = getPanelOuterContourWorld(a);
+          const polyB = getPanelOuterContourWorld(b);
+          if (!polyA || !polyB || polygonsOverlapWorld(polyA, polyB)) {
+            hasOverlap = true;
+            break;
+          }
         }
       }
     }
+
+    if (outOfBounds || hasOverlap) {
+      const needsRotation = cleaned.some(
+        (p) =>
+          !p.hidden &&
+          (p.widthMm > effW || p.heightMm > effH) &&
+          p.heightMm <= effW &&
+          p.widthMm <= effH
+      );
+      cleaned = packPanelsIntoSheets(
+        cleaned,
+        {
+          ...sheetConfig,
+          widthMm: effW,
+          heightMm: effH,
+        },
+        { allowRotation: needsRotation }
+      );
+      fixedCount++;
+      passFixed++;
+      sheetsRepacked = true;
+      if (needsRotation) rotatedForFit = true;
+      if (hasOverlap) hadOverlapOverall = true;
+    }
+
+    if (passFixed === 0) break;
+    const afterPassIssues = validatePanels(cleaned, evalMaterial, machine, sheetConfig);
+    if (!afterPassIssues.some((i) => i.autoFixable)) break;
   }
 
-  let sheetsRepacked = false;
-  if (outOfBounds || hasOverlap) {
-    cleaned = packPanelsIntoSheets(cleaned, {
-      ...sheetConfig,
-      widthMm: effW,
-      heightMm: effH,
-    });
-    fixedCount++;
-    sheetsRepacked = true;
-  }
+  const afterIssues = validatePanels(cleaned, evalMaterial, machine, sheetConfig);
+  const remainingCount = afterIssues.length;
+  const resolvedCount = Math.max(0, beforeCount - remainingCount);
 
   const fixDetails: string[] = [];
   if (openStitchedCount > 0) {
@@ -1069,27 +1316,211 @@ export function autoFixPanels(
       `${bridgesCreatedCount} ponte(s) de sustentação criada(s) (${stencilBridgeWidthMm.toFixed(1)} mm) para evitar miolos soltos`
     );
   }
+  if (cutoutsMergedCount > 0) {
+    fixDetails.push(`${cutoutsMergedCount} vazado(s) sobreposto(s) unido(s) via booleano`);
+  }
   if (cutoutsSeparatedCount > 0) {
-    fixDetails.push(`${cutoutsSeparatedCount} vazado(s) sobreposto(s) afastado(s)`);
+    fixDetails.push(`${cutoutsSeparatedCount} ponte(s) fina(s) entre vazados reforçada(s)`);
   }
   if (duplicatesRemovedCount > 0) {
-    fixDetails.push(`${duplicatesRemovedCount} linha(s) duplicada(s) removida(s)`);
+    fixDetails.push(`${duplicatesRemovedCount} linha(s) duplicada(s)/espora(s) removida(s)`);
   }
   if (slotsAdjustedCount > 0) {
     fixDetails.push(`${slotsAdjustedCount} rasgo(s) de encaixe calibrado(s) para kerf ${kerfMm.toFixed(2)} mm`);
+  }
+  if (slotLengthsCalibratedCount > 0) {
+    fixDetails.push(`${slotLengthsCalibratedCount} comprimento(s) de rasgo sincronizado(s) com abas correspondentes`);
+  }
+  if (tinyHolesConvertedCount > 0) {
+    fixDetails.push(`${tinyHolesConvertedCount} micro-furo(s) (< 1.2 mm) convertido(s) em gravação`);
+  }
+  if (thinWallsShiftedCount > 0) {
+    fixDetails.push(`${thinWallsShiftedCount} furo(s) afastado(s) da borda externa`);
   }
   if (microCleanedCount > 0) {
     fixDetails.push(`${microCleanedCount} micro-segmento(s) limpo(s)`);
   }
   if (sheetsRepacked) {
     fixDetails.push(
-      hasOverlap
-        ? 'Peças sobrepostas reorganizadas sem colisão nas chapas'
-        : 'Peças redistribuídas automaticamente dentro dos limites das chapas'
+      rotatedForFit
+        ? 'Peças reorganizadas e rotacionadas 90° para caber na chapa'
+        : hadOverlapOverall
+          ? 'Peças sobrepostas reorganizadas sem colisão nas chapas'
+          : 'Peças redistribuídas automaticamente dentro dos limites das chapas'
     );
   }
 
-  return { panels: cleaned, fixedCount, fixDetails };
+  return { panels: cleaned, fixedCount, fixDetails, resolvedCount, remainingCount };
+}
+
+/**
+ * Surgical single-issue auto-fixer invoked directly from an individual ValidationIssue card.
+ */
+export function autoFixSingleIssue(
+  panels: CadPanel[],
+  issue: ValidationIssue,
+  machine: MachineProfile,
+  sheetConfig: SheetConfig = DEFAULT_SHEET_CONFIG,
+  material?: MaterialPreset
+): AutoFixResult {
+  const evalMaterial = buildFallbackMaterial(material);
+  const beforeCount = validatePanels(panels, evalMaterial, machine, sheetConfig).length;
+
+  // Cross-panel rules run full autoFixPanels so stitching/packing/matching stays consistent
+  if (
+    issue.ruleCode === 'OUT_OF_SHEET' ||
+    issue.ruleCode === 'OUT_OF_BED' ||
+    issue.ruleCode === 'PANEL_OVERLAP' ||
+    issue.ruleCode === 'DUPLICATE_SEGMENT' ||
+    issue.ruleCode === 'JOINT_MISMATCH' ||
+    !issue.panelId
+  ) {
+    return autoFixPanels(panels, machine, sheetConfig, material);
+  }
+
+  const thicknessMm = evalMaterial.thicknessMm;
+  const minSafeBridgeMm = Math.max(1.0, thicknessMm * 0.35);
+  const minSafeWall = Math.max(1.4, thicknessMm * 0.45);
+  const stencilBridgeWidthMm = Math.max(2.0, thicknessMm * 0.78);
+  const targetSlotW = computeSafeSlotWidthMm(thicknessMm, 0.10);
+
+  let fixedCount = 0;
+  const fixDetails: string[] = [];
+
+  if (issue.ruleCode === 'OPEN_PATH') {
+    const stitchRes = stitchOpenContoursAcrossPanels(panels, [0.5, 4.0, 12.0]);
+    let next = stitchRes.panels;
+    if (stitchRes.stitchedCount > 0) {
+      fixedCount += stitchRes.stitchedCount;
+      fixDetails.push(`${stitchRes.stitchedCount} vetor(es) aberto(s) unido(s)`);
+    }
+    next = next.map((p) => {
+      if (p.id !== issue.panelId) return p;
+      const paths = p.paths
+        .map((path) => {
+          if (issue.pathId && path.id !== issue.pathId) return path;
+          if (!isOpenCutPath(path)) return path;
+          if (path.points.length === 2 && Math.hypot(path.points[1].x - path.points[0].x, path.points[1].y - path.points[0].y) < 1.5) {
+            fixedCount++;
+            fixDetails.push(`Ruído solto removido em "${p.label}"`);
+            return null;
+          }
+          const gap = Math.hypot(
+            path.points[0].x - path.points[path.points.length - 1].x,
+            path.points[0].y - path.points[path.points.length - 1].y
+          );
+          if (path.points.length >= 3 && gap <= 25.0) {
+            const pts = [...path.points];
+            if (gap <= 0.6) pts[pts.length - 1] = { ...pts[0] };
+            else pts.push({ ...pts[0] });
+            fixedCount++;
+            fixDetails.push(`Contorno fechado (0.00 mm) em "${p.label}"`);
+            return { ...path, points: pts, closed: true };
+          }
+          return path;
+        })
+        .filter((x): x is VectorPath => x !== null);
+      return { ...p, paths: tagInnerHoles(paths) };
+    });
+    const remainingCount = validatePanels(next, evalMaterial, machine, sheetConfig).length;
+    return {
+      panels: next,
+      fixedCount,
+      fixDetails,
+      resolvedCount: Math.max(0, beforeCount - remainingCount),
+      remainingCount,
+    };
+  }
+
+  const nextPanels = panels.map((p) => {
+    if (p.id !== issue.panelId) return p;
+    if (issue.ruleCode === 'FLOATING_ISLAND') {
+      const { floatingIslands } = analyzePanelCutouts(p, minSafeBridgeMm);
+      const target =
+        floatingIslands.find((f) => !issue.pathId || f.islandPathId === issue.pathId) ??
+        floatingIslands[0];
+      if (!target) return p;
+      const holeIdx = p.paths.findIndex((x) => x.id === target.enclosingHolePathId);
+      const islandIdx = p.paths.findIndex((x) => x.id === target.islandPathId);
+      if (holeIdx < 0 || islandIdx < 0) return p;
+      const bridgedPts = insertStencilSupportBridge(
+        p.paths[holeIdx].points,
+        p.paths[islandIdx].points,
+        stencilBridgeWidthMm
+      );
+      const updated = p.paths
+        .map((x, idx) => (idx === holeIdx ? { ...x, points: bridgedPts, closed: true, isHole: true } : x))
+        .filter((_, idx) => idx !== islandIdx);
+      fixedCount++;
+      fixDetails.push(`Ponte stencil (${stencilBridgeWidthMm.toFixed(1)} mm) criada em "${p.label}"`);
+      return { ...p, paths: tagInnerHoles(updated) };
+    }
+    if (issue.ruleCode === 'OVERLAPPING_CUTOUTS') {
+      const res = repairPanelBridgeRisks(p, minSafeBridgeMm, thicknessMm);
+      if (res.fixedCount > 0) {
+        fixedCount += res.fixedCount;
+        fixDetails.push(
+          res.mergedCount > 0
+            ? `Vazados sobrepostos unidos em "${p.label}"`
+            : `Ponte entre vazados reforçada em "${p.label}"`
+        );
+      }
+      return res.panel;
+    }
+    if (issue.ruleCode === 'MICRO_SEGMENT') {
+      const paths = p.paths.map((path) => {
+        if (issue.pathId && path.id !== issue.pathId) return path;
+        const r = removeMicroSegments(path.points, Boolean(path.closed), 0.20);
+        if (r.removed > 0) {
+          fixedCount += r.removed;
+          fixDetails.push(`${r.removed} micro-segmento(s) removido(s) em "${p.label}"`);
+        }
+        return { ...path, points: r.points };
+      });
+      return { ...p, paths };
+    }
+    if (issue.ruleCode === 'SLOT_KERF_MISMATCH') {
+      const paths = p.paths.map((path) => {
+        if (issue.pathId && path.id !== issue.pathId) return path;
+        if (!isTrueRectangularSlot(path.points)) return path;
+        fixedCount++;
+        fixDetails.push(`Rasgo calibrado para ${targetSlotW.toFixed(2)} mm em "${p.label}"`);
+        return adjustSlotDimension(path, targetSlotW, undefined);
+      });
+      return { ...p, paths };
+    }
+    if (issue.ruleCode === 'TINY_HOLE') {
+      const paths = p.paths.map((path) => {
+        if (issue.pathId && path.id !== issue.pathId) return path;
+        fixedCount++;
+        fixDetails.push(`Micro-furo convertido em gravação em "${p.label}"`);
+        return { ...path, role: 'engrave' as const, layerId: 'layer-engrave', isHole: false };
+      });
+      return { ...p, paths };
+    }
+    if (issue.ruleCode === 'THIN_WALL') {
+      const paths = p.paths.map((path) => {
+        if (issue.pathId && path.id !== issue.pathId) return path;
+        const r = shiftHoleInsideMargins(path, p.widthMm, p.heightMm, minSafeWall + 0.15);
+        if (r.shifted) {
+          fixedCount++;
+          fixDetails.push(`Furo afastado da borda externa em "${p.label}"`);
+        }
+        return r.path;
+      });
+      return { ...p, paths };
+    }
+    return p;
+  });
+
+  const remainingCount = validatePanels(nextPanels, evalMaterial, machine, sheetConfig).length;
+  return {
+    panels: nextPanels,
+    fixedCount,
+    fixDetails,
+    resolvedCount: Math.max(0, beforeCount - remainingCount),
+    remainingCount,
+  };
 }
 
 /**

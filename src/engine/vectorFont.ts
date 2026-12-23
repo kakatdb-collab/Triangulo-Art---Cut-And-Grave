@@ -132,6 +132,58 @@ function layerIdForRole(role: LayerRole): string {
   return 'layer-score';
 }
 
+function bendPointOnArc(
+  lx: number,
+  ly: number,
+  widthMm: number,
+  arcBendDeg?: number,
+  arcRadiusMm?: number
+): Point2D {
+  const rawBend = arcBendDeg ?? 0;
+  if (!Number.isFinite(rawBend) || Math.abs(rawBend) < 0.5 || widthMm < 1) {
+    return { x: lx, y: ly };
+  }
+  const bend = Math.max(-360, Math.min(360, rawBend));
+  const absSweep = (Math.abs(bend) * Math.PI) / 180;
+  const minR = Math.max(4, widthMm / (2 * Math.PI));
+  const r =
+    arcRadiusMm && Number.isFinite(arcRadiusMm) && arcRadiusMm >= minR
+      ? arcRadiusMm
+      : Math.max(minR, widthMm / Math.max(0.05, absSweep));
+  const theta = (lx / Math.max(1, widthMm)) * absSweep;
+
+  if (bend > 0) {
+    // Rainbow arch (ends drop down in screen +Y, center of circle below text)
+    const radial = Math.max(2, r - ly);
+    return {
+      x: radial * Math.sin(theta),
+      y: r - radial * Math.cos(theta),
+    };
+  }
+  // Smile curve (ends rise up in screen -Y, center of circle above text)
+  const radial = Math.max(2, r + ly);
+  return {
+    x: radial * Math.sin(theta),
+    y: -r + radial * Math.cos(theta),
+  };
+}
+
+function subdivideStrokeForArc(pts: Point2D[], arcBendDeg?: number): Point2D[] {
+  if (!arcBendDeg || Math.abs(arcBendDeg) < 0.5 || pts.length < 2) return pts;
+  const out: Point2D[] = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const d = Math.hypot(b.x - a.x, b.y - a.y);
+    const steps = d > 1.5 ? Math.min(12, Math.ceil(d / 1.5)) : 1;
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+    }
+  }
+  return out;
+}
+
 /**
  * Renders a CadTextElement into exact millimeter VectorPaths (sheet-space coordinates).
  */
@@ -153,8 +205,11 @@ export function buildTextElementPaths(el: CadTextElement): VectorPath[] {
     const sin = Math.sin(rad);
 
     const project = (nx: number, ny: number): Point2D => {
-      const lx = (nx - 0.5) * el.widthMm;
-      const ly = (ny - 0.5) * el.heightMm;
+      const rawLx = (nx - 0.5) * el.widthMm;
+      const rawLy = (ny - 0.5) * el.heightMm;
+      const bent = bendPointOnArc(rawLx, rawLy, el.widthMm, el.arcBendDeg, el.arcRadiusMm);
+      const lx = bent.x;
+      const ly = bent.y;
       if (Math.abs(el.rotationDeg) < 0.01) {
         return {
           x: Number((cx + lx).toFixed(3)),
@@ -227,17 +282,29 @@ export function buildTextElementPaths(el: CadTextElement): VectorPath[] {
     const gy0 = el.y;
 
     allStrokes.forEach((stroke, sIdx) => {
-      const worldPts = stroke.map(([ux, uy]) =>
-        rotatePoint(
+      const flatLocal = stroke.map(([ux, uy]) => ({
+        x: gx0 + ux * charW,
+        y: gy0 + uy * charH,
+      }));
+      const denseLocal = subdivideStrokeForArc(flatLocal, el.arcBendDeg);
+      const worldPts = denseLocal.map((lp) => {
+        const bent = bendPointOnArc(
+          lp.x - cx,
+          lp.y - cy,
+          el.widthMm,
+          el.arcBendDeg,
+          el.arcRadiusMm
+        );
+        return rotatePoint(
           {
-            x: Number((gx0 + ux * charW).toFixed(3)),
-            y: Number((gy0 + uy * charH).toFixed(3)),
+            x: Number((cx + bent.x).toFixed(3)),
+            y: Number((cy + bent.y).toFixed(3)),
           },
           cx,
           cy,
           rad
-        )
-      );
+        );
+      });
 
       if (el.fontStyle === 'single-stroke') {
         out.push({

@@ -39,10 +39,12 @@ import {
   Unplug,
   UploadCloud,
   Usb,
+  Wifi,
   Wrench,
   Zap,
 } from 'lucide-react';
 import {
+  CncRouter25DConfig,
   ConsoleLogEntry,
   CutErrorLogEntry,
   DetectedHardwareInfo,
@@ -59,8 +61,10 @@ import {
   RemoteControlCommand,
   RemoteCutJob,
   RemoteCutStation,
+  RotaryAxisConfig,
   SheetConfig,
   StartFromMode,
+  WifiControllerConfig,
 } from '../types/cad';
 import { grblController } from '../engine/grblController';
 import {
@@ -71,6 +75,13 @@ import { buildResumeGCodeProgram } from '../engine/cutRecoveryEngine';
 import { LaserRecommendation } from '../engine/laserAdvisor';
 import { buildDefaultGrblMacros } from '../data/grblEepromCatalog';
 import { EepromEditorModal } from './EepromEditorModal';
+import {
+  buildRotaryTestMacro,
+  computeRotaryMetrics,
+  DEFAULT_ROTARY_CONFIG,
+} from '../engine/rotaryEngine';
+import { DEFAULT_CNC_25D_CONFIG } from '../engine/cncRouter25DEngine';
+import { DEFAULT_WIFI_CONFIG, wifiGrblController } from '../engine/wifiController';
 
 const CUSTOM_MACROS_STORAGE_KEY = 'cutandgrave_grbl_macros_v1';
 
@@ -178,6 +189,13 @@ interface MachineControlPanelProps {
   onDeleteCutErrorLog?: (id: string) => void;
   onClearCutErrorLogs?: () => void;
   onExportCutErrorLogs?: () => void;
+  // Rotary Axis, CNC Router 2.5D & Lightweight Performance Mode
+  rotaryConfig?: RotaryAxisConfig;
+  onChangeRotaryConfig?: (next: RotaryAxisConfig) => void;
+  cnc25DConfig?: CncRouter25DConfig;
+  onChangeCnc25DConfig?: (next: CncRouter25DConfig) => void;
+  lightweightMode?: boolean;
+  onToggleLightweightMode?: (next: boolean) => void;
 }
 
 const ORIGIN_GRID: JobOriginAnchor[] = [
@@ -271,6 +289,12 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   onDeleteCutErrorLog,
   onClearCutErrorLogs,
   onExportCutErrorLogs,
+  rotaryConfig = DEFAULT_ROTARY_CONFIG,
+  onChangeRotaryConfig,
+  cnc25DConfig = DEFAULT_CNC_25D_CONFIG,
+  onChangeCnc25DConfig,
+  lightweightMode = false,
+  onToggleLightweightMode,
 }) => {
   const isRemoteMode = Boolean(remoteTargetStation);
   const [jogStep, setJogStep] = useState(10);
@@ -294,6 +318,13 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
   const [selectedCutLogId, setSelectedCutLogId] = useState<string | null>(null);
   const [rewindLines, setRewindLines] = useState<number>(5);
   const [showAllCutLogs, setShowAllCutLogs] = useState(false);
+  const [wifiOpen, setWifiOpen] = useState(false);
+  const [rotaryOpen, setRotaryOpen] = useState(false);
+  const [cncOpen, setCncOpen] = useState(false);
+  const [wifiCfg, setWifiCfg] = useState<WifiControllerConfig>(DEFAULT_WIFI_CONFIG);
+  const [wifiConnected, setWifiConnected] = useState(false);
+  const [wifiBusy, setWifiBusy] = useState(false);
+  const [wifiMsg, setWifiMsg] = useState<string | null>(null);
 
   const activeCutLog = useMemo(() => {
     if (cutErrorLogs.length === 0) return null;
@@ -2425,6 +2456,333 @@ export const MachineControlPanel: React.FC<MachineControlPanelProps> = ({
             <Send className="w-3 h-3" />
           </button>
         </form>
+      </div>
+
+      {/* Wi-Fi / FluidNC & MicroSD */}
+      <div className="shrink-0 rounded-lg border border-hairline surface-panel overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setWifiOpen((v) => !v)}
+          className="w-full px-3 py-2 flex items-center justify-between text-xs font-semibold hover:bg-white/5"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Wifi className={`w-3.5 h-3.5 ${wifiConnected ? 'text-emerald-400' : 'text-sky-400'}`} />
+            Wi-Fi / FluidNC & MicroSD
+          </span>
+          <span className="text-[10px] font-mono text-subtle">{wifiOpen ? '▲' : '▼'}</span>
+        </button>
+        {wifiOpen && (
+          <div className="px-3 pb-3 pt-1 border-t border-hairline space-y-2 text-[11px]">
+            <div className="grid grid-cols-[1fr_72px] gap-1.5">
+              <input
+                type="text"
+                value={wifiCfg.host}
+                onChange={(e) => setWifiCfg({ ...wifiCfg, host: e.target.value })}
+                placeholder="192.168.4.1"
+                className="px-2 py-1 rounded border border-hairline surface-elevated font-mono text-[11px]"
+              />
+              <input
+                type="number"
+                value={wifiCfg.wsPort}
+                onChange={(e) => setWifiCfg({ ...wifiCfg, wsPort: Number(e.target.value) || 81 })}
+                className="px-2 py-1 rounded border border-hairline surface-elevated font-mono text-[11px]"
+              />
+            </div>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                disabled={wifiBusy}
+                onClick={async () => {
+                  if (wifiConnected) {
+                    wifiGrblController.disconnect();
+                    setWifiConnected(false);
+                    setWifiMsg('Desconectado do Wi-Fi.');
+                    return;
+                  }
+                  setWifiBusy(true);
+                  const res = await wifiGrblController.connect(wifiCfg);
+                  setWifiConnected(res.ok);
+                  setWifiMsg(res.message);
+                  setWifiBusy(false);
+                }}
+                className={`flex-1 py-1.5 px-2 rounded border text-[10.5px] font-semibold ${
+                  wifiConnected
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                }`}
+              >
+                {wifiConnected ? 'Desconectar WS' : 'Conectar WebSocket'}
+              </button>
+              <button
+                type="button"
+                disabled={wifiBusy}
+                onClick={async () => {
+                  setWifiBusy(true);
+                  const res = await wifiGrblController.uploadGCodeToMicroSd(
+                    gcodeProgram.lines.join('\n'),
+                    'cutandgrave_job.nc',
+                    wifiCfg
+                  );
+                  setWifiMsg(res.message);
+                  setWifiBusy(false);
+                }}
+                className="flex-1 py-1.5 px-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[10.5px] font-semibold"
+              >
+                Enviar p/ MicroSD
+              </button>
+            </div>
+            {wifiMsg && <p className="text-[10px] text-subtle leading-snug">{wifiMsg}</p>}
+          </div>
+        )}
+      </div>
+
+      {/* Eixo Rotativo (Roletes / Mandril) */}
+      <div className="shrink-0 rounded-lg border border-hairline surface-panel overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setRotaryOpen((v) => !v)}
+          className="w-full px-3 py-2 flex items-center justify-between text-xs font-semibold hover:bg-white/5"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Repeat className={`w-3.5 h-3.5 ${rotaryConfig.enabled ? 'text-emerald-400' : 'text-amber-400'}`} />
+            Eixo Rotativo {rotaryConfig.enabled ? '(Ativo)' : ''}
+          </span>
+          <span className="text-[10px] font-mono text-subtle">{rotaryOpen ? '▲' : '▼'}</span>
+        </button>
+        {rotaryOpen && (() => {
+          const metrics = computeRotaryMetrics(rotaryConfig);
+          return (
+            <div className="px-3 pb-3 pt-1 border-t border-hairline space-y-2 text-[11px]">
+              <label className="flex items-center gap-2 cursor-pointer font-medium">
+                <input
+                  type="checkbox"
+                  checked={rotaryConfig.enabled}
+                  onChange={(e) =>
+                    onChangeRotaryConfig?.({ ...rotaryConfig, enabled: e.target.checked })
+                  }
+                  className="accent-emerald-500"
+                />
+                Habilitar G-Code Rotativo (copos, garrafas, cilindros)
+              </label>
+              <div className="grid grid-cols-2 gap-1.5">
+                <select
+                  value={rotaryConfig.mode}
+                  onChange={(e) =>
+                    onChangeRotaryConfig?.({
+                      ...rotaryConfig,
+                      mode: e.target.value as RotaryAxisConfig['mode'],
+                    })
+                  }
+                  className="px-2 py-1 rounded border border-hairline surface-elevated text-[11px]"
+                >
+                  <option value="roller">Roletes (Roller)</option>
+                  <option value="chuck">Mandril (Chuck)</option>
+                </select>
+                <select
+                  value={rotaryConfig.axis}
+                  onChange={(e) =>
+                    onChangeRotaryConfig?.({
+                      ...rotaryConfig,
+                      axis: e.target.value as RotaryAxisConfig['axis'],
+                    })
+                  }
+                  className="px-2 py-1 rounded border border-hairline surface-elevated text-[11px]"
+                >
+                  <option value="Y">Substituir eixo Y</option>
+                  <option value="A">Eixo dedicado A (°)</option>
+                </select>
+                <label className="flex flex-col text-[10px] text-subtle">
+                  Ø Peça (mm)
+                  <input
+                    type="number"
+                    min={5}
+                    max={400}
+                    value={rotaryConfig.objectDiameterMm}
+                    onChange={(e) =>
+                      onChangeRotaryConfig?.({
+                        ...rotaryConfig,
+                        objectDiameterMm: Math.max(5, Number(e.target.value) || 75),
+                      })
+                    }
+                    className="px-2 py-1 rounded border border-hairline surface-elevated font-mono text-[11px] text-[var(--text-primary)]"
+                  />
+                </label>
+                <label className="flex flex-col text-[10px] text-subtle">
+                  Ø Rolete (mm)
+                  <input
+                    type="number"
+                    min={4}
+                    max={100}
+                    value={rotaryConfig.rollerDiameterMm}
+                    onChange={(e) =>
+                      onChangeRotaryConfig?.({
+                        ...rotaryConfig,
+                        rollerDiameterMm: Math.max(4, Number(e.target.value) || 16),
+                      })
+                    }
+                    className="px-2 py-1 rounded border border-hairline surface-elevated font-mono text-[11px] text-[var(--text-primary)]"
+                  />
+                </label>
+              </div>
+              <div className="flex items-center justify-between text-[10px] font-mono text-subtle">
+                <span>Circunf.: {metrics.circumferenceMm.toFixed(1)}mm</span>
+                <span>Escala Y: {metrics.yScaleFactor.toFixed(3)}×</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const macro = buildRotaryTestMacro(rotaryConfig).join('\n');
+                  if (onRunMacro && machineState.connected) {
+                    onRunMacro('Teste Rotativo', macro);
+                  } else {
+                    navigator.clipboard?.writeText(macro).catch(() => {});
+                    setWifiMsg('Macro de teste rotativo copiada para a área de transferência.');
+                  }
+                }}
+                className="w-full py-1 px-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[10.5px] font-medium"
+              >
+                {machineState.connected ? 'Executar Teste de 1 Volta' : 'Copiar Macro de Teste (1 Volta)'}
+              </button>
+            </div>
+          );
+        })()}
+      </div>
+
+      {/* CNC Router 2.5D */}
+      <div className="shrink-0 rounded-lg border border-hairline surface-panel overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setCncOpen((v) => !v)}
+          className="w-full px-3 py-2 flex items-center justify-between text-xs font-semibold hover:bg-white/5"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Wrench className={`w-3.5 h-3.5 ${cnc25DConfig.enabled ? 'text-purple-400' : 'text-muted'}`} />
+            CNC Router 2.5D {cnc25DConfig.enabled ? '(Ativo)' : ''}
+          </span>
+          <span className="text-[10px] font-mono text-subtle">{cncOpen ? '▲' : '▼'}</span>
+        </button>
+        {cncOpen && (
+          <div className="px-3 pb-3 pt-1 border-t border-hairline space-y-2 text-[11px]">
+            <label className="flex items-center gap-2 cursor-pointer font-medium">
+              <input
+                type="checkbox"
+                checked={cnc25DConfig.enabled}
+                onChange={(e) =>
+                  onChangeCnc25DConfig?.({ ...cnc25DConfig, enabled: e.target.checked })
+                }
+                className="accent-purple-500"
+              />
+              Ativar mergulho Z multi-passe (Spindle / TTC 450)
+            </label>
+            <div className="grid grid-cols-2 gap-1.5 text-[10px] text-subtle">
+              <label className="flex flex-col">
+                Ø Fresa (mm)
+                <input
+                  type="number"
+                  min={0.5}
+                  max={12.7}
+                  step={0.125}
+                  value={cnc25DConfig.toolDiameterMm}
+                  onChange={(e) =>
+                    onChangeCnc25DConfig?.({
+                      ...cnc25DConfig,
+                      toolDiameterMm: Math.max(0.5, Number(e.target.value) || 3.175),
+                    })
+                  }
+                  className="px-2 py-1 rounded border border-hairline surface-elevated font-mono text-[11px] text-[var(--text-primary)]"
+                />
+              </label>
+              <label className="flex flex-col">
+                Prof. Total (mm)
+                <input
+                  type="number"
+                  min={0.5}
+                  max={30}
+                  step={0.5}
+                  value={cnc25DConfig.cutDepthMm}
+                  onChange={(e) =>
+                    onChangeCnc25DConfig?.({
+                      ...cnc25DConfig,
+                      cutDepthMm: Math.max(0.5, Number(e.target.value) || 3),
+                    })
+                  }
+                  className="px-2 py-1 rounded border border-hairline surface-elevated font-mono text-[11px] text-[var(--text-primary)]"
+                />
+              </label>
+              <label className="flex flex-col">
+                Passo Z (mm)
+                <input
+                  type="number"
+                  min={0.2}
+                  max={10}
+                  step={0.25}
+                  value={cnc25DConfig.stepdownMm}
+                  onChange={(e) =>
+                    onChangeCnc25DConfig?.({
+                      ...cnc25DConfig,
+                      stepdownMm: Math.max(0.2, Number(e.target.value) || 1.5),
+                    })
+                  }
+                  className="px-2 py-1 rounded border border-hairline surface-elevated font-mono text-[11px] text-[var(--text-primary)]"
+                />
+              </label>
+              <label className="flex flex-col">
+                Safe Z (mm)
+                <input
+                  type="number"
+                  min={2}
+                  max={25}
+                  step={1}
+                  value={cnc25DConfig.safeZMm}
+                  onChange={(e) =>
+                    onChangeCnc25DConfig?.({
+                      ...cnc25DConfig,
+                      safeZMm: Math.max(2, Number(e.target.value) || 5),
+                    })
+                  }
+                  className="px-2 py-1 rounded border border-hairline surface-elevated font-mono text-[11px] text-[var(--text-primary)]"
+                />
+              </label>
+            </div>
+            <label className="flex items-center gap-2 text-[10.5px] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cnc25DConfig.autoDogbones}
+                onChange={(e) =>
+                  onChangeCnc25DConfig?.({ ...cnc25DConfig, autoDogbones: e.target.checked })
+                }
+                className="accent-purple-500"
+              />
+              Alívios Dogbone automáticos em cantos 90°
+            </label>
+          </div>
+        )}
+      </div>
+
+      {/* Performance / Modo Leve */}
+      <div className="shrink-0 rounded-lg border border-hairline surface-panel px-3 py-2 flex items-center justify-between gap-2 text-xs">
+        <div>
+          <div className="font-semibold flex items-center gap-1.5">
+            <Gauge className="w-3.5 h-3.5 text-emerald-400" />
+            Modo Leve (Performance)
+          </div>
+          <p className="text-[10px] text-subtle">
+            {gcodeProgram.segments.length > 25000
+              ? `Sugerido: ${gcodeProgram.segments.length.toLocaleString()} segmentos G-Code ativos.`
+              : 'Reduz efeitos visuais p/ arquivos densos.'}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => onToggleLightweightMode?.(!lightweightMode)}
+          className={`px-2.5 py-1 rounded-full text-[10.5px] font-semibold border transition-colors ${
+            lightweightMode
+              ? 'border-emerald-500 bg-emerald-500/20 text-emerald-300'
+              : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+          }`}
+        >
+          {lightweightMode ? 'Ligado' : 'Desligado'}
+        </button>
       </div>
 
       <EepromEditorModal

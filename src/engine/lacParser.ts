@@ -15,6 +15,7 @@ import {
 } from '../types/cad';
 import {
   chainOpenContours,
+  decomposePathsIntoPanels,
   parseDxfToPanels,
   parseSvgToPanels,
   tagInnerHoles,
@@ -430,7 +431,7 @@ export async function parseLacToProject(
     }
 
     if (extractedPanels.length === 0 && jsonRawPaths.length > 0) {
-      extractedPanels.push(buildPanelFromRawPaths(jsonRawPaths, detectedTitle, 0));
+      extractedPanels.push(...decomposePathsIntoPanels(jsonRawPaths, detectedTitle));
     }
 
     // 1D. Check any XML files for embedded SVG / vector tags
@@ -502,7 +503,7 @@ export async function parseLacToProject(
       panels.push(...parseSvgToPanels(svgStrings[i], `${cleanName} #${i + 1}`));
     }
     if (panels.length === 0 && rawPaths.length > 0) {
-      panels.push(buildPanelFromRawPaths(rawPaths, cleanName, 0));
+      panels.push(...decomposePathsIntoPanels(rawPaths, cleanName));
     }
     if (panels.length === 0) {
       throw new Error('Nenhum vetor ou caminho de corte encontrado dentro deste .LAC JSON.');

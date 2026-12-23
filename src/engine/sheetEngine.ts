@@ -7,6 +7,7 @@ import {
   VectorPath,
 } from '../types/cad';
 import { buildArtworkElementPaths } from './artworkEngine';
+import { getPanelSheetTransform } from './cadToolsEngine';
 import { generatePatternPathsForPanel } from './patternEngine';
 import { buildTextElementPaths } from './vectorFont';
 
@@ -41,11 +42,20 @@ export interface AutoNestResult {
 export function rotatePanel90Deg(panel: CadPanel): CadPanel {
   const prevH = panel.heightMm;
   const prevW = panel.widthMm;
+  const st = getPanelSheetTransform(panel);
+  const [a, b, c, d] = st.m;
   return {
     ...panel,
     widthMm: prevH,
     heightMm: prevW,
     rotationDeg: ((panel.rotationDeg ?? 0) + 90) % 360,
+    sheetTransform: {
+      m: [-c, -d, a, b],
+      centerX: Number((prevH - st.centerY).toFixed(3)),
+      centerY: Number(st.centerX.toFixed(3)),
+      origW: st.origW,
+      origH: st.origH,
+    },
     paths: panel.paths.map((path) => ({
       ...path,
       points: path.points.map((pt) => ({
@@ -296,10 +306,40 @@ export function scalePanelGeometry(
   const sx = w / Math.max(0.01, panel.widthMm);
   const sy = h / Math.max(0.01, panel.heightMm);
 
+  let nextSheetTransform = panel.sheetTransform;
+  let nextRotationDeg = panel.rotationDeg;
+  if (panel.sheetTransform) {
+    const st = panel.sheetTransform;
+    const [a, b] = st.m;
+    if (Math.abs(a) > 0.99) {
+      nextSheetTransform = {
+        ...st,
+        centerX: Number((st.centerX * sx).toFixed(3)),
+        centerY: Number((st.centerY * sy).toFixed(3)),
+        origW: Number((st.origW * sx).toFixed(3)),
+        origH: Number((st.origH * sy).toFixed(3)),
+      };
+    } else if (Math.abs(b) > 0.99) {
+      nextSheetTransform = {
+        ...st,
+        centerX: Number((st.centerX * sx).toFixed(3)),
+        centerY: Number((st.centerY * sy).toFixed(3)),
+        origW: Number((st.origW * sy).toFixed(3)),
+        origH: Number((st.origH * sx).toFixed(3)),
+      };
+    } else {
+      // Non-uniform AABB scaling shears an obliquely rotated shape into a new canonical geometry
+      nextSheetTransform = undefined;
+      nextRotationDeg = 0;
+    }
+  }
+
   return {
     ...panel,
     widthMm: w,
     heightMm: h,
+    rotationDeg: nextRotationDeg,
+    sheetTransform: nextSheetTransform,
     paths: panel.paths.map((path) => ({
       ...path,
       points: path.points.map((pt) => ({

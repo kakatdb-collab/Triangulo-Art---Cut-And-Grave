@@ -44,6 +44,7 @@ import {
 } from '../engine/artworkEngine';
 import {
   computeOptimalPhotoRecipe,
+  generateWoodSamplePhotoDataUrl,
   PhotoOptimizationAnalysis,
 } from '../engine/photoEngraveOptimizer';
 import { PhotoEngraveAnalyzerCard, PhotoTuningValues } from './PhotoEngraveAnalyzerCard';
@@ -111,6 +112,7 @@ interface DesignStudioPanelProps {
   onDeleteArtwork: (id: string) => void;
   onCenterArtworkOnSelectedPanel: (id: string) => void;
   onApplyEngraveLayerParams?: (speedMmMin: number, powerPct: number, overscanMm?: number) => void;
+  onOpenCsvBatch?: () => void;
 }
 
 export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
@@ -146,6 +148,7 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
   onDeleteArtwork,
   onCenterArtworkOnSelectedPanel,
   onApplyEngraveLayerParams,
+  onOpenCsvBatch,
 }) => {
   const [subTab, setSubTab] = useState<'patterns' | 'artwork' | 'texts' | 'routing'>('patterns');
   const artworkFileRef = useRef<HTMLInputElement>(null);
@@ -445,77 +448,109 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
         reader.readAsDataURL(file);
       });
 
-      const img = await loadImageFromDataUrl(dataUrl);
-      const analysis = computeOptimalPhotoRecipe(img, material, machine);
-      const rec = analysis.recipe;
-
-      const defaultMode: Exclude<ArtworkImportMode, 'svg-vector'> = 'photo-scanline';
-      const processed = await processImageToNormalizedArtwork(img, {
-        mode: defaultMode,
-        threshold: rec.threshold,
-        invert: rec.invert,
-        scanlineDensity: rec.scanlineDensity,
-        contrast: rec.contrast,
-        brightness: rec.brightness,
-        gamma: rec.gamma,
-        sharpen: rec.sharpen,
-        dithering: rec.dithering,
-        material,
-      });
-
-      const maxW = targetPanel ? Math.max(24, targetPanel.widthMm * 0.72) : 95;
-      const maxH = targetPanel ? Math.max(24, targetPanel.heightMm * 0.72) : 95;
-      let w = maxW;
-      let h = w / processed.aspectRatio;
-      if (h > maxH) {
-        h = maxH;
-        w = h * processed.aspectRatio;
-      }
-      const x = targetPanel ? targetPanel.nestedX + (targetPanel.widthMm - w) / 2 : 24;
-      const y = targetPanel ? targetPanel.nestedY + (targetPanel.heightMm - h) / 2 : 24;
-
-      const artId = `art-${Date.now()}`;
-      setAnalysisByArtId((prev) => ({ ...prev, [artId]: analysis }));
-      if (processed.afterBins32) {
-        setAfterBinsByArtId((prev) => ({ ...prev, [artId]: processed.afterBins32! }));
-      }
-
-      const art: CadArtworkElement = {
-        id: artId,
-        name: cleanName,
-        sourceKind: 'image',
-        mode: defaultMode,
-        role: 'engrave',
-        x: Number(x.toFixed(1)),
-        y: Number(y.toFixed(1)),
-        widthMm: Number(w.toFixed(1)),
-        heightMm: Number(h.toFixed(1)),
-        aspectRatio: processed.aspectRatio,
-        rotationDeg: 0,
-        sheetIndex: targetPanel ? (targetPanel.sheetIndex ?? 0) : activeSheetIndex,
-        attachedPanelId: targetPanel?.id,
-        enabled: true,
-        threshold: rec.threshold,
-        invert: rec.invert,
-        scanlineDensity: rec.scanlineDensity,
-        contrast: rec.contrast,
-        brightness: rec.brightness,
-        gamma: rec.gamma,
-        sharpen: rec.sharpen,
-        dithering: rec.dithering,
-        recommendedDpi: rec.recommendedDpi,
-        recommendedSpeedMmMin: rec.recommendedSpeedMmMin,
-        recommendedPowerPct: rec.recommendedPowerPct,
-        analysisSummary: analysis.summary,
-        optimizedForKey: analysis.materialKey,
-        materialPreviewDataUrl: processed.materialPreviewDataUrl,
-        previewDataUrl: processed.previewDataUrl,
-        sourceDataUrl: dataUrl,
-        normalizedPaths: processed.normalizedPaths,
-      };
-      onAddArtwork(art);
+      await ingestRasterArtworkDataUrl(dataUrl, cleanName, targetPanel);
     } catch (err) {
       setArtworkError(err instanceof Error ? err.message : 'Erro ao processar imagem ou desenho.');
+    } finally {
+      setImportingArtwork(false);
+    }
+  };
+
+  const ingestRasterArtworkDataUrl = async (
+    dataUrl: string,
+    cleanName: string,
+    targetPanel?: CadPanel
+  ) => {
+    const img = await loadImageFromDataUrl(dataUrl);
+    const analysis = computeOptimalPhotoRecipe(img, material, machine);
+    const rec = analysis.recipe;
+
+    const defaultMode: Exclude<ArtworkImportMode, 'svg-vector'> = 'photo-scanline';
+    const processed = await processImageToNormalizedArtwork(img, {
+      mode: defaultMode,
+      threshold: rec.threshold,
+      invert: rec.invert,
+      scanlineDensity: rec.scanlineDensity,
+      contrast: rec.contrast,
+      brightness: rec.brightness,
+      gamma: rec.gamma,
+      sharpen: rec.sharpen,
+      dithering: rec.dithering,
+      dotGainCompPct: rec.dotGainCompPct,
+      localDetailPct: rec.localDetailPct,
+      woodPresetId: 'auto-wood',
+      material,
+    });
+
+    const maxW = targetPanel ? Math.max(24, targetPanel.widthMm * 0.72) : 95;
+    const maxH = targetPanel ? Math.max(24, targetPanel.heightMm * 0.72) : 95;
+    let w = maxW;
+    let h = w / processed.aspectRatio;
+    if (h > maxH) {
+      h = maxH;
+      w = h * processed.aspectRatio;
+    }
+    const x = targetPanel ? targetPanel.nestedX + (targetPanel.widthMm - w) / 2 : 24;
+    const y = targetPanel ? targetPanel.nestedY + (targetPanel.heightMm - h) / 2 : 24;
+
+    const artId = `art-${Date.now()}`;
+    setAnalysisByArtId((prev) => ({ ...prev, [artId]: analysis }));
+    if (processed.afterBins32) {
+      setAfterBinsByArtId((prev) => ({ ...prev, [artId]: processed.afterBins32! }));
+    }
+
+    const art: CadArtworkElement = {
+      id: artId,
+      name: cleanName,
+      sourceKind: 'image',
+      mode: defaultMode,
+      role: 'engrave',
+      x: Number(x.toFixed(1)),
+      y: Number(y.toFixed(1)),
+      widthMm: Number(w.toFixed(1)),
+      heightMm: Number(h.toFixed(1)),
+      aspectRatio: processed.aspectRatio,
+      rotationDeg: 0,
+      sheetIndex: targetPanel ? (targetPanel.sheetIndex ?? 0) : activeSheetIndex,
+      attachedPanelId: targetPanel?.id,
+      enabled: true,
+      threshold: rec.threshold,
+      invert: rec.invert,
+      scanlineDensity: rec.scanlineDensity,
+      contrast: rec.contrast,
+      brightness: rec.brightness,
+      gamma: rec.gamma,
+      sharpen: rec.sharpen,
+      dithering: rec.dithering,
+      dotGainCompPct: rec.dotGainCompPct,
+      localDetailPct: rec.localDetailPct,
+      woodPresetId: 'auto-wood',
+      recommendedDpi: rec.recommendedDpi,
+      recommendedSpeedMmMin: rec.recommendedSpeedMmMin,
+      recommendedPowerPct: rec.recommendedPowerPct,
+      analysisSummary: analysis.summary,
+      optimizedForKey: analysis.materialKey,
+      materialPreviewDataUrl: processed.materialPreviewDataUrl,
+      previewDataUrl: processed.previewDataUrl,
+      sourceDataUrl: dataUrl,
+      normalizedPaths: processed.normalizedPaths,
+    };
+    onAddArtwork(art);
+    onSelectArtwork(artId);
+  };
+
+  const handleLoadWoodSamplePhoto = async () => {
+    setImportingArtwork(true);
+    setArtworkError(null);
+    try {
+      const targetPanel =
+        panels.find((p) => p.id === selectedPanelId && (p.sheetIndex ?? 0) === activeSheetIndex) ??
+        panels.find((p) => p.id === 'panel-lid' && (p.sheetIndex ?? 0) === activeSheetIndex) ??
+        panels.find((p) => (p.sheetIndex ?? 0) === activeSheetIndex);
+      const dataUrl = generateWoodSamplePhotoDataUrl(320, 240);
+      await ingestRasterArtworkDataUrl(dataUrl, 'Foto Calibração Madeira', targetPanel);
+    } catch (err) {
+      setArtworkError(err instanceof Error ? err.message : 'Erro ao gerar foto de teste.');
     } finally {
       setImportingArtwork(false);
     }
@@ -536,6 +571,9 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
         | 'gamma'
         | 'sharpen'
         | 'dithering'
+        | 'dotGainCompPct'
+        | 'localDetailPct'
+        | 'woodPresetId'
         | 'recommendedDpi'
         | 'recommendedSpeedMmMin'
         | 'recommendedPowerPct'
@@ -558,6 +596,9 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
     const nextGamma = overrides.gamma ?? art.gamma ?? 1.1;
     const nextSharpen = overrides.sharpen ?? art.sharpen ?? 32;
     const nextDithering = overrides.dithering ?? art.dithering ?? 'jarvis';
+    const nextDotGain = overrides.dotGainCompPct ?? art.dotGainCompPct ?? 40;
+    const nextLocalDetail = overrides.localDetailPct ?? art.localDetailPct ?? 42;
+    const nextWoodPreset = overrides.woodPresetId ?? art.woodPresetId ?? 'auto-wood';
 
     setReprocessingId(art.id);
     try {
@@ -572,6 +613,9 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
         gamma: nextGamma,
         sharpen: nextSharpen,
         dithering: nextDithering,
+        dotGainCompPct: nextDotGain,
+        localDetailPct: nextLocalDetail,
+        woodPresetId: nextWoodPreset,
         material,
       });
       if (processed.afterBins32) {
@@ -589,6 +633,9 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
         gamma: nextGamma,
         sharpen: nextSharpen,
         dithering: nextDithering,
+        dotGainCompPct: nextDotGain,
+        localDetailPct: nextLocalDetail,
+        woodPresetId: nextWoodPreset,
         previewDataUrl: processed.previewDataUrl,
         materialPreviewDataUrl: processed.materialPreviewDataUrl,
         normalizedPaths: processed.normalizedPaths,
@@ -619,6 +666,9 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
         invert: rec.invert,
         dithering: rec.dithering,
         scanlineDensity: rec.scanlineDensity,
+        dotGainCompPct: rec.dotGainCompPct,
+        localDetailPct: rec.localDetailPct,
+        woodPresetId: 'auto-wood',
         recommendedDpi: rec.recommendedDpi,
         recommendedSpeedMmMin: rec.recommendedSpeedMmMin,
         recommendedPowerPct: rec.recommendedPowerPct,
@@ -1036,6 +1086,16 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
               : 'Importar Foto ou Desenho (JPG, PNG, SVG)'}
           </button>
 
+          <button
+            type="button"
+            disabled={importingArtwork}
+            onClick={() => void handleLoadWoodSamplePhoto()}
+            className="w-full py-2 px-3 rounded-lg border border-amber-500/45 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200 font-medium flex items-center justify-center gap-1.5 text-[11px] disabled:opacity-60"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+            Testar Foto de Calibração p/ Madeira (1-Clique)
+          </button>
+
           <div className="p-2.5 rounded-lg border border-hairline surface-elevated text-[11px] text-muted leading-relaxed">
             Aplique <strong>fotos, logotipos ou desenhos</strong> sobre tampas, placas ou qualquer peça do modelo como{' '}
             <strong className="text-blue-400">Gravação</strong> (sempre executada primeiro) ou{' '}
@@ -1262,6 +1322,7 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
                     optimizedForKey={selectedArtwork.optimizedForKey}
                     busy={reprocessingId === selectedArtwork.id}
                     showScanlineDensity={selectedArtwork.mode === 'photo-scanline'}
+                    physicalHeightMm={selectedArtwork.heightMm}
                     values={{
                       contrast: selectedArtwork.contrast ?? 18,
                       brightness: selectedArtwork.brightness ?? 0,
@@ -1271,6 +1332,9 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
                       invert: selectedArtwork.invert,
                       dithering: selectedArtwork.dithering ?? 'jarvis',
                       scanlineDensity: selectedArtwork.scanlineDensity,
+                      dotGainCompPct: selectedArtwork.dotGainCompPct ?? 40,
+                      localDetailPct: selectedArtwork.localDetailPct ?? 42,
+                      woodPresetId: selectedArtwork.woodPresetId ?? 'auto-wood',
                     }}
                     onChangeValues={(patch: Partial<PhotoTuningValues>) => {
                       void handleReprocessImageArtwork(selectedArtwork, patch);
@@ -2296,6 +2360,49 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
                     </select>
                   </div>
                 </div>
+
+                {/* Curved Text / Arc Bend */}
+                <div className="pt-2 border-t border-hairline space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-subtle font-medium">Curvatura / Texto em Arco (°)</span>
+                    <span className="font-mono text-[var(--accent)]">
+                      {Math.round(selectedText.arcBendDeg ?? 0)}°
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-360}
+                    max={360}
+                    step={5}
+                    value={selectedText.arcBendDeg ?? 0}
+                    onChange={(e) =>
+                      onUpdateText(selectedText.id, { arcBendDeg: Number(e.target.value) || 0 })
+                    }
+                    aria-label="Curvatura do texto em arco"
+                    className="w-full accent-[var(--accent)]"
+                  />
+                  <div className="grid grid-cols-4 gap-1">
+                    {[
+                      { label: 'Reto', deg: 0 },
+                      { label: 'Arco +90°', deg: 90 },
+                      { label: 'Arco -90°', deg: -90 },
+                      { label: '180°', deg: 180 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => onUpdateText(selectedText.id, { arcBendDeg: preset.deg })}
+                        className={`py-0.5 rounded border text-[9.5px] font-mono ${
+                          Math.round(selectedText.arcBendDeg ?? 0) === preset.deg
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
 
               <button
@@ -2306,6 +2413,17 @@ export const DesignStudioPanel: React.FC<DesignStudioPanelProps> = ({
                 <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
                 Centralizar na Peça Selecionada
               </button>
+
+              {onOpenCsvBatch && (
+                <button
+                  type="button"
+                  onClick={onOpenCsvBatch}
+                  className="w-full py-1.5 px-2.5 rounded border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-[11px] font-medium flex items-center justify-center gap-1.5"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Produção em Lote (CSV / Nomes)
+                </button>
+              )}
             </div>
           )}
         </div>

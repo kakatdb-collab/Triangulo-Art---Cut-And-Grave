@@ -13,10 +13,12 @@ import {
   MachineProfile,
   MaterialPreset,
   PhotoDitheringAlgorithm,
+  WoodPhotoPresetId,
 } from '../types/cad';
 import {
   DITHERING_LABELS,
   PhotoOptimizationAnalysis,
+  WOOD_PHOTO_PRESETS,
 } from '../engine/photoEngraveOptimizer';
 
 export interface PhotoTuningValues {
@@ -28,6 +30,9 @@ export interface PhotoTuningValues {
   invert: boolean;
   dithering: PhotoDitheringAlgorithm;
   scanlineDensity?: number;
+  dotGainCompPct?: number;
+  localDetailPct?: number;
+  woodPresetId?: WoodPhotoPresetId;
 }
 
 interface PhotoEngraveAnalyzerCardProps {
@@ -42,6 +47,7 @@ interface PhotoEngraveAnalyzerCardProps {
   optimizedForKey?: string;
   busy?: boolean;
   showScanlineDensity?: boolean;
+  physicalHeightMm?: number;
   onChangeValues: (patch: Partial<PhotoTuningValues>) => void;
   onAutoOptimize: () => void;
   onApplyEngraveLayerParams?: (speedMmMin: number, powerPct: number, overscanMm?: number) => void;
@@ -59,6 +65,7 @@ export const PhotoEngraveAnalyzerCard: React.FC<PhotoEngraveAnalyzerCardProps> =
   optimizedForKey,
   busy = false,
   showScanlineDensity = false,
+  physicalHeightMm,
   onChangeValues,
   onAutoOptimize,
   onApplyEngraveLayerParams,
@@ -226,6 +233,41 @@ export const PhotoEngraveAnalyzerCard: React.FC<PhotoEngraveAnalyzerCardProps> =
           </div>
         </div>
       )}
+
+      {/* Wood Engraving Quick Presets */}
+      <div className="space-y-1">
+        <span className="block text-[10px] text-subtle">Perfis de Gravação em Madeira</span>
+        <div className="flex flex-wrap gap-1">
+          {WOOD_PHOTO_PRESETS.map((preset) => {
+            const active = (values.woodPresetId ?? 'auto-wood') === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                disabled={busy}
+                title={preset.description}
+                onClick={() => {
+                  if (preset.id === 'auto-wood') {
+                    onAutoOptimize();
+                  } else {
+                    onChangeValues({
+                      ...preset.patch,
+                      woodPresetId: preset.id,
+                    });
+                  }
+                }}
+                className={`px-2 py-1 rounded border text-[10px] font-medium transition-colors disabled:opacity-50 ${
+                  active
+                    ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                    : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {preset.shortLabel}
+              </button>
+            );
+          })}
+        </div>
+      </div>
 
       {/* 1-Click Auto Optimize CTA */}
       <button
@@ -461,25 +503,71 @@ export const PhotoEngraveAnalyzerCard: React.FC<PhotoEngraveAnalyzerCardProps> =
             </div>
 
             {/* Optional Scanline Density */}
-            {showScanlineDensity && values.scanlineDensity !== undefined && (
-              <div className="space-y-0.5">
-                <div className="flex justify-between text-[10px]">
-                  <span className="text-muted">Densidade de Varredura</span>
-                  <span className="font-mono tabular-nums text-subtle">
-                    {values.scanlineDensity} linhas
-                  </span>
+            {showScanlineDensity && values.scanlineDensity !== undefined && (() => {
+              const density = Math.max(40, values.scanlineDensity);
+              const intervalMm = physicalHeightMm && physicalHeightMm > 0 ? physicalHeightMm / density : null;
+              const lpi = intervalMm && intervalMm > 0.01 ? Math.round(25.4 / intervalMm) : null;
+              return (
+                <div className="space-y-0.5">
+                  <div className="flex justify-between text-[10px]">
+                    <span className="text-muted">Densidade de Varredura</span>
+                    <span className="font-mono tabular-nums text-subtle">
+                      {density} linhas
+                      {intervalMm !== null && lpi !== null
+                        ? ` · ${intervalMm.toFixed(2)} mm/linha (${lpi} LPI)`
+                        : ''}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={50}
+                    max={220}
+                    step={5}
+                    value={Math.min(220, Math.max(50, density))}
+                    onChange={(e) => onChangeValues({ scanlineDensity: Number(e.target.value) })}
+                    className="w-full accent-[var(--accent)]"
+                  />
                 </div>
-                <input
-                  type="range"
-                  min={40}
-                  max={105}
-                  step={5}
-                  value={values.scanlineDensity}
-                  onChange={(e) => onChangeValues({ scanlineDensity: Number(e.target.value) })}
-                  className="w-full accent-[var(--accent)]"
-                />
+              );
+            })()}
+
+            {/* Anti-Charring / Thermal Dot-Gain Compensation */}
+            <div className="space-y-0.5">
+              <div className="flex justify-between text-[10px]">
+                <span className="text-muted">Anti-Carbonização / Ganho Térmico</span>
+                <span className="font-mono tabular-nums text-subtle">
+                  {values.dotGainCompPct ?? 0}%
+                </span>
               </div>
-            )}
+              <input
+                type="range"
+                min={0}
+                max={80}
+                step={2}
+                value={values.dotGainCompPct ?? 0}
+                onChange={(e) => onChangeValues({ dotGainCompPct: Number(e.target.value) })}
+                className="w-full accent-amber-400"
+              />
+            </div>
+
+            {/* Local Micro-Contrast Detail */}
+            <div className="space-y-0.5">
+              <div className="flex justify-between text-[10px]">
+                <span className="text-muted">Realce de Detalhes Locais</span>
+                <span className="font-mono tabular-nums text-subtle">
+                  {values.localDetailPct ?? 0}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={80}
+                step={2}
+                value={values.localDetailPct ?? 0}
+                onChange={(e) => onChangeValues({ localDetailPct: Number(e.target.value) })}
+                className="w-full accent-sky-400"
+              />
+            </div>
 
             {/* Invert toggle */}
             <label className="flex items-center gap-2 text-[11px] cursor-pointer pt-0.5">

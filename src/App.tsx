@@ -130,6 +130,7 @@ import {
 } from './engine/sheetEngine';
 import {
   autoFixPanels,
+  autoFixSingleIssue,
   calculateCostAndTime,
   evaluatePreCutSafetyGate,
   validatePanels,
@@ -146,10 +147,19 @@ import {
   computeLaserRecommendation,
   LaserJobContext,
 } from './engine/laserAdvisor';
-import { parseDxfToPanels, parseSvgToPanels } from './engine/cadParsers';
+import {
+  canSplitPanelIntoParts,
+  parseDxfToPanels,
+  parseSvgToPanels,
+  splitPanelIntoSeparateParts,
+} from './engine/cadParsers';
 import type { LacImportResult } from './engine/lacParser';
 import { autoReassemblePanels3D, ReassemblyMode } from './engine/projectReassembler';
-import type { UniversalImportResult } from './engine/universalImporter';
+import {
+  importExternalProjectBuffer,
+  importExternalProjectFile,
+  type UniversalImportResult,
+} from './engine/universalImporter';
 
 const SUPPORTED_IMPORT_ACCEPT =
   '.svg,.dxf,.lbrn,.lbrn2,.xcs,.lac,.rlc,.ai,.eps,.cdr,.pdf,.png,.jpg,.jpeg,.webp,.bmp,.json,.nc,.gcode,.gc';
@@ -212,6 +222,12 @@ import {
   subscribeLiveRelayFeeds,
   triggerServerWebPush,
 } from './lib/liveRelay';
+import {
+  publishLocalCompanionFeed,
+  renderProcessInspectionFrameSync,
+  subscribeLocalCompanionCameraCommands,
+  subscribeLocalCompanionJobCommands,
+} from './lib/localCompanionBridge';
 import {
   acknowledgeRemoteWorkspaceAction,
   cancelAndRemoveRemoteCutJob,
@@ -353,6 +369,28 @@ const AutosaveRecoveryModal = lazy(() =>
 const FloatingModuleWindow = lazy(() =>
   import('./components/FloatingModuleWindow').then((m) => ({ default: m.FloatingModuleWindow }))
 );
+const CsvBatchModal = lazy(() =>
+  import('./components/CsvBatchModal').then((m) => ({ default: m.CsvBatchModal }))
+);
+const SlotResizerModal = lazy(() =>
+  import('./components/SlotResizerModal').then((m) => ({ default: m.SlotResizerModal }))
+);
+const MeshSlicerModal = lazy(() =>
+  import('./components/MeshSlicerModal').then((m) => ({ default: m.MeshSlicerModal }))
+);
+import { DEFAULT_ROTARY_CONFIG } from './engine/rotaryEngine';
+import { applyDogbonesToPanel, DEFAULT_CNC_25D_CONFIG } from './engine/cncRouter25DEngine';
+import { runTrueShapeNestAsync } from './engine/cadWorkerClient';
+import type { CsvBatchResult } from './engine/csvBatchEngine';
+import type { MeshSliceResult } from './engine/meshSlicer3DEngine';
+import type { Mesh3DData } from './engine/threeMfParser';
+import type { SlotResizeResult } from './components/SlotResizerModal';
+import type {
+  CncRouter25DConfig,
+  RotaryAxisConfig,
+  ScrapFreeZone,
+  VectorPath,
+} from './types/cad';
 const DetachedModuleScreen = lazy(() =>
   import('./components/DetachedModuleScreen').then((m) => ({ default: m.DetachedModuleScreen }))
 );
@@ -521,6 +559,12 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   const [calibrationModalOpen, setCalibrationModalOpen] = useState(false);
   const [projectInfoOpen, setProjectInfoOpen] = useState(false);
   const [externalImportModalOpen, setExternalImportModalOpen] = useState(false);
+  const [csvBatchModalOpen, setCsvBatchModalOpen] = useState(false);
+  const [slotResizerModalOpen, setSlotResizerModalOpen] = useState(false);
+  const [meshSlicerModalOpen, setMeshSlicerModalOpen] = useState(false);
+  const [slicerInitialMesh, setSlicerInitialMesh] = useState<Mesh3DData | null>(null);
+  const [rotaryConfig, setRotaryConfig] = useState<RotaryAxisConfig>(DEFAULT_ROTARY_CONFIG);
+  const [cnc25DConfig, setCnc25DConfig] = useState<CncRouter25DConfig>(DEFAULT_CNC_25D_CONFIG);
   const [reassemblySummary, setReassemblySummary] = useState<string | null>(null);
   const [projectInfoPreview, setProjectInfoPreview] = useState<string | null>(null);
   const [projectInfoMeta, setProjectInfoMeta] = useState<ProjectInfoMetadata>({
@@ -2798,8 +2842,21 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         startFrom,
         jobOrigin,
         sheetHeightMm: sheetConfig.heightMm,
+        rotaryConfig,
+        cnc25DConfig,
+        materialKerfMm: material.kerfMm,
       }),
-    [activeSheetPanelsForGCode, layers, machine, startFrom, jobOrigin, sheetConfig.heightMm]
+    [
+      activeSheetPanelsForGCode,
+      layers,
+      machine,
+      startFrom,
+      jobOrigin,
+      sheetConfig.heightMm,
+      rotaryConfig,
+      cnc25DConfig,
+      material.kerfMm,
+    ]
   );
 
   const preCutGate = useMemo(
@@ -3424,6 +3481,125 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     );
   };
 
+  const handleTrueShapeNest = async () => {
+    pushHistory();
+    const res = await runTrueShapeNestAsync(panels, sheetConfig);
+    setPanels(res.panels);
+    setMinSheetCount(1);
+    const total = getTotalSheetCount(res.panels, textElements, artworkElements);
+    if (activeSheetIndex >= total) setActiveSheetIndex(0);
+    const saved = res.savedAreaPct > 0 ? ` · ${res.savedAreaPct.toFixed(1)}% menor área` : '';
+    const nested = res.nestedInHolesCount > 0 ? ` · ${res.nestedInHolesCount} em furo interno` : '';
+    notify(
+      `True-Shape Nesting: ${total} chapa${total > 1 ? 's' : ''} · ${res.utilizationPct.toFixed(1)}%${saved}${nested}.`
+    );
+  };
+
+  const handleUpdatePanelPaths = (panelId: string, nextPaths: VectorPath[]) => {
+    setPanels((prev) =>
+      prev.map((p) => (p.id === panelId ? { ...p, paths: nextPaths } : p))
+    );
+  };
+
+  const handleApplyCsvBatch = (result: CsvBatchResult) => {
+    pushHistory();
+    setPanels(result.panels);
+    setTextElements([]);
+    setSelectedTextId(null);
+    setSourceType('imported-cad');
+    setActiveSheetIndex(0);
+    setProjectName(`${projectName} (Lote ${result.copiesCreated}x)`);
+    notify(
+      `Lote CSV gerado: ${result.copiesCreated} cópia(s) distribuída(s) em ${result.sheetsUsed} chapa(s).`
+    );
+  };
+
+  const handleApplySlotResize = (result: SlotResizeResult, targetThicknessMm: number) => {
+    pushHistory();
+    setPanels(result.panels);
+    const matchedMat = materials.find(
+      (m) =>
+        m.category === material.category &&
+        Math.abs(m.thicknessMm - targetThicknessMm) < 0.08
+    );
+    if (matchedMat) {
+      handleSelectMaterial(matchedMat);
+    }
+    notify(`${result.summary}`);
+  };
+
+  const handleApplySlicedMesh3D = (result: MeshSliceResult, label: string) => {
+    pushHistory();
+    setPanels(result.panels);
+    setTextElements([]);
+    setArtworkElements([]);
+    setSourceType('imported-cad');
+    setActiveSheetIndex(0);
+    setProjectName(label);
+    setViewportMode('split');
+    notify(
+      `Fatiador 3D: ${result.slicesCount} peça(s) gerada(s) em modo ${result.mode === 'waffle' ? 'Waffle' : 'Camadas'}.`
+    );
+  };
+
+  const handleApplyDogbonesSelected = () => {
+    const ids = activeSelectedIds.length > 0 ? activeSelectedIds : selectedPanelId ? [selectedPanelId] : [];
+    if (ids.length === 0) return;
+    pushHistory();
+    let totalAdded = 0;
+    setPanels((prev) =>
+      prev.map((p) => {
+        if (!ids.includes(p.id)) return p;
+        const res = applyDogbonesToPanel(p, cnc25DConfig.toolDiameterMm);
+        totalAdded += res.reliefsAdded;
+        return res.panel;
+      })
+    );
+    notify(
+      totalAdded > 0
+        ? `CNC Dogbones: ${totalAdded} alívio(s) inserido(s) p/ fresa Ø${cnc25DConfig.toolDiameterMm}mm.`
+        : 'Nenhum canto interno 90° elegível encontrado na peça selecionada.'
+    );
+  };
+
+  const handleNestIntoScrapZones = async (zones: ScrapFreeZone[]) => {
+    if (zones.length === 0) return;
+    pushHistory();
+    const res = await runTrueShapeNestAsync(panels, sheetConfig, zones);
+    setPanels(res.panels);
+    setActiveSheetIndex(0);
+    notify(`Modo Retalho: peças encaixadas nas ${zones.length} zona(s) livres detectadas.`);
+  };
+
+  const handleAddTextToFace3D = (panelId: string) => {
+    const panel = panels.find((p) => p.id === panelId);
+    setSelectedPanelId(panelId);
+    setSelectedPanelIds([panelId]);
+    setActiveTab('studio');
+    if (panel) {
+      const tw = Math.min(Math.max(20, panel.widthMm * 0.65), 80);
+      const th = Math.min(Math.max(8, panel.heightMm * 0.25), 18);
+      const nextText: CadTextElement = {
+        id: `txt-${Date.now()}`,
+        text: 'TEXTO',
+        x: Number((panel.nestedX + (panel.widthMm - tw) * 0.5).toFixed(1)),
+        y: Number((panel.nestedY + (panel.heightMm - th) * 0.5).toFixed(1)),
+        widthMm: Number(tw.toFixed(1)),
+        heightMm: Number(th.toFixed(1)),
+        rotationDeg: 0,
+        role: 'engrave',
+        fontStyle: 'single-stroke',
+        enabled: true,
+        sheetIndex: panel.sheetIndex ?? activeSheetIndex,
+      };
+      setTextElements((prev) => [...prev, nextText]);
+      setSelectedTextId(nextText.id);
+      setViewportMode('split');
+    } else {
+      handleAddText();
+    }
+  };
+
   const handleAddSheet = () => {
     const nextTotal = sheetCount + 1;
     setMinSheetCount(nextTotal);
@@ -3527,7 +3703,6 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
           // Fall through to universal importer
         }
       }
-      const { importExternalProjectFile } = await import('./engine/universalImporter');
       const res = await importExternalProjectFile(file);
       handleImportUniversalResult(res, res.panels.length > 1 ? 'split' : '2d');
     } catch (err) {
@@ -3651,6 +3826,62 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     setPanels((prev) =>
       prev.map((p) => (!idSet.has(p.id) || p.locked ? p : rotatePanelByDegrees(p, deltaDeg)))
     );
+  };
+
+  const handleRotateSinglePanel = (panelId: string, deltaDeg: number) => {
+    pushHistory();
+    setPanels((prev) =>
+      prev.map((p) => (p.id === panelId && !p.locked ? rotatePanelByDegrees(p, deltaDeg) : p))
+    );
+  };
+
+  const handleTogglePatternOnPanel = (panelId: string) => {
+    const target = panels.find((p) => p.id === panelId);
+    if (!target || target.locked) return;
+    setSelectedPanelId(panelId);
+    setSelectedPanelIds([panelId]);
+    setPatternConfig((prev) => {
+      const has = prev.enabled && prev.targetPanelIds.includes(panelId);
+      if (has) {
+        const nextTargets = prev.targetPanelIds.filter((id) => id !== panelId);
+        notify(`Pattern removido de "${target.label}".`);
+        return {
+          ...prev,
+          enabled: nextTargets.length > 0,
+          targetPanelIds: nextTargets,
+        };
+      }
+      const nextTargets = prev.enabled
+        ? Array.from(new Set([...prev.targetPanelIds, panelId]))
+        : [panelId];
+      notify(`Pattern ativado em "${target.label}" — ajuste o estilo na aba Estúdio.`);
+      return {
+        ...prev,
+        enabled: true,
+        targetPanelIds: nextTargets,
+      };
+    });
+  };
+
+  const handleSplitPanelIntoParts = (panelId?: string) => {
+    const targetId = panelId ?? activeSelectedPanels[0]?.id;
+    if (!targetId) return;
+    const target = panels.find((p) => p.id === targetId);
+    if (!target || target.locked) return;
+    const parts = splitPanelIntoSeparateParts(target);
+    if (parts.length <= 1) {
+      notify('Esta peça não possui múltiplos contornos independentes para separar.');
+      return;
+    }
+    pushHistory();
+    setPanels((prev) => {
+      const idx = prev.findIndex((p) => p.id === targetId);
+      if (idx === -1) return prev;
+      return [...prev.slice(0, idx), ...parts, ...prev.slice(idx + 1)];
+    });
+    setSelectedPanelId(parts[0].id);
+    setSelectedPanelIds(parts.map((p) => p.id));
+    notify(`Peça separada em ${parts.length} objetos individuais!`);
   };
 
   const handleApplyCornerRadiusAction = (radiusMm: number) => {
@@ -4505,6 +4736,9 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         startFrom,
         jobOrigin,
         sheetHeightMm: sheetConfig.heightMm,
+        rotaryConfig,
+        cnc25DConfig,
+        materialKerfMm: material.kerfMm,
       });
       const freshGate = evaluatePreCutSafetyGate({
         validationIssues: validatePanels(effectivePanelsFull, material, nextMachine, sheetConfig),
@@ -4617,13 +4851,16 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   const handleImportPanels = (imported: CadPanel[], name: string, rawSvg?: string) => {
     pushHistory();
+    const expanded =
+      imported.length === 1 ? splitPanelIntoSeparateParts(imported[0]) : imported;
     const { panels: assembled, report } = autoReassemblePanels3D(
-      imported,
+      expanded,
       material.thicknessMm,
       'auto'
     );
     const packed = packPanelsIntoSheets(assembled, sheetConfig);
     setPanels(packed);
+    setShowObjectsPanel(true);
     setTextElements([]);
     setArtworkElements([]);
     setPatternConfig(DEFAULT_PATTERN_CONFIG);
@@ -4685,10 +4922,15 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       setSourceType('imported-cad');
     }
 
-    let assembledPanels = res.panels;
+    const basePanels =
+      !res.preserveExisting3D && res.panels.length === 1
+        ? splitPanelIntoSeparateParts(res.panels[0])
+        : res.panels;
+
+    let assembledPanels = basePanels;
     let summaryText = res.summary;
     if (!res.preserveExisting3D) {
-      const auto = autoReassemblePanels3D(res.panels, effectiveThickness, 'auto');
+      const auto = autoReassemblePanels3D(basePanels, effectiveThickness, 'auto');
       assembledPanels = auto.panels;
       summaryText = auto.report.summary;
     }
@@ -4698,6 +4940,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       : packPanelsIntoSheets(assembledPanels, targetSheet);
 
     setPanels(nextPanels);
+    setShowObjectsPanel(true);
     setSelectedPanelId(nextPanels[0]?.id ?? null);
     setSelectedPanelIds(nextPanels[0] ? [nextPanels[0].id] : []);
     setLastFixDetails([]);
@@ -4818,11 +5061,17 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
     setProjectReferenceContext(referenceContext ?? EMPTY_PROJECT_REFERENCE_CONTEXT);
 
+    const expandedImported =
+      !result.preserveExisting3D && importedPanels.length === 1
+        ? splitPanelIntoSeparateParts(importedPanels[0])
+        : importedPanels;
+
     const finalPanels = autoNest2D
-      ? packPanelsIntoSheets(importedPanels, targetSheet)
-      : importedPanels;
+      ? packPanelsIntoSheets(expandedImported, targetSheet)
+      : expandedImported;
 
     setPanels(finalPanels);
+    setShowObjectsPanel(true);
     setSelectedPanelId(finalPanels[0]?.id ?? null);
     setSelectedPanelIds(finalPanels[0] ? [finalPanels[0].id] : []);
     setLastFixDetails([]);
@@ -4891,9 +5140,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     const nextPanels =
       res.sourceFormat === 'cutandgrave-lac'
         ? res.panels
-        : packPanelsIntoSheets(res.panels, targetSheet);
+        : packPanelsIntoSheets(
+            res.panels.length === 1 ? splitPanelIntoSeparateParts(res.panels[0]) : res.panels,
+            targetSheet
+          );
 
     setPanels(nextPanels);
+    setShowObjectsPanel(true);
     setSelectedPanelId(nextPanels[0]?.id ?? null);
     setSelectedPanelIds(nextPanels[0] ? [nextPanels[0].id] : []);
     setLastFixDetails([]);
@@ -5037,27 +5290,34 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   const handleAutoFix = () => {
     try {
-      const { panels: fixed, fixedCount, fixDetails } = autoFixPanels(
+      const { panels: fixed, fixedCount, fixDetails, resolvedCount, remainingCount } = autoFixPanels(
         panels,
         machine,
         sheetConfig,
         material
       );
-      if (fixedCount > 0) {
+      if (fixedCount > 0 || resolvedCount > 0) {
         pushHistory();
         setPanels(fixed);
-        setLastFixDetails(fixDetails);
+        const totalBefore = resolvedCount + remainingCount;
+        const summaryLine =
+          totalBefore > 0
+            ? `${resolvedCount} de ${totalBefore} problema(s) resolvido(s)`
+            : `${fixedCount} ajuste(s) geométrico(s) aplicado(s)`;
+        setLastFixDetails(
+          fixDetails.length > 0 ? [summaryLine, ...fixDetails] : [summaryLine]
+        );
         setFocusedIssueId(null);
         setFocusedErrorPanelId(null);
         notify(
-          fixDetails.length > 0
-            ? `Auto-Corrigir: ${fixDetails.join(' · ')}.`
-            : `Auto-correção aplicou ${fixedCount} ajuste(s) geométrico(s).`
+          remainingCount === 0
+            ? `Auto-Corrigir: ${summaryLine}! Tudo pronto para o corte.`
+            : `Auto-Corrigir: ${summaryLine} · ${remainingCount} pendente(s) para revisão.`
         );
         void logUserActivity({
           category: 'validator',
           action: 'validator.auto_fix',
-          summary: `Auto-correção aplicou ${fixedCount} ajuste(s) em "${projectName}"`,
+          summary: `Auto-correção resolveu ${resolvedCount} problema(s) (${fixedCount} ajuste(s)) em "${projectName}"`,
           details: fixDetails.join('; '),
           instanceId,
         });
@@ -5070,6 +5330,51 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       const msg = err instanceof Error ? err.message : 'Falha inesperada na correção automática.';
       notify(`Erro ao auto-corrigir: ${msg} — você pode corrigir manualmente ou liberar o corte mesmo assim.`);
     }
+  };
+
+  const handleFixSingleIssue = (issue: ValidationIssue) => {
+    try {
+      const { panels: fixed, fixedCount, fixDetails, resolvedCount, remainingCount } =
+        autoFixSingleIssue(panels, issue, machine, sheetConfig, material);
+      if (fixedCount > 0 || resolvedCount > 0) {
+        pushHistory();
+        setPanels(fixed);
+        setLastFixDetails(
+          fixDetails.length > 0
+            ? fixDetails
+            : [`"${issue.title}" corrigido (${remainingCount} pendente(s)).`]
+        );
+        if (focusedIssueId === issue.id) {
+          setFocusedIssueId(null);
+          setFocusedErrorPanelId(null);
+        }
+        notify(
+          fixDetails[0] ?? `Correção aplicada (${resolvedCount} resolvido(s), ${remainingCount} pendente(s)).`
+        );
+      } else {
+        notify('Este alerta não pôde ser corrigido automaticamente. Tente ajustar manualmente no 2D.');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao corrigir este item.';
+      notify(`Erro ao corrigir alerta: ${msg}`);
+    }
+  };
+
+  const handleApplyDetectedThickness = (thicknessMm: number) => {
+    const safeT = Math.max(0.5, Math.min(25, Number(thicknessMm.toFixed(2))));
+    const exactPreset = materials.find(
+      (m) => m.category === material.category && Math.abs(m.thicknessMm - safeT) < 0.08
+    );
+    const nextMat: MaterialPreset = exactPreset
+      ? exactPreset
+      : {
+          ...material,
+          thicknessMm: safeT,
+          name: `${material.name.replace(/\s*\d+([.,]\d+)?\s*mm/i, '').trim()} ${safeT.toFixed(1)}mm`,
+        };
+    setMaterial(nextMat);
+    setLastFixDetails([`Espessura do material ajustada para ${safeT.toFixed(2)} mm (${nextMat.name}).`]);
+    notify(`Material ajustado para ${safeT.toFixed(2)} mm (${nextMat.name}).`);
   };
 
   const handleLassoWeld = (lassoPolygonMm: Point2D[]) => {
@@ -6590,6 +6895,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
   // (Works seamlessly on Desktop Remote Control, iPhone Safari, and Vercel!)
   // ============================================================================
   const liveFeedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const snapshotImgCacheRef = useRef<{ url: string; img: HTMLImageElement } | null>(null);
   const lastPublishedLiveGcodeSigRef = useRef<string>('');
   const liveFeedStateRef = useRef({
     instanceLabel,
@@ -6605,6 +6911,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     cameraDeviceId: cameraOverlay.deviceId,
     cameraSourceType: cameraOverlay.sourceType,
     cameraStreamUrl: cameraOverlay.streamUrl,
+    cameraSnapshotDataUrl: cameraOverlay.snapshotDataUrl,
   });
   liveFeedStateRef.current = {
     instanceLabel,
@@ -6620,51 +6927,79 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     cameraDeviceId: cameraOverlay.deviceId,
     cameraSourceType: cameraOverlay.sourceType,
     cameraStreamUrl: cameraOverlay.streamUrl,
+    cameraSnapshotDataUrl: cameraOverlay.snapshotDataUrl,
   };
+
+  useEffect(() => {
+    const url = cameraOverlay.snapshotDataUrl;
+    if (!url) {
+      snapshotImgCacheRef.current = null;
+      return;
+    }
+    if (snapshotImgCacheRef.current?.url === url) return;
+    const img = new Image();
+    img.onload = () => {
+      snapshotImgCacheRef.current = { url, img };
+    };
+    img.src = url;
+  }, [cameraOverlay.snapshotDataUrl]);
 
   const captureCompactWebcamFrame = (
     maxW = 640,
     quality = 0.58,
-    maxBytes = 160_000
+    maxBytes = 160_000,
+    allowVirtualFallback = false
   ): string | undefined => {
-    const vid = webcamVideoRef.current;
-    const urlImg = cameraUrlImgRef.current;
-    const useVid = Boolean(
-      vid && liveFeedStateRef.current.webcamActive && vid.readyState >= 2 && vid.videoWidth > 0
-    );
-    const useUrl = Boolean(
-      !useVid &&
-        liveFeedStateRef.current.cameraSourceType === 'url' &&
-        liveFeedStateRef.current.cameraStreamUrl &&
-        urlImg &&
-        urlImg.complete &&
-        urlImg.naturalWidth > 0
-    );
-    if (!useVid && !useUrl) {
-      return undefined;
-    }
-    const srcW = useVid ? vid!.videoWidth : urlImg!.naturalWidth;
-    const srcH = useVid ? vid!.videoHeight : urlImg!.naturalHeight;
+    const s = liveFeedStateRef.current;
+    const isCutting = Boolean(s.machineState.jobRunning || s.machineState.jobPaused);
+    const sourceLines =
+      isCutting && s.activeCutSession ? s.activeCutSession.program.lines : s.gcodeLines;
+    const liveProject =
+      isCutting && s.activeCutSession ? s.activeCutSession.projectName : s.projectName;
+    const liveMaterial =
+      isCutting && s.activeCutSession ? s.activeCutSession.materialName : s.material.name;
+    const progressPct =
+      s.machineState.jobLineTotal > 0
+        ? Math.min(100, Math.round((s.machineState.jobLineCurrent / s.machineState.jobLineTotal) * 100))
+        : 0;
+
     if (!liveFeedCanvasRef.current) {
       liveFeedCanvasRef.current = document.createElement('canvas');
     }
-    const scale = Math.min(1, maxW / srcW);
-    const w = Math.max(160, Math.round(srcW * scale));
-    const h = Math.max(90, Math.round(srcH * scale));
-    const c = liveFeedCanvasRef.current;
-    if (c.width !== w || c.height !== h) {
-      c.width = w;
-      c.height = h;
-    }
-    const ctx = c.getContext('2d');
-    if (!ctx) return undefined;
-    try {
-      ctx.drawImage(useVid ? vid! : urlImg!, 0, 0, w, h);
-      const jpg = c.toDataURL('image/jpeg', quality);
-      return jpg.length <= maxBytes ? jpg : c.toDataURL('image/jpeg', Math.max(0.28, quality - 0.18));
-    } catch {
-      return undefined;
-    }
+    const cachedSnapImg =
+      s.cameraSnapshotDataUrl && snapshotImgCacheRef.current?.url === s.cameraSnapshotDataUrl
+        ? snapshotImgCacheRef.current.img
+        : null;
+
+    return renderProcessInspectionFrameSync(
+      {
+        videoEl: webcamVideoRef.current,
+        webcamActive: s.webcamActive,
+        urlImgEl:
+          s.cameraSourceType === 'url' && s.cameraStreamUrl ? cameraUrlImgRef.current : null,
+        snapshotImgEl: cachedSnapImg,
+        gcodeLines: sourceLines,
+        sheetWidthMm: s.sheetConfig.widthMm,
+        sheetHeightMm: s.sheetConfig.heightMm,
+        wposX: s.machineState.wpos.x,
+        wposY: s.machineState.wpos.y,
+        liveSpindleS: s.machineState.liveSpindleS,
+        jobRunning: s.machineState.jobRunning,
+        jobPaused: s.machineState.jobPaused,
+        status: s.machineState.status,
+        progressPct,
+        jobLineCurrent: s.machineState.jobLineCurrent,
+        jobLineTotal: s.machineState.jobLineTotal,
+        stationName: s.instanceLabel,
+        projectName: liveProject || 'Projeto Laser',
+        materialName: liveMaterial || 'MDF 3mm',
+        maxW,
+        quality,
+        maxBytes,
+        canvas: liveFeedCanvasRef.current,
+      },
+      allowVirtualFallback
+    );
   };
 
   const resolveActiveGcodeLineText = (
@@ -6689,6 +7024,82 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       }
     }
     return '';
+  };
+
+  const buildLocalCompanionFeedSnapshot = (opts?: {
+    includeFrame?: boolean;
+    maxGcodeChars?: number;
+  }) => {
+    const s = liveFeedStateRef.current;
+    const isCutting = Boolean(s.machineState.jobRunning || s.machineState.jobPaused);
+    const sourceLines =
+      isCutting && s.activeCutSession ? s.activeCutSession.program.lines : s.gcodeLines;
+    const liveProject =
+      isCutting && s.activeCutSession ? s.activeCutSession.projectName : s.projectName;
+    const liveMaterial =
+      isCutting && s.activeCutSession ? s.activeCutSession.materialName : s.material.name;
+    const liveMachine =
+      isCutting && s.activeCutSession ? s.activeCutSession.machineName : s.machine.name;
+    const freshMeta: LiveCutMeta = {
+      ...s.liveCutMeta,
+      elapsedSeconds: s.liveCutMeta.startedAtMs
+        ? Math.max(0, Math.floor((Date.now() - s.liveCutMeta.startedAtMs) / 1000))
+        : s.liveCutMeta.elapsedSeconds,
+    };
+    const progressPct =
+      s.machineState.jobLineTotal > 0
+        ? Math.min(100, Math.round((s.machineState.jobLineCurrent / s.machineState.jobLineTotal) * 100))
+        : 0;
+    const activeLineText = isCutting
+      ? resolveActiveGcodeLineText(
+          sourceLines,
+          s.machineState.activeLineIndex,
+          s.machineState.activeLineText,
+          s.machineState.jobLineCurrent
+        )
+      : '';
+    const hasCameraSource = Boolean(
+      s.webcamActive || (s.cameraSourceType === 'url' && s.cameraStreamUrl)
+    );
+    const demandActive = Date.now() < remoteCameraDemandUntilRef.current;
+    const frameDataUrl = opts?.includeFrame
+      ? captureCompactWebcamFrame(560, 0.56, 150_000, true)
+      : undefined;
+    const nowIso = new Date().toISOString();
+    return {
+      stationId: instanceId,
+      ownerId: user?.uid || 'local-station',
+      stationName: s.instanceLabel,
+      cameraActive: hasCameraSource || demandActive,
+      frameDataUrl,
+      cameraCommand: 'none' as const,
+      machineConnected: s.machineState.connected,
+      machineStatus: s.machineState.status,
+      laserPowerWatts: s.machine.laserPowerWatts,
+      wposX: s.machineState.wpos.x,
+      wposY: s.machineState.wpos.y,
+      wposZ: s.machineState.wpos.z,
+      liveSpindleS: s.machineState.liveSpindleS,
+      jobRunning: s.machineState.jobRunning,
+      jobPaused: s.machineState.jobPaused,
+      jobLineCurrent: s.machineState.jobLineCurrent,
+      jobLineTotal: s.machineState.jobLineTotal,
+      activeLineIndex: isCutting ? s.machineState.activeLineIndex : -1,
+      activeLineText,
+      progressPct,
+      projectName: liveProject || 'Projeto Laser',
+      materialName: liveMaterial || 'MDF 3mm',
+      machineName: liveMachine || 'Laser GRBL',
+      sheetWidthMm: s.sheetConfig.widthMm,
+      sheetHeightMm: s.sheetConfig.heightMm,
+      simGcodeCompact: compactGcodeForLiveFeed(
+        sourceLines,
+        freshMeta,
+        opts?.maxGcodeChars ?? 280_000
+      ),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
   };
 
   const pushHostLiveFeedNow = async (opts?: {
@@ -6720,10 +7131,13 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
     const gcodeSig = [
       liveProject,
+      isCutting ? 'run' : 'idle',
+      freshMeta.startedAtMs ?? 0,
       sourceLines.length,
       freshMeta.sheetIndex,
       freshMeta.sheetCount,
       freshMeta.activePartLabel ?? '',
+      freshMeta.activeLayerName ?? '',
       freshMeta.completedEventId ?? '',
       freshMeta.sheets.map((sh) => `${sh.index}:${sh.status}`).join(','),
       sourceLines[0] ?? '',
@@ -6744,14 +7158,14 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         )
       : '';
 
-    // 1) PRIMARY: Push real-time stream (full 1.1MB G-Code + exact active line + on-demand 1 FPS webcam) to Express SSE Relay (0 KB in Firestore!)
+    // 1) PRIMARY: Push real-time stream (full 1.1MB G-Code + exact active line + on-demand 1 FPS webcam/process frame) to Express SSE Relay (0 KB in Firestore!)
     let relayGcode: string | undefined;
     if (opts?.forceGcode || gcodeSig !== lastPublishedRelayGcodeSigRef.current) {
       relayGcode = compactGcodeForLiveFeed(sourceLines, freshMeta, MAX_RELAY_GCODE_CHARS);
       lastPublishedRelayGcodeSigRef.current = gcodeSig;
     }
 
-    // Viewer-Aware Optimization: capture webcam frames when >=1 remote viewer is connected on SSE OR when a remote start/snapshot demand lease is active!
+    // Viewer-Aware Optimization: capture webcam OR virtual inspection frames when >=1 remote viewer is connected OR when a remote start/snapshot demand lease is active!
     const nowMs = Date.now();
     const demandActive = nowMs < remoteCameraDemandUntilRef.current;
     if (!demandActive && remoteCameraDemandUntilRef.current > 0) {
@@ -6761,15 +7175,20 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     const hasCameraSource = Boolean(
       s.webcamActive || (s.cameraSourceType === 'url' && s.cameraStreamUrl)
     );
-    const shouldCaptureFrame =
-      hasCameraSource &&
-      (remoteRelayViewerCountRef.current > 0 || demandActive || Boolean(opts?.forceFrame));
-    const relayFrame = shouldCaptureFrame ? captureCompactWebcamFrame(640, 0.58, 160_000) : undefined;
+    const shouldCaptureFrame = Boolean(
+      opts?.forceFrame ||
+        demandActive ||
+        (hasCameraSource && remoteRelayViewerCountRef.current > 0)
+    );
+    const allowVirtualFallback = Boolean(opts?.forceFrame || demandActive);
+    const relayFrame = shouldCaptureFrame
+      ? captureCompactWebcamFrame(640, 0.58, 160_000, allowVirtualFallback)
+      : undefined;
 
     const basePayload = {
       stationId: instanceId,
       stationName: s.instanceLabel,
-      cameraActive: hasCameraSource,
+      cameraActive: hasCameraSource || demandActive,
       clearCameraCommand: opts?.clearCameraCommand,
       machineConnected: s.machineState.connected,
       machineStatus: s.machineState.status,
@@ -6792,9 +7211,23 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
       sheetHeightMm: s.sheetConfig.heightMm,
     };
 
+    // Always update browser-local companion bridge (?iphone=1 in same browser) even before cloud login!
+    publishLocalCompanionFeed({
+      ...basePayload,
+      ownerId: user?.uid || 'local-station',
+      cameraCommand: 'none',
+      frameDataUrl: relayFrame,
+      simGcodeCompact:
+        relayGcode ?? compactGcodeForLiveFeed(sourceLines, freshMeta, 240_000),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    if (!user) return;
+
     void pushStationLiveRelay({
       ...basePayload,
-      frameDataUrl: !hasCameraSource ? null : relayFrame,
+      frameDataUrl: !hasCameraSource && !demandActive && !opts?.forceFrame ? null : relayFrame,
       simGcodeCompact: relayGcode,
     }).then((res) => {
       if (typeof res.remoteViewerCount === 'number' && res.remoteViewerCount !== remoteRelayViewerCountRef.current) {
@@ -6804,14 +7237,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     });
 
     // 2) SECONDARY METADATA CHECKPOINT + CROSS-URL/REPLICA FALLBACK:
-    //    - During active cut: checkpoint every 25s (6x fewer writes than previous 4s loop!)
-    //    - Webcam video: ZERO bytes in Firestore when viewer is on same Express SSE Relay (remoteRelayViewerCount > 0).
-    //      ONLY when a remote viewer demanded the camera from a DIFFERENT URL/Cloud Run replica (remoteRelayViewerCount === 0 && demandActive),
-    //      send a tiny 360px JPEG (<=45 KB) every 5s so remote camera ALWAYS works across Dev/Prod/iPhone!
     const crossReplicaFrameDue =
       shouldCaptureFrame &&
       remoteRelayViewerCountRef.current === 0 &&
-      demandActive &&
+      (demandActive || Boolean(opts?.forceFrame)) &&
       (Boolean(opts?.forceFrame) || nowMs - lastFirestoreFramePushAtRef.current >= 5000);
     const activeCutCheckpointDue =
       (s.machineState.jobRunning || s.machineState.jobPaused) &&
@@ -6827,9 +7256,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (!shouldWriteFirestore) return;
     lastFirestoreLivePushAtRef.current = nowMs;
 
-    let firestoreFrame: string | null | undefined = !hasCameraSource ? null : undefined;
+    let firestoreFrame: string | null | undefined =
+      !hasCameraSource && !demandActive && !opts?.forceFrame ? null : undefined;
     if (crossReplicaFrameDue) {
-      const tiny = captureCompactWebcamFrame(360, 0.44, 48_000);
+      const tiny = captureCompactWebcamFrame(360, 0.44, 48_000, allowVirtualFallback);
       if (tiny) {
         firestoreFrame = tiny;
         lastFirestoreFramePushAtRef.current = nowMs;
@@ -6859,6 +7289,53 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
 
   const pushHostLiveFeedRef = useRef(pushHostLiveFeedNow);
   pushHostLiveFeedRef.current = pushHostLiveFeedNow;
+
+  const handleIncomingCameraCommand = (cmd: RemoteCameraCommand) => {
+    if (cmd === 'start') {
+      remoteCameraDemandUntilRef.current = Date.now() + 10 * 60_000;
+      setRemoteCameraDemandActive(true);
+      if (!liveFeedStateRef.current.webcamActive) {
+        notify('Solicitação remota: iniciando câmera ao vivo (ou quadro de inspeção se sem webcam USB)...');
+        void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
+          window.setTimeout(() => {
+            void pushHostLiveFeedRef.current({
+              clearCameraCommand: true,
+              forceFrame: true,
+              forceFirestore: Boolean(user),
+            });
+          }, 350);
+        });
+      } else {
+        void pushHostLiveFeedRef.current({
+          clearCameraCommand: true,
+          forceFrame: true,
+          forceFirestore: Boolean(user),
+        });
+      }
+    } else if (cmd === 'stop') {
+      remoteCameraDemandUntilRef.current = 0;
+      setRemoteCameraDemandActive(false);
+      handleStopWebcam();
+      notify('Solicitação remota: câmera desta estação desligada.');
+      void pushHostLiveFeedRef.current({
+        clearCameraCommand: true,
+        forceFirestore: Boolean(user),
+      });
+    } else if (cmd === 'snapshot') {
+      // Capture 1 fresh frame immediately (USB webcam -> IP cam -> bed snapshot -> virtual inspection frame)
+      // WITHOUT forcing a 10-minute webcam lease if the webcam was off!
+      if (liveFeedStateRef.current.webcamActive) {
+        handleCaptureBedSnapshot();
+      }
+      void pushHostLiveFeedRef.current({
+        clearCameraCommand: true,
+        forceFrame: true,
+        forceFirestore: Boolean(user),
+      });
+    }
+  };
+  const handleIncomingCameraCommandRef = useRef(handleIncomingCameraCommand);
+  handleIncomingCameraCommandRef.current = handleIncomingCameraCommand;
 
   // Remote Controller PC (or any PC not connected to a laser): subscribe to the laser-connected Host PC's live feed (Firestore + Express Live Relay merged)
   useEffect(() => {
@@ -6918,49 +7395,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         // Host PC: handle instant remote camera commands arriving through Express SSE
         const selfFeed = feeds.find((f) => f.stationId === instanceId);
         if (selfFeed && selfFeed.cameraCommand !== 'none') {
-          const cmd = selfFeed.cameraCommand;
-          if (cmd === 'start') {
-            remoteCameraDemandUntilRef.current = Date.now() + 10 * 60_000;
-            setRemoteCameraDemandActive(true);
-            notify('Solicitação remota: ligando webcam desta estação ao vivo...');
-            const startPromise = liveFeedStateRef.current.webcamActive
-              ? Promise.resolve()
-              : handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined);
-            void startPromise.finally(() => {
-              window.setTimeout(() => {
-                void pushHostLiveFeedRef.current({
-                  clearCameraCommand: true,
-                  forceFrame: true,
-                  forceFirestore: true,
-                });
-              }, 350);
-            });
-          } else if (cmd === 'stop') {
-            handleStopWebcam();
-            notify('Solicitação remota: webcam desta estação desligada.');
-            void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
-          } else if (cmd === 'snapshot') {
-            remoteCameraDemandUntilRef.current = Date.now() + 10 * 60_000;
-            setRemoteCameraDemandActive(true);
-            if (liveFeedStateRef.current.webcamActive) {
-              handleCaptureBedSnapshot();
-              void pushHostLiveFeedRef.current({
-                clearCameraCommand: true,
-                forceFrame: true,
-                forceFirestore: true,
-              });
-            } else {
-              void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
-                window.setTimeout(() => {
-                  void pushHostLiveFeedRef.current({
-                    clearCameraCommand: true,
-                    forceFrame: true,
-                    forceFirestore: true,
-                  });
-                }, 400);
-              });
-            }
-          }
+          handleIncomingCameraCommandRef.current(selfFeed.cameraCommand);
         }
       },
       {
@@ -7001,52 +7436,67 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     if (!isPublishingDesktopStation) return;
     const unsub = subscribeRemoteLiveFeed(instanceId, (feed) => {
       if (!feed || feed.cameraCommand === 'none') return;
-      const cmd = feed.cameraCommand;
-      if (cmd === 'start') {
-        remoteCameraDemandUntilRef.current = Date.now() + 10 * 60_000;
-        setRemoteCameraDemandActive(true);
-        notify('Solicitação remota: ligando webcam desta estação ao vivo...');
-        const startPromise = liveFeedStateRef.current.webcamActive
-          ? Promise.resolve()
-          : handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined);
-        void startPromise.finally(() => {
-          window.setTimeout(() => {
-            void pushHostLiveFeedRef.current({
-              clearCameraCommand: true,
-              forceFrame: true,
-              forceFirestore: true,
-            });
-          }, 400);
-        });
-      } else if (cmd === 'stop') {
-        handleStopWebcam();
-        notify('Solicitação remota: webcam desta estação desligada.');
-        void pushHostLiveFeedRef.current({ clearCameraCommand: true, forceFirestore: true });
-      } else if (cmd === 'snapshot') {
-        remoteCameraDemandUntilRef.current = Date.now() + 10 * 60_000;
-        setRemoteCameraDemandActive(true);
-        if (liveFeedStateRef.current.webcamActive) {
-          handleCaptureBedSnapshot();
-          void pushHostLiveFeedRef.current({
-            clearCameraCommand: true,
-            forceFrame: true,
-            forceFirestore: true,
-          });
-        } else {
-          void handleStartWebcam(liveFeedStateRef.current.cameraDeviceId || undefined).finally(() => {
-            window.setTimeout(() => {
-              void pushHostLiveFeedRef.current({
-                clearCameraCommand: true,
-                forceFrame: true,
-                forceFirestore: true,
-              });
-            }, 450);
-          });
-        }
-      }
+      handleIncomingCameraCommandRef.current(feed.cameraCommand);
     });
     return () => unsub();
   }, [isPublishingDesktopStation, instanceId]);
+
+  // Same-browser Local Companion Bridge (?iphone=1 in another tab) — works even without Firebase login!
+  useEffect(() => {
+    const unsubCam = subscribeLocalCompanionCameraCommands((ev) => {
+      if (ev.stationId && ev.stationId !== instanceId && ev.stationId !== '*') return;
+      handleIncomingCameraCommandRef.current(ev.command);
+    });
+    const unsubJob = subscribeLocalCompanionJobCommands((ev) => {
+      if (ev.stationId && ev.stationId !== instanceId && ev.stationId !== '*') return;
+      if (ev.command === 'pause') {
+        void grblController.pauseJob();
+      } else if (ev.command === 'resume') {
+        void grblController.resumeJob();
+      } else if (ev.command === 'cancel') {
+        void grblController.cancelJob('Corte cancelado pelo Companion Local.');
+      }
+    });
+    return () => {
+      unsubCam();
+      unsubJob();
+    };
+  }, [instanceId]);
+
+  // Lightweight browser-local telemetry publisher (700ms while cutting/camera-demand, immediate on key transitions)
+  useEffect(() => {
+    const publishLocal = (withFrame: boolean) => {
+      publishLocalCompanionFeed(buildLocalCompanionFeedSnapshot({ includeFrame: withFrame }));
+    };
+    const isActive = Boolean(
+      machineState.jobRunning || machineState.jobPaused || remoteCameraDemandActive
+    );
+    publishLocal(remoteCameraDemandActive);
+    if (!isActive) return;
+    const id = window.setInterval(() => {
+      publishLocal(remoteCameraDemandActive || Date.now() < remoteCameraDemandUntilRef.current);
+    }, 700);
+    return () => window.clearInterval(id);
+  }, [
+    instanceId,
+    instanceLabel,
+    user?.uid,
+    webcamActive,
+    remoteCameraDemandActive,
+    machineState.connected,
+    machineState.status,
+    machineState.jobRunning,
+    machineState.jobPaused,
+    machineState.jobLineCurrent,
+    machineState.jobLineTotal,
+    projectName,
+    material.name,
+    machine.name,
+    sheetConfig.widthMm,
+    sheetConfig.heightMm,
+    gcodeProgram.lines.length,
+    localLiveCutMeta.sheetIndex,
+  ]);
 
   // Desktop Station: publish state transitions (Express Relay immediately; Firestore only on real status/webcam/host transitions)
   useEffect(() => {
@@ -7054,7 +7504,11 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     const t = window.setTimeout(() => {
       void pushHostLiveFeedRef.current({
         forceGcode: true,
-        forceFrame: webcamActive && (remoteRelayViewerCountRef.current > 0 || Date.now() < remoteCameraDemandUntilRef.current),
+        forceFrame:
+          remoteCameraDemandActive ||
+          (webcamActive &&
+            (remoteRelayViewerCountRef.current > 0 ||
+              Date.now() < remoteCameraDemandUntilRef.current)),
         forceFirestore: isActingAsLiveHost || webcamActive,
       });
     }, 2200);
@@ -7064,6 +7518,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     isActingAsLiveHost,
     instanceLabel,
     webcamActive,
+    remoteCameraDemandActive,
     machineState.connected,
     machineState.status,
     machineState.jobRunning,
@@ -7077,13 +7532,14 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
     completedSheetIndices.length,
   ]);
 
-  // Desktop Station: rate-limit-safe live relay loop (1.5s) ONLY while cutting OR while webcam is ON with >=1 remote viewer/demand active
+  // Desktop Station: rate-limit-safe live relay loop (1.5s) ONLY while cutting OR while webcam/demand is ON with >=1 remote viewer
   useEffect(() => {
     if (!isPublishingDesktopStation) return;
     const activeCut = Boolean(machineState.jobRunning || machineState.jobPaused);
     const activeWatchedWebcam = Boolean(
-      (webcamActive || (cameraOverlay.sourceType === 'url' && cameraOverlay.streamUrl)) &&
-        (remoteRelayViewerCount > 0 || remoteCameraDemandActive)
+      remoteCameraDemandActive ||
+        ((webcamActive || (cameraOverlay.sourceType === 'url' && cameraOverlay.streamUrl)) &&
+          remoteRelayViewerCount > 0)
     );
     if (!activeCut && !activeWatchedWebcam) {
       // Gentle 45s presence keepalive on Express Relay (0 Firestore writes) so mobile sees this PC online
@@ -8675,6 +9131,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onSelectModel={handleSelectParametricModel}
               onActivateGeneratorKind={handleActivateGeneratorKind}
               onGenerateCalibration={handleGenerateCalibration}
+              onOpenMeshSlicer={() => {
+                setSlicerInitialMesh(null);
+                setMeshSlicerModalOpen(true);
+              }}
             />
           )}
           {activeTab === 'studio' && (
@@ -8729,6 +9189,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onDeleteArtwork={handleDeleteArtwork}
               onCenterArtworkOnSelectedPanel={handleCenterArtworkOnSelectedPanel}
               onApplyEngraveLayerParams={handleApplyPhotoEngraveLayerParams}
+              onOpenCsvBatch={() => setCsvBatchModalOpen(true)}
             />
           )}
           {activeTab === 'vectorizer' && (
@@ -8754,6 +9215,8 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onChangeReferenceContext={setProjectReferenceContext}
               onFocusIssue={focusValidationIssueOnCanvas}
               onAutoFix={handleAutoFix}
+              onFixSingleIssue={handleFixSingleIssue}
+              onApplyDetectedThickness={handleApplyDetectedThickness}
               onImportPanels={handleImportPanels}
               onImportLacProject={handleImportLacProject}
               onImportUniversalProject={(res) => handleImportUniversalResult(res, 'split')}
@@ -8898,6 +9361,12 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                 notify('Histórico de logs de erro de corte limpo.');
               }}
               onExportCutErrorLogs={handleExportCutErrorLogs}
+              rotaryConfig={rotaryConfig}
+              onChangeRotaryConfig={setRotaryConfig}
+              cnc25DConfig={cnc25DConfig}
+              onChangeCnc25DConfig={setCnc25DConfig}
+              lightweightMode={lightweightMode}
+              onToggleLightweightMode={setLightweightMode}
             />
           )}
           {activeTab === 'camera' && (
@@ -9087,6 +9556,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
               onMoveSelectedNumeric={handleMoveSelectedNumeric}
               onRotateSelected={handleRotateSelectedAction}
               onApplyCornerRadius={handleApplyCornerRadiusAction}
+              onTrueShapeNest={() => void handleTrueShapeNest()}
+              onOpenSlotResizer={() => setSlotResizerModalOpen(true)}
+              onOpenCsvBatch={() => setCsvBatchModalOpen(true)}
+              onApplyDogbones={handleApplyDogbonesSelected}
               onOpenProjectInfo={handleOpenProjectInfoModal}
               showObjectsPanel={showObjectsPanel}
               onToggleObjectsPanel={() => setShowObjectsPanel((v) => !v)}
@@ -9189,6 +9662,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     }
                     clipboardMode={cadClipboard?.mode ?? null}
                     onPasteClipboard={handlePasteClipboard}
+                    onUpdatePanelPaths={handleUpdatePanelPaths}
                   />
                 </div>
               )}
@@ -9229,6 +9703,19 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     onAutoReassemble3D={handleAutoReassemble3D}
                     onAutoNest2D={handleRepackSheets}
                     reassemblySummary={reassemblySummary}
+                    onApplyPatternToFace={(panelId) => {
+                      setSelectedPanelId(panelId);
+                      setSelectedPanelIds([panelId]);
+                      setActiveTab('studio');
+                      setPatternPickerOpen(true);
+                    }}
+                    onAddTextToFace={handleAddTextToFace3D}
+                    onRotateFace2D={(panelId) => {
+                      setSelectedPanelId(panelId);
+                      setSelectedPanelIds([panelId]);
+                      handleRotateSelectedAction(90);
+                    }}
+                    onOpenSlotResizer={() => setSlotResizerModalOpen(true)}
                   />
                 </div>
               )}
@@ -9326,6 +9813,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                     onRunFrame={(mode) => void handleRunFrame(mode)}
                     onStopFrame={handleStopFrame}
                     onBackToCad={() => setViewportMode('2d')}
+                    onNestIntoScrapZones={(zones) => void handleNestIntoScrapZones(zones)}
                   />
                 </div>
               )}
@@ -9334,6 +9822,10 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
             {showObjectsPanel && (viewportMode === '2d' || viewportMode === 'split') && (
               <ObjectsBooleansPanel
                 panels={panels.filter((p) => (p.sheetIndex ?? 0) === activeSheetIndex)}
+                allPanels={panels}
+                activeSheetIndex={activeSheetIndex}
+                onSelectSheet={(idx) => setActiveSheetIndex(idx)}
+                patternTargetIds={patternConfig.enabled ? patternConfig.targetPanelIds : []}
                 textElements={textElements.filter((t) => t.sheetIndex === activeSheetIndex && t.enabled)}
                 selectedPanelIds={activeSelectedIds}
                 selectedTextId={selectedTextId}
@@ -9346,6 +9838,14 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                 onToggleLocked={handleTogglePanelLocked}
                 onChangePanelRole={handleChangeSinglePanelRole}
                 onDeletePanel={handleDeletePanelById}
+                onRotatePanel={handleRotateSinglePanel}
+                onTogglePatternForPanel={handleTogglePatternOnPanel}
+                onSplitSelectedPanel={() => handleSplitPanelIntoParts()}
+                canSplitSelected={
+                  activeSelectedPanels.length === 1 &&
+                  !activeSelectedPanels[0].locked &&
+                  canSplitPanelIntoParts(activeSelectedPanels[0])
+                }
                 onGroupSelected={handleGroupSelected}
                 onUngroupSelected={handleUngroupSelected}
                 onBooleanOp={handleBooleanOperationAction}
@@ -9568,7 +10068,6 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         onImportEditableJson={handleImportEditableJson}
         onImportLacFile={async (buf, fileName) => {
           try {
-            const { importExternalProjectBuffer } = await import('./engine/universalImporter');
             const res = await importExternalProjectBuffer(buf, fileName);
             handleImportUniversalResult(res, res.panels.length > 1 ? 'split' : '2d');
           } catch (err) {
@@ -9589,7 +10088,49 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
         machine={machine}
         onClose={() => setExternalImportModalOpen(false)}
         onCommitImport={handleCommitExternalImport}
+        onOpenMeshSlicer={() => {
+          setSlicerInitialMesh(null);
+          setMeshSlicerModalOpen(true);
+        }}
       />}
+
+      {csvBatchModalOpen && (
+        <Suspense fallback={null}>
+          <CsvBatchModal
+            open={csvBatchModalOpen}
+            onClose={() => setCsvBatchModalOpen(false)}
+            panels={panels}
+            textElements={textElements}
+            sheetConfig={sheetConfig}
+            onApplyBatch={handleApplyCsvBatch}
+          />
+        </Suspense>
+      )}
+
+      {slotResizerModalOpen && (
+        <Suspense fallback={null}>
+          <SlotResizerModal
+            open={slotResizerModalOpen}
+            onClose={() => setSlotResizerModalOpen(false)}
+            panels={panels}
+            currentMaterialThicknessMm={material.thicknessMm}
+            onApplyResize={handleApplySlotResize}
+          />
+        </Suspense>
+      )}
+
+      {meshSlicerModalOpen && (
+        <Suspense fallback={null}>
+          <MeshSlicerModal
+            open={meshSlicerModalOpen}
+            onClose={() => setMeshSlicerModalOpen(false)}
+            initialMesh={slicerInitialMesh}
+            materialThicknessMm={material.thicknessMm}
+            sheetConfig={sheetConfig}
+            onApplySlicedPanels={handleApplySlicedMesh3D}
+          />
+        </Suspense>
+      )}
 
       {accountOpen && <AccountAuthModal
         open={accountOpen}
@@ -9736,6 +10277,19 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                 onAutoReassemble3D={handleAutoReassemble3D}
                 onAutoNest2D={handleRepackSheets}
                 reassemblySummary={reassemblySummary}
+                onApplyPatternToFace={(panelId) => {
+                  setSelectedPanelId(panelId);
+                  setSelectedPanelIds([panelId]);
+                  setActiveTab('studio');
+                  setPatternPickerOpen(true);
+                }}
+                onAddTextToFace={handleAddTextToFace3D}
+                onRotateFace2D={(panelId) => {
+                  setSelectedPanelId(panelId);
+                  setSelectedPanelIds([panelId]);
+                  handleRotateSelectedAction(90);
+                }}
+                onOpenSlotResizer={() => setSlotResizerModalOpen(true)}
               />
             )}
             {modId === '2d' && (
@@ -9760,6 +10314,7 @@ function CutAndGraveWorkspace({ onEnterIphoneMode }: CutAndGraveWorkspaceProps) 
                 selectedPanelId={selectedPanelId}
                 selectedPanelIds={activeSelectedIds}
                 onSelectPanel={handleSelectPanelMulti}
+                onUpdatePanelPaths={handleUpdatePanelPaths}
                 gcodeProgram={gcodeProgram}
               />
             )}

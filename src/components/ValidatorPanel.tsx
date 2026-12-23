@@ -54,6 +54,8 @@ interface ValidatorPanelProps {
   onChangeReferenceContext?: (next: ProjectReferenceContext) => void;
   onFocusIssue: (id: string) => void;
   onAutoFix: () => void;
+  onFixSingleIssue?: (issue: ValidationIssue) => void;
+  onApplyDetectedThickness?: (thicknessMm: number) => void;
   onImportPanels: (panels: CadPanel[], name: string, rawSvg?: string) => void;
   onImportLacProject?: (result: LacImportResult) => void;
   onImportUniversalProject?: (result: UniversalImportResult) => void;
@@ -97,6 +99,8 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
   onChangeReferenceContext,
   onFocusIssue,
   onAutoFix,
+  onFixSingleIssue,
+  onApplyDetectedThickness,
   onImportPanels,
   onImportLacProject,
   onImportUniversalProject,
@@ -454,6 +458,35 @@ export const ValidatorPanel: React.FC<ValidatorPanelProps> = ({
                           <Eye className="w-2.5 h-2.5" />
                           Ver no 2D
                         </span>
+                        {issue.autoFixable && onFixSingleIssue && (
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onFixSingleIssue(issue);
+                            }}
+                            className="px-1.5 py-0.5 rounded border border-[var(--accent)]/60 text-[var(--accent)] hover:bg-[var(--accent-soft)] text-[10px] font-medium flex items-center gap-0.5 shrink-0"
+                            title="Corrigir apenas este problema automaticamente"
+                          >
+                            <Wrench className="w-2.5 h-2.5" />
+                            Corrigir
+                          </button>
+                        )}
+                        {issue.ruleCode === 'JOINT_MISMATCH' &&
+                          issue.detectedThicknessMm !== undefined &&
+                          onApplyDetectedThickness && (
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                onApplyDetectedThickness(issue.detectedThicknessMm!);
+                              }}
+                              className="px-1.5 py-0.5 rounded border border-emerald-500/55 text-emerald-300 hover:bg-emerald-500/15 text-[10px] font-medium shrink-0"
+                              title={`Ajustar a espessura do material para ${issue.detectedThicknessMm.toFixed(1)} mm`}
+                            >
+                              Ajustar p/ {issue.detectedThicknessMm.toFixed(1)} mm
+                            </button>
+                          )}
                         {issue.ruleCode === 'OPEN_PATH' && onOpenLassoAtIssue && (
                           <button
                             type="button"

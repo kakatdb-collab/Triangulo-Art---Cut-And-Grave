@@ -80,14 +80,14 @@ interface SerialPortLike {
   writable: WritableStream<Uint8Array> | null;
 }
 
-interface NavigatorWithSerial extends Navigator {
+type NavigatorWithSerial = Omit<Navigator, 'serial'> & {
   serial?: {
     requestPort(options?: { filters?: SerialPortFilter[] }): Promise<SerialPortLike>;
     getPorts?(): Promise<SerialPortLike[]>;
     addEventListener?(type: string, listener: EventListener): void;
     removeEventListener?(type: string, listener: EventListener): void;
   };
-}
+};
 
 interface InFlightLine {
   bytes: number;

@@ -10,6 +10,7 @@ import {
 import { processImageToNormalizedArtwork } from '../engine/artworkEngine';
 import {
   computeOptimalPhotoRecipe,
+  generateWoodSamplePhotoDataUrl,
   PhotoOptimizationAnalysis,
 } from '../engine/photoEngraveOptimizer';
 import { vectorizeImageElement, VectorizeOptions, VectorizeResult } from '../engine/vectorizer';
@@ -76,7 +77,8 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
   const [outputMode, setOutputMode] = useState<'photo' | 'vector'>('photo');
   const [analysis, setAnalysis] = useState<PhotoOptimizationAnalysis | null>(null);
   const [optimizedForKey, setOptimizedForKey] = useState<string | undefined>(undefined);
-  const [scanlineDensity, setScanlineDensity] = useState(74);
+  const [scanlineDensity, setScanlineDensity] = useState(145);
+  const [woodPresetId, setWoodPresetId] = useState<PhotoTuningValues['woodPresetId']>('auto-wood');
   const [opts, setOpts] = useState<VectorizeOptions>({
     threshold: 130,
     invert: false,
@@ -89,6 +91,8 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
     brightness: 0,
     gamma: 1.12,
     sharpen: 34,
+    dotGainCompPct: 40,
+    localDetailPct: 42,
   });
   const [result, setResult] = useState<VectorizeResult | null>(null);
   const [busy, setBusy] = useState(false);
@@ -111,6 +115,7 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
     setAnalysis(opt);
     setOptimizedForKey(opt.materialKey);
     setScanlineDensity(opt.recipe.scanlineDensity);
+    setWoodPresetId('auto-wood');
     const nextOpts: VectorizeOptions = {
       ...opts,
       threshold: opt.recipe.threshold,
@@ -120,6 +125,8 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
       brightness: opt.recipe.brightness,
       gamma: opt.recipe.gamma,
       sharpen: opt.recipe.sharpen,
+      dotGainCompPct: opt.recipe.dotGainCompPct,
+      localDetailPct: opt.recipe.localDetailPct,
     };
     setOpts(nextOpts);
     void runTrace(img, nextOpts);
@@ -136,6 +143,7 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
       setAnalysis(opt);
       setOptimizedForKey(opt.materialKey);
       setScanlineDensity(opt.recipe.scanlineDensity);
+      setWoodPresetId('auto-wood');
       const nextOpts: VectorizeOptions = {
         ...opts,
         role: preferMode === 'vector' ? 'cut' : 'engrave',
@@ -146,6 +154,8 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
         brightness: opt.recipe.brightness,
         gamma: opt.recipe.gamma,
         sharpen: opt.recipe.sharpen,
+        dotGainCompPct: opt.recipe.dotGainCompPct,
+        localDetailPct: opt.recipe.localDetailPct,
       };
       setOpts(nextOpts);
       void runTrace(img, nextOpts);
@@ -203,6 +213,9 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
         gamma: opts.gamma ?? 1.1,
         sharpen: opts.sharpen ?? 32,
         dithering: opts.ditheringMode === 'none' ? 'jarvis' : opts.ditheringMode,
+        dotGainCompPct: opts.dotGainCompPct,
+        localDetailPct: opts.localDetailPct,
+        woodPresetId,
         material,
       });
 
@@ -255,21 +268,32 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
 
       {/* Upload buttons */}
       <input ref={fileRef} type="file" accept="image/*" onChange={handleFileChange} className="hidden" />
-      <div className="flex gap-2">
+      <div className="space-y-1.5">
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => fileRef.current?.click()}
+            className="flex-1 py-2 px-3 rounded-md btn-accent font-medium flex items-center justify-center gap-1.5"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            Carregar Foto / Imagem
+          </button>
+          <button
+            type="button"
+            onClick={() => loadDataUrl(createSampleLogoDataUrl(), 'Engrenagem Amostra', 'vector')}
+            className="py-2 px-2.5 rounded-md border border-hairline text-muted hover:text-[var(--text-primary)] whitespace-nowrap"
+          >
+            Logo Demo
+          </button>
+        </div>
         <button
           type="button"
-          onClick={() => fileRef.current?.click()}
-          className="flex-1 py-2 px-3 rounded-md btn-accent font-medium flex items-center justify-center gap-1.5"
+          onClick={() =>
+            loadDataUrl(generateWoodSamplePhotoDataUrl(320, 240), 'Foto Teste Madeira', 'photo')
+          }
+          className="w-full py-1.5 px-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 font-medium text-[11px]"
         >
-          <Upload className="w-3.5 h-3.5" />
-          Carregar Foto / Imagem
-        </button>
-        <button
-          type="button"
-          onClick={() => loadDataUrl(createSampleLogoDataUrl(), 'Engrenagem Amostra', 'vector')}
-          className="py-2 px-2.5 rounded-md border border-hairline text-muted hover:text-[var(--text-primary)] whitespace-nowrap"
-        >
-          Testar Amostra
+          Carregar Foto Teste p/ Madeira
         </button>
       </div>
 
@@ -312,6 +336,11 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
               optimizedForKey={optimizedForKey}
               busy={busy}
               showScanlineDensity
+              physicalHeightMm={
+                imgRef.current
+                  ? opts.targetWidthMm / Math.max(0.15, imgRef.current.naturalWidth / Math.max(1, imgRef.current.naturalHeight))
+                  : opts.targetWidthMm * 0.75
+              }
               values={{
                 contrast: opts.contrast ?? 18,
                 brightness: opts.brightness ?? 0,
@@ -324,10 +353,16 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
                     ? 'jarvis'
                     : (opts.ditheringMode as PhotoDitheringAlgorithm),
                 scanlineDensity,
+                dotGainCompPct: opts.dotGainCompPct ?? 40,
+                localDetailPct: opts.localDetailPct ?? 42,
+                woodPresetId,
               }}
               onChangeValues={(patch: Partial<PhotoTuningValues>) => {
                 if (patch.scanlineDensity !== undefined) {
                   setScanlineDensity(patch.scanlineDensity);
+                }
+                if (patch.woodPresetId !== undefined) {
+                  setWoodPresetId(patch.woodPresetId);
                 }
                 setOpts((o) => ({
                   ...o,
@@ -338,6 +373,8 @@ export const VectorizerPanel: React.FC<VectorizerPanelProps> = ({
                   threshold: patch.threshold ?? o.threshold,
                   invert: patch.invert ?? o.invert,
                   ditheringMode: patch.dithering ?? o.ditheringMode,
+                  dotGainCompPct: patch.dotGainCompPct ?? o.dotGainCompPct,
+                  localDetailPct: patch.localDetailPct ?? o.localDetailPct,
                 }));
               }}
               onAutoOptimize={() => {

@@ -97,6 +97,8 @@ function rotatePanel90Local(panel: CadPanel): CadPanel {
     ...panel,
     widthMm: newW,
     heightMm: newH,
+    rotationDeg: 0,
+    sheetTransform: undefined,
     paths: panel.paths.map((path) => ({
       ...path,
       points: path.points.map((pt) => ({

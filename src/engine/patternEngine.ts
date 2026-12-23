@@ -1,3 +1,4 @@
+import polygonClipping, { MultiPolygon, Polygon, Ring } from 'polygon-clipping';
 import {
   CadPanel,
   LayerRole,
@@ -6,6 +7,11 @@ import {
   Point2D,
   VectorPath,
 } from '../types/cad';
+import {
+  fromCanonicalPoint,
+  getPanelSheetTransform,
+  toCanonicalPoint,
+} from './cadToolsEngine';
 
 export interface RawPatternShape {
   points: Point2D[];
@@ -2590,9 +2596,292 @@ function roleToLayerId(role: LayerRole): string {
   return 'layer-cut';
 }
 
+function stripClosingDup(pts: Point2D[]): Point2D[] {
+  if (pts.length > 2) {
+    const f = pts[0];
+    const l = pts[pts.length - 1];
+    if (Math.hypot(f.x - l.x, f.y - l.y) < 0.05) {
+      return pts.slice(0, -1);
+    }
+  }
+  return pts.slice();
+}
+
+function toClosedRingCoords(pts: Point2D[]): Ring {
+  const open = stripClosingDup(pts);
+  const ring: Ring = open.map((p) => [p.x, p.y]);
+  if (ring.length >= 3) {
+    const f = ring[0];
+    const l = ring[ring.length - 1];
+    if (Math.hypot(f[0] - l[0], f[1] - l[1]) > 1e-4) {
+      ring.push([f[0], f[1]]);
+    }
+  }
+  return ring;
+}
+
+function ringToPoints(ring: Ring): Point2D[] {
+  return ring.map(([x, y]) => ({ x, y }));
+}
+
+function getBBox(pts: Point2D[]): { minX: number; minY: number; maxX: number; maxY: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+function getRingBBox(ring: Ring): { minX: number; minY: number; maxX: number; maxY: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of ring) {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+function simplifyClosedPoly(pts: Point2D[], tolMm = 0.35): Point2D[] {
+  const open = stripClosingDup(pts);
+  if (open.length <= 64) return open;
+  const out: Point2D[] = [];
+  for (let i = 0; i < open.length; i++) {
+    const prev = out.length > 0 ? out[out.length - 1] : open[open.length - 1];
+    const curr = open[i];
+    const next = open[(i + 1) % open.length];
+    if (out.length === 0) {
+      out.push(curr);
+      continue;
+    }
+    const dx = next.x - prev.x;
+    const dy = next.y - prev.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.01) continue;
+    const dist = Math.abs((curr.x - prev.x) * dy - (curr.y - prev.y) * dx) / len;
+    if (dist > tolMm || Math.hypot(curr.x - prev.x, curr.y - prev.y) > 8) {
+      out.push(curr);
+    }
+  }
+  return out.length >= 3 ? out : open;
+}
+
+function buildEdgeCapsulePolygon(a: Point2D, b: Point2D, r: number): Polygon {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-4) {
+    const ring: Ring = [];
+    for (let i = 0; i < 8; i++) {
+      const ang = (i / 8) * Math.PI * 2;
+      ring.push([a.x + Math.cos(ang) * r, a.y + Math.sin(ang) * r]);
+    }
+    ring.push([ring[0][0], ring[0][1]]);
+    return [ring];
+  }
+  const fwd = Math.atan2(dy, dx);
+  const ring: Ring = [];
+  // Convex CCW stadium capsule: front half-cap around b, then rear half-cap around a
+  for (let i = 0; i <= 4; i++) {
+    const ang = fwd - Math.PI / 2 + (Math.PI * i) / 4;
+    ring.push([b.x + Math.cos(ang) * r, b.y + Math.sin(ang) * r]);
+  }
+  for (let i = 0; i <= 4; i++) {
+    const ang = fwd + Math.PI / 2 + (Math.PI * i) / 4;
+    ring.push([a.x + Math.cos(ang) * r, a.y + Math.sin(ang) * r]);
+  }
+  ring.push([ring[0][0], ring[0][1]]);
+  return [ring];
+}
+
+function buildExpandedRectPolygon(
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+  pad: number
+): Polygon {
+  const x0 = minX - pad;
+  const y0 = minY - pad;
+  const x1 = maxX + pad;
+  const y1 = maxY + pad;
+  return [
+    [
+      [x0, y0],
+      [x1, y0],
+      [x1, y1],
+      [x0, y1],
+      [x0, y0],
+    ],
+  ];
+}
+
+function pointInRing(x: number, y: number, ring: Ring): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function pointInMultiPolygon(x: number, y: number, mp: MultiPolygon): boolean {
+  for (const poly of mp) {
+    if (poly.length === 0) continue;
+    if (!pointInRing(x, y, poly[0])) continue;
+    let inHole = false;
+    for (let h = 1; h < poly.length; h++) {
+      if (pointInRing(x, y, poly[h])) {
+        inHole = true;
+        break;
+      }
+    }
+    if (!inHole) return true;
+  }
+  return false;
+}
+
+function segmentsIntersectParam(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number
+): number | null {
+  const rX = bx - ax;
+  const rY = by - ay;
+  const sX = dx - cx;
+  const sY = dy - cy;
+  const denom = rX * sY - rY * sX;
+  if (Math.abs(denom) < 1e-10) return null;
+  const qpx = cx - ax;
+  const qpy = cy - ay;
+  const t = (qpx * sY - qpy * sX) / denom;
+  const u = (qpx * rY - qpy * rX) / denom;
+  if (t > 1e-6 && t < 1 - 1e-6 && u >= -1e-6 && u <= 1 + 1e-6) {
+    return t;
+  }
+  return null;
+}
+
+function segmentsProperlyCrossRing(pts: Point2D[], ring: Ring): boolean {
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    for (let j = 0; j < ring.length - 1; j++) {
+      const c = ring[j];
+      const d = ring[j + 1];
+      if (segmentsIntersectParam(a.x, a.y, b.x, b.y, c[0], c[1], d[0], d[1]) !== null) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function clipPolylineToMultiPolygon(pts: Point2D[], mp: MultiPolygon): Point2D[][] {
+  if (pts.length < 2 || mp.length === 0) return [];
+  const allRings: Ring[] = [];
+  for (const poly of mp) {
+    for (const r of poly) {
+      if (r.length >= 3) allRings.push(r);
+    }
+  }
+
+  const out: Point2D[][] = [];
+  let current: Point2D[] = [];
+
+  const flush = () => {
+    if (current.length >= 2) {
+      let totalLen = 0;
+      for (let i = 0; i < current.length - 1; i++) {
+        totalLen += Math.hypot(current[i + 1].x - current[i].x, current[i + 1].y - current[i].y);
+      }
+      if (totalLen >= 1.5) out.push(current);
+    }
+    current = [];
+  };
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const segMinX = Math.min(a.x, b.x);
+    const segMaxX = Math.max(a.x, b.x);
+    const segMinY = Math.min(a.y, b.y);
+    const segMaxY = Math.max(a.y, b.y);
+
+    const ts: number[] = [0, 1];
+    for (const ring of allRings) {
+      for (let j = 0; j < ring.length - 1; j++) {
+        const cx = ring[j][0];
+        const cy = ring[j][1];
+        const dx = ring[j + 1][0];
+        const dy = ring[j + 1][1];
+        if (
+          Math.max(cx, dx) < segMinX ||
+          Math.min(cx, dx) > segMaxX ||
+          Math.max(cy, dy) < segMinY ||
+          Math.min(cy, dy) > segMaxY
+        ) {
+          continue;
+        }
+        const t = segmentsIntersectParam(a.x, a.y, b.x, b.y, cx, cy, dx, dy);
+        if (t !== null) ts.push(t);
+      }
+    }
+    ts.sort((u, v) => u - v);
+    const uniqueTs: number[] = [ts[0]];
+    for (let k = 1; k < ts.length; k++) {
+      if (ts[k] - uniqueTs[uniqueTs.length - 1] > 1e-5) {
+        uniqueTs.push(ts[k]);
+      }
+    }
+
+    for (let k = 0; k < uniqueTs.length - 1; k++) {
+      const t0 = uniqueTs[k];
+      const t1 = uniqueTs[k + 1];
+      const tm = (t0 + t1) / 2;
+      const mx = a.x + (b.x - a.x) * tm;
+      const my = a.y + (b.y - a.y) * tm;
+      if (pointInMultiPolygon(mx, my, mp)) {
+        const p0 = { x: a.x + (b.x - a.x) * t0, y: a.y + (b.y - a.y) * t0 };
+        const p1 = { x: a.x + (b.x - a.x) * t1, y: a.y + (b.y - a.y) * t1 };
+        const last = current[current.length - 1];
+        if (!last || Math.hypot(last.x - p0.x, last.y - p0.y) > 0.05) {
+          if (current.length > 0) flush();
+          current.push(p0);
+        }
+        current.push(p1);
+      } else {
+        flush();
+      }
+    }
+  }
+  flush();
+  return out;
+}
+
 /**
  * Generates clipped, laser-ready VectorPaths for a target panel according to PatternOverlayConfig.
- * Safely clips both closed cut-out cells AND open single-stroke line/hinge patterns.
+ * Operates in the panel's canonical unrotated coordinate frame and clips strictly inside the
+ * inset outer contour polygon while keeping structural cut holes/slots clear.
  */
 export function generatePatternPathsForPanel(
   panel: CadPanel,
@@ -2602,16 +2891,91 @@ export function generatePatternPathsForPanel(
     return [];
   }
 
-  const margin = Math.max(4, Math.min(Math.min(panel.widthMm, panel.heightMm) * 0.35, config.marginMm));
-  const minX = margin;
-  const minY = margin;
-  const maxX = panel.widthMm - margin;
-  const maxY = panel.heightMm - margin;
-  if (maxX - minX < 8 || maxY - minY < 8) return [];
+  const st = getPanelSheetTransform(panel);
+  const margin = Math.max(4, Math.min(Math.min(st.origW, st.origH) * 0.35, config.marginMm));
+  const hw = st.origW / 2;
+  const hh = st.origH / 2;
+  if (st.origW - margin * 2 < 8 || st.origH - margin * 2 < 8) return [];
 
-  const cx = panel.widthMm / 2;
-  const cy = panel.heightMm / 2;
-  const diag = Math.hypot(maxX - minX, maxY - minY) + 24;
+  // Identify canonical outer contour and structural inner cut holes (excluding existing pattern paths)
+  const baseCuts = panel.paths.filter(
+    (p) => !p.ignored && p.role === 'cut' && p.closed && p.points.length >= 3 && p.source !== 'pattern'
+  );
+  const outerCandidates = baseCuts.filter((p) => !p.isHole);
+  const searchPool = outerCandidates.length > 0 ? outerCandidates : baseCuts;
+  let outerPath: VectorPath | null = null;
+  let bestArea = -1;
+  for (const cand of searchPool) {
+    const a = polygonArea(cand.points);
+    if (a > bestArea) {
+      bestArea = a;
+      outerPath = cand;
+    }
+  }
+
+  const outerCanonRaw: Point2D[] = outerPath
+    ? outerPath.points.map((pt) => toCanonicalPoint(pt, st))
+    : [
+        { x: -hw, y: -hh },
+        { x: hw, y: -hh },
+        { x: hw, y: hh },
+        { x: -hw, y: hh },
+        { x: -hw, y: -hh },
+      ];
+  const outerCanonSimp = simplifyClosedPoly(outerCanonRaw, 0.35);
+  const outerRing = toClosedRingCoords(outerCanonSimp);
+  if (outerRing.length < 4) return [];
+
+  // Build exact safe interior MultiPolygon: outer - edge_capsules(margin) - structural_hole_keepouts
+  const holePad = Math.max(2.6, config.webMm);
+  const keepoutPolys: Polygon[] = [];
+  for (let i = 0; i < outerCanonSimp.length; i++) {
+    const a = outerCanonSimp[i];
+    const b = outerCanonSimp[(i + 1) % outerCanonSimp.length];
+    keepoutPolys.push(buildEdgeCapsulePolygon(a, b, margin));
+  }
+
+  for (const hp of baseCuts) {
+    if (hp === outerPath) continue;
+    const canonHole = hp.points.map((pt) => toCanonicalPoint(pt, st));
+    const hb = getBBox(canonHole);
+    if (hb.maxX - hb.minX < 0.5 && hb.maxY - hb.minY < 0.5) continue;
+    keepoutPolys.push(buildExpandedRectPolygon(hb.minX, hb.minY, hb.maxX, hb.maxY, holePad));
+  }
+
+  let safeRegion: MultiPolygon;
+  try {
+    safeRegion =
+      keepoutPolys.length > 0
+        ? polygonClipping.difference([outerRing], ...keepoutPolys)
+        : [[outerRing]];
+  } catch {
+    safeRegion = [
+      buildExpandedRectPolygon(-hw + margin, -hh + margin, hw - margin, hh - margin, 0),
+    ];
+  }
+
+  if (!safeRegion || safeRegion.length === 0) return [];
+
+  // Compute tight bbox of safeRegion
+  let sMinX = Infinity;
+  let sMinY = Infinity;
+  let sMaxX = -Infinity;
+  let sMaxY = -Infinity;
+  for (const poly of safeRegion) {
+    if (poly.length === 0) continue;
+    const rb = getRingBBox(poly[0]);
+    if (rb.minX < sMinX) sMinX = rb.minX;
+    if (rb.minY < sMinY) sMinY = rb.minY;
+    if (rb.maxX > sMaxX) sMaxX = rb.maxX;
+    if (rb.maxY > sMaxY) sMaxY = rb.maxY;
+  }
+  if (!Number.isFinite(sMinX) || sMaxX - sMinX < 6 || sMaxY - sMinY < 6) return [];
+
+  const isSimpleSingleConvexOrRect = safeRegion.length === 1 && safeRegion[0].length === 1;
+  const safeOuterRing = isSimpleSingleConvexOrRect ? safeRegion[0][0] : null;
+
+  const diag = Math.hypot(sMaxX - sMinX, sMaxY - sMinY) + 24;
   const scale = Math.max(0.45, Math.min(2.6, config.zoomPct / 100));
   const rad = (config.angleDeg * Math.PI) / 180;
 
@@ -2621,33 +2985,75 @@ export function generatePatternPathsForPanel(
 
   let idx = 0;
   for (const shape of rawShapes) {
-    const transformed = shape.points.map((pt) =>
-      rotatePoint({ x: pt.x + cx, y: pt.y + cy }, cx, cy, rad)
-    );
+    const transformed = shape.points.map((pt) => rotatePoint(pt, 0, 0, rad));
+    const tb = getBBox(transformed);
+    if (tb.maxX < sMinX || tb.minX > sMaxX || tb.maxY < sMinY || tb.minY > sMaxY) {
+      continue;
+    }
 
     if (shape.closed) {
-      const clipped = clipPolygonToRect(transformed, minX, minY, maxX, maxY);
-      if (clipped.length < 4 || polygonArea(clipped) < 1.2) continue;
+      // Fast-accept if strictly inside single-ring safeRegion without touching boundary
+      if (
+        safeOuterRing &&
+        tb.minX > sMinX + 0.05 &&
+        tb.maxX < sMaxX - 0.05 &&
+        tb.minY > sMinY + 0.05 &&
+        tb.maxY < sMaxY - 0.05 &&
+        transformed.every((pt) => pointInRing(pt.x, pt.y, safeOuterRing)) &&
+        !segmentsProperlyCrossRing(transformed, safeOuterRing)
+      ) {
+        if (polygonArea(transformed) >= 1.5 && tb.maxX - tb.minX >= 1.1 && tb.maxY - tb.minY >= 1.1) {
+          out.push({
+            id: `${panel.id}-pat-${config.patternId}-${idx++}`,
+            layerId,
+            role: config.role,
+            points: transformed.map((pt) => fromCanonicalPoint(pt, st)),
+            closed: true,
+            isHole: config.role === 'cut',
+            source: 'pattern',
+          });
+        }
+        continue;
+      }
 
-      out.push({
-        id: `${panel.id}-pat-${config.patternId}-${idx++}`,
-        layerId,
-        role: config.role,
-        points: clipped,
-        closed: true,
-        isHole: config.role === 'cut',
-      });
+      const shapeRing = toClosedRingCoords(transformed);
+      if (shapeRing.length < 4) continue;
+      let clippedMP: MultiPolygon;
+      try {
+        clippedMP = polygonClipping.intersection([shapeRing], safeRegion);
+      } catch {
+        continue;
+      }
+
+      for (const poly of clippedMP) {
+        if (poly.length === 0) continue;
+        const pts = ringToPoints(poly[0]);
+        if (pts.length < 4 || polygonArea(pts) < 1.5) continue;
+        const pb = getBBox(pts);
+        if (pb.maxX - pb.minX < 1.1 || pb.maxY - pb.minY < 1.1) continue;
+        out.push({
+          id: `${panel.id}-pat-${config.patternId}-${idx++}`,
+          layerId,
+          role: config.role,
+          points: pts.map((pt) => fromCanonicalPoint(pt, st)),
+          closed: true,
+          isHole: config.role === 'cut',
+          source: 'pattern',
+        });
+      }
     } else {
-      const chains = clipPolylineToRect(transformed, minX, minY, maxX, maxY);
+      const chains = clipPolylineToMultiPolygon(transformed, safeRegion);
       for (const chain of chains) {
         if (chain.length < 2) continue;
         out.push({
           id: `${panel.id}-pat-${config.patternId}-${idx++}`,
           layerId,
           role: config.role,
-          points: chain,
+          points: chain.map((pt) => fromCanonicalPoint(pt, st)),
           closed: false,
           isHole: false,
+          source: 'pattern',
+          label: 'open-pattern-slit',
         });
       }
     }

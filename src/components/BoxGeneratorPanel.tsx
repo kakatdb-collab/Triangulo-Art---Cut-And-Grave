@@ -1,22 +1,36 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Archive,
   Box,
   ChevronDown,
   ChevronUp,
   Coffee,
+  Disc,
   Gift,
   Grid,
   Headphones,
+  Image,
   KeyRound,
   Lamp,
+  Laptop,
   Layers,
   LayoutGrid,
   Loader2,
+  Package,
+  QrCode,
   RotateCcw,
   Ruler,
+  Search,
   Smartphone,
   Sparkles,
+  Trees,
   Wine,
+  X,
+  Clock,
+  CupSoda,
+  Flower2,
+  Frame,
+  Gamepad2,
 } from 'lucide-react';
 import {
   CalibrationSpec,
@@ -49,6 +63,10 @@ import {
   DEFAULT_DECORATIVE_TRAY_SPEC,
 } from '../engine/decorativeTrayGenerator';
 import {
+  EXTENDED_MODEL_OPENWORK_OPTIONS,
+  isExtendedModelId,
+} from '../engine/extendedModelsCatalog';
+import {
   buildParametricModelName,
   COFFEE_POD_PRESETS,
   getDefaultModelSpec,
@@ -72,6 +90,7 @@ interface BoxGeneratorPanelProps {
   onSelectModel: (modelId: ParametricModelId) => void;
   onActivateGeneratorKind: (kind: ActiveGeneratorKind) => void;
   onGenerateCalibration: (spec: CalibrationSpec) => void;
+  onOpenMeshSlicer?: () => void;
 }
 
 interface EditableNumberInputProps {
@@ -401,11 +420,13 @@ const MODEL_GALLERY_ENTRIES: GalleryEntry[] = [
     title: m.shortTitle,
     subtitle: m.description,
     category:
-      m.category === 'Suportes'
-        ? ('suportes' as const)
-        : m.category === 'Decoração & Brindes'
-          ? ('decoracao' as const)
-          : ('organizacao' as const),
+      m.category === 'Caixas'
+        ? ('caixas' as const)
+        : m.category === 'Suportes'
+          ? ('suportes' as const)
+          : m.category === 'Decoração & Brindes'
+            ? ('decoracao' as const)
+            : ('organizacao' as const),
     partsBadge: m.partsBadge,
   })),
 ];
@@ -414,12 +435,24 @@ const ModelGlyph: React.FC<{ entryKey: string; active: boolean }> = ({ entryKey,
   const cls = `w-4 h-4 shrink-0 ${active ? 'text-[var(--accent)]' : 'text-muted'}`;
   if (entryKey === 'box') return <Box className={cls} />;
   if (entryKey === 'tray') return <Gift className={cls} />;
-  if (entryKey === 'model:phone-stand') return <Smartphone className={cls} />;
+  if (entryKey === 'model:phone-stand' || entryKey === 'model:tablet-easel-stand') return <Smartphone className={cls} />;
   if (entryKey === 'model:headphone-stand') return <Headphones className={cls} />;
   if (entryKey === 'model:desk-organizer') return <LayoutGrid className={cls} />;
-  if (entryKey === 'model:table-lamp') return <Lamp className={cls} />;
-  if (entryKey === 'model:key-holder') return <KeyRound className={cls} />;
-  if (entryKey === 'model:wine-bottle-carrier') return <Wine className={cls} />;
+  if (entryKey === 'model:table-lamp' || /lamp|lantern|bedside|incense/.test(entryKey)) return <Lamp className={cls} />;
+  if (entryKey === 'model:key-holder' || /wall-mail/.test(entryKey)) return <KeyRound className={cls} />;
+  if (entryKey === 'model:wine-bottle-carrier' || /beer-/.test(entryKey)) return <Wine className={cls} />;
+  if (entryKey === 'model:laptop-stand' || /laptop-dock/.test(entryKey)) return <Laptop className={cls} />;
+  if (entryKey === 'model:coaster-set' || /vinyl-/.test(entryKey)) return <Disc className={cls} />;
+  if (entryKey === 'model:photo-frame' || /shadow-frame/.test(entryKey)) return <Frame className={cls} />;
+  if (entryKey === 'model:drawer-organizer' || /box|crate|chest|watch/.test(entryKey)) return <Archive className={cls} />;
+  if (/tree|cactus|reindeer|star/.test(entryKey)) return <Trees className={cls} />;
+  if (/clock|calendar/.test(entryKey)) return <Clock className={cls} />;
+  if (/qr-pix|menu-|nameplate/.test(entryKey)) return <QrCode className={cls} />;
+  if (/dice|controller|switch-|card-deck/.test(entryKey)) return <Gamepad2 className={cls} />;
+  if (/cupcake|coffee|napkin|tea/.test(entryKey)) return <CupSoda className={cls} />;
+  if (/planter|makeup|jewelry/.test(entryKey)) return <Flower2 className={cls} />;
+  if (/riser|display|stand|rack|shelf|hanger/.test(entryKey)) return <Package className={cls} />;
+  if (/photo/.test(entryKey)) return <Image className={cls} />;
   return <Coffee className={cls} />;
 };
 
@@ -437,11 +470,13 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
   onSelectModel,
   onActivateGeneratorKind,
   onGenerateCalibration,
+  onOpenMeshSlicer,
 }) => {
   const [subMode, setSubMode] = useState<'box' | 'tray' | 'model' | 'calibration'>(
     activeGeneratorKind
   );
   const [galleryCategory, setGalleryCategory] = useState<GalleryCategory>('all');
+  const [gallerySearch, setGallerySearch] = useState<string>('');
   const [galleryOpen, setGalleryOpen] = useState<boolean>(true);
   const [calSpec, setCalSpec] = useState<CalibrationSpec>({
     kind: 'kerf-comb',
@@ -541,11 +576,20 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
 
   const applyModelProportionScale = (factor: number) => {
     const maxH = modelSpec.modelId === 'wine-bottle-carrier' ? 390 : 310;
+    const minH =
+      modelSpec.modelId === 'wine-bottle-carrier'
+        ? 255
+        : modelSpec.modelId === 'coaster-set'
+          ? 38
+          : modelSpec.modelId === 'drawer-organizer'
+            ? 66
+            : 85;
+    const maxD = modelSpec.modelId === 'laptop-stand' ? 280 : 240;
     const nextW = Math.max(70, Math.min(340, Math.round(modelSpec.widthMm * factor)));
-    const nextD = Math.max(40, Math.min(240, Math.round(modelSpec.depthMm * factor)));
-    const nextH = Math.max(85, Math.min(maxH, Math.round(modelSpec.heightMm * factor)));
+    const nextD = Math.max(40, Math.min(maxD, Math.round(modelSpec.depthMm * factor)));
+    const nextH = Math.max(minH, Math.min(maxH, Math.round(modelSpec.heightMm * factor)));
     const nextFrontH = modelSpec.frontHeightMm
-      ? Math.max(36, Math.min(nextH - 22, Math.round(modelSpec.frontHeightMm * factor)))
+      ? Math.max(16, Math.min(nextH - 22, Math.round(modelSpec.frontHeightMm * factor)))
       : modelSpec.frontHeightMm;
     updateModel({
       widthMm: nextW,
@@ -568,10 +612,25 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
     PARAMETRIC_MODELS_CATALOG.find((m) => m.id === modelSpec.modelId) ??
     PARAMETRIC_MODELS_CATALOG[0];
 
-  const filteredEntries =
-    galleryCategory === 'all'
-      ? MODEL_GALLERY_ENTRIES
-      : MODEL_GALLERY_ENTRIES.filter((e) => e.category === galleryCategory);
+  const normalizedQuery = gallerySearch.trim().toLowerCase();
+  const filteredEntries = MODEL_GALLERY_ENTRIES.filter((e) => {
+    const matchesCat = galleryCategory === 'all' || e.category === galleryCategory;
+    if (!matchesCat) return false;
+    if (!normalizedQuery) return true;
+    return (
+      e.title.toLowerCase().includes(normalizedQuery) ||
+      e.subtitle.toLowerCase().includes(normalizedQuery) ||
+      (e.modelId?.toLowerCase().includes(normalizedQuery) ?? false)
+    );
+  });
+
+  const categoryCounts: Record<GalleryCategory, number> = {
+    all: MODEL_GALLERY_ENTRIES.length,
+    caixas: MODEL_GALLERY_ENTRIES.filter((e) => e.category === 'caixas').length,
+    suportes: MODEL_GALLERY_ENTRIES.filter((e) => e.category === 'suportes').length,
+    organizacao: MODEL_GALLERY_ENTRIES.filter((e) => e.category === 'organizacao').length,
+    decoracao: MODEL_GALLERY_ENTRIES.filter((e) => e.category === 'decoracao').length,
+  };
 
   const selectedEntryTitle =
     subMode === 'calibration'
@@ -614,11 +673,46 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
             <Grid className="w-3 h-3" />
             Calibrar
           </button>
+
+          {onOpenMeshSlicer && (
+            <button
+              type="button"
+              onClick={onOpenMeshSlicer}
+              className="px-2 py-1 rounded-md text-[10.5px] font-medium flex items-center gap-1 border border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 transition-colors shrink-0"
+              title="Fatiador 3D (STL / OBJ → Camadas Empilhadas ou Grade Waffle)"
+            >
+              <Box className="w-3 h-3" />
+              Fatiar 3D
+            </button>
+          )}
         </div>
 
         {/* Collapsible Model Gallery */}
         {galleryOpen && subMode !== 'calibration' && (
           <div className="space-y-2">
+            {/* Search bar for 65+ models */}
+            <div className="relative flex items-center">
+              <Search className="w-3.5 h-3.5 text-muted absolute left-2 pointer-events-none" />
+              <input
+                type="text"
+                value={gallerySearch}
+                onChange={(e) => setGallerySearch(e.target.value)}
+                placeholder={`Buscar entre ${MODEL_GALLERY_ENTRIES.length} modelos...`}
+                aria-label="Buscar modelo paramétrico"
+                className="w-full pl-7 pr-7 py-1.5 rounded-md border border-hairline surface-elevated text-[11px] focus:outline-none focus:border-[var(--accent)]"
+              />
+              {gallerySearch && (
+                <button
+                  type="button"
+                  onClick={() => setGallerySearch('')}
+                  aria-label="Limpar busca"
+                  className="absolute right-1.5 p-0.5 rounded hover:bg-white/10 text-muted hover:text-[var(--text-primary)]"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+
             <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
               {(
                 [
@@ -639,12 +733,17 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                       : 'surface-elevated text-muted hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  {label}
+                  {label} ({categoryCounts[catId]})
                 </button>
               ))}
             </div>
 
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-2 gap-1.5 max-h-[280px] overflow-y-auto pr-1">
+              {filteredEntries.length === 0 && (
+                <div className="col-span-2 py-6 text-center text-[11px] text-muted">
+                  Nenhum modelo encontrado para &ldquo;{gallerySearch}&rdquo;.
+                </div>
+              )}
               {filteredEntries.map((entry) => {
                 const isActive = activeEntryKey === entry.key;
                 return (
@@ -777,6 +876,7 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                   ['finger', 'Tampa Encaixada'],
                   ['sliding', 'Tampa Deslizante'],
                   ['hinged', 'Articulada (Hinge)'],
+                  ['living-hinge', 'Curva (Living Hinge)'],
                 ] as Array<[LidType, string]>
               ).map(([id, label]) => (
                 <button
@@ -796,6 +896,8 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
             <p className="mt-1.5 text-[10px] leading-relaxed text-subtle">
               {spec.lidType === 'hinged' &&
                 'Dobradiça real a laser: pinos pivô integrados na tampa, orelhas reforçadas com furo nas laterais e trava frontal chanfrada.'}
+              {spec.lidType === 'living-hinge' &&
+                'Caixa curva dobrável (Living Hinge): capa flexível com fendas alternadas de alívio + laterais arredondadas e frente encaixada.'}
               {spec.lidType === 'sliding' &&
                 'Canal cativo a laser: 2 trilhos inferiores encaixados em rasgos nas laterais + 2 guias superiores de travamento.'}
               {spec.lidType === 'finger' &&
@@ -1526,7 +1628,7 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                     ariaLabel="Profundidade do modelo em mm"
                     value={modelSpec.depthMm}
                     min={40}
-                    max={220}
+                    max={modelSpec.modelId === 'laptop-stand' ? 280 : 240}
                     step={5}
                     integer
                     onCommit={(val) => updateModel({ depthMm: val })}
@@ -1538,7 +1640,15 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                   <EditableNumberInput
                     ariaLabel="Altura do modelo em mm"
                     value={modelSpec.heightMm}
-                    min={modelSpec.modelId === 'wine-bottle-carrier' ? 255 : 85}
+                    min={
+                      modelSpec.modelId === 'wine-bottle-carrier'
+                        ? 255
+                        : modelSpec.modelId === 'coaster-set'
+                          ? 38
+                          : modelSpec.modelId === 'drawer-organizer'
+                            ? 66
+                            : 85
+                    }
                     max={modelSpec.modelId === 'wine-bottle-carrier' ? 390 : 310}
                     step={5}
                     integer
@@ -1924,6 +2034,331 @@ export const BoxGeneratorPanel: React.FC<BoxGeneratorPanelProps> = ({
                 </>
               );
             })()}
+
+            {modelSpec.modelId === 'laptop-stand' && (
+              <>
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Tamanho do Notebook (Preset Rápido)
+                  </span>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {[
+                      { label: 'Notebook 13–14"', w: 235, d: 230, h: 130, ang: 22, info: '235×230mm' },
+                      { label: 'Notebook 15–16"', w: 270, d: 255, h: 145, ang: 24, info: '270×255mm' },
+                      { label: 'MacBook / Tablet Pro', w: 200, d: 195, h: 112, ang: 20, info: '200×195mm' },
+                    ].map((preset) => {
+                      const active =
+                        modelSpec.widthMm === preset.w &&
+                        modelSpec.depthMm === preset.d &&
+                        modelSpec.heightMm === preset.h;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() =>
+                            updateModel({
+                              widthMm: preset.w,
+                              depthMm: preset.d,
+                              heightMm: preset.h,
+                              tiltAngleDeg: preset.ang,
+                            })
+                          }
+                          className={`py-1.5 px-2.5 rounded border text-left transition-colors flex items-center justify-between ${
+                            active
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <span className="text-[11px] font-medium">{preset.label}</span>
+                          <span className="text-[9.5px] font-mono opacity-80">{preset.info}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[10.5px] text-muted">Ângulo de Elevação</span>
+                    <span className="font-mono text-[10.5px] text-[var(--accent)] tabular-nums">
+                      {modelSpec.tiltAngleDeg}°
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={14}
+                    max={32}
+                    step={1}
+                    value={Math.max(14, Math.min(32, modelSpec.tiltAngleDeg))}
+                    onChange={(e) => updateModel({ tiltAngleDeg: Number(e.target.value) })}
+                    className="w-full accent-[var(--accent)] cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[9.5px] text-subtle">
+                    <span>14° (Baixo)</span>
+                    <span>22° (Ergonômico)</span>
+                    <span>32° (Alto)</span>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {modelSpec.modelId === 'coaster-set' && (
+              <>
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Quantidade de Porta-Copos
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {[4, 6].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => updateModel({ compartments: n })}
+                        className={`py-1.5 rounded border text-[11px] font-medium transition-colors ${
+                          (modelSpec.compartments >= 6 ? 6 : 4) === n
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {n} porta-copos
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Formato dos Porta-Copos
+                  </span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {([
+                      { id: 'hexagon', label: 'Hexagonal' },
+                      { id: 'circle', label: 'Redondo' },
+                      { id: 'rounded-square', label: 'Quadrado' },
+                    ] as const).map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => updateModel({ coasterShape: s.id })}
+                        className={`py-1.5 px-1 rounded border text-[10.5px] font-medium transition-colors ${
+                          (modelSpec.coasterShape ?? 'hexagon') === s.id
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Desenho Gravado (sem vazado)
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {LAMP_PATTERN_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateModel({ lampPattern: opt.id as LampPatternStyle })}
+                        className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                          modelSpec.lampPattern === opt.id
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {modelSpec.modelId === 'photo-frame' && (
+              <>
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Tamanho da Foto (Preset Rápido)
+                  </span>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {[
+                      { label: '10×15 cm', w: 146, h: 196, info: 'Clássico' },
+                      { label: '13×18 cm', w: 176, h: 226, info: 'Mesa' },
+                      { label: '15×21 cm (A5)', w: 196, h: 256, info: 'Destaque' },
+                    ].map((preset) => {
+                      const isLand = modelSpec.frameOrientation === 'landscape';
+                      const pw = isLand ? preset.h : preset.w;
+                      const ph = isLand ? preset.w : preset.h;
+                      const active = modelSpec.widthMm === pw && modelSpec.heightMm === ph;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => updateModel({ widthMm: pw, heightMm: ph })}
+                          className={`py-1.5 px-2.5 rounded border text-left transition-colors flex items-center justify-between ${
+                            active
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <span className="text-[11px] font-medium">{preset.label}</span>
+                          <span className="text-[9.5px] font-mono opacity-80">{preset.info}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">Orientação</span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {([
+                      { id: 'portrait', label: 'Retrato' },
+                      { id: 'landscape', label: 'Paisagem' },
+                    ] as const).map((o) => (
+                      <button
+                        key={o.id}
+                        type="button"
+                        onClick={() => {
+                          const minDim = Math.min(modelSpec.widthMm, modelSpec.heightMm);
+                          const maxDim = Math.max(modelSpec.widthMm, modelSpec.heightMm);
+                          updateModel({
+                            frameOrientation: o.id,
+                            widthMm: o.id === 'landscape' ? maxDim : minDim,
+                            heightMm: o.id === 'landscape' ? minDim : maxDim,
+                          });
+                        }}
+                        className={`py-1.5 rounded border text-[11px] font-medium transition-colors ${
+                          (modelSpec.frameOrientation ?? 'portrait') === o.id
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {o.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">
+                    Largura da Moldura (mm)
+                  </span>
+                  <EditableNumberInput
+                    ariaLabel="Largura da moldura do porta-retrato"
+                    value={modelSpec.frontHeightMm}
+                    min={16}
+                    max={36}
+                    step={2}
+                    integer
+                    onCommit={(val) => updateModel({ frontHeightMm: val })}
+                    className="w-full px-2 py-1.5 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+              </>
+            )}
+
+            {modelSpec.modelId === 'drawer-organizer' && (() => {
+              const tMat = Math.max(1.5, Math.min(12, material.thicknessMm));
+              const shellPad = Math.max(6, tMat * 1.15);
+              const cavityW = modelSpec.widthMm - 2 * shellPad - 2 * tMat;
+              const cavityD = modelSpec.depthMm - shellPad - tMat;
+              const cavityH = modelSpec.heightMm - 2 * tMat;
+              const dW = Math.max(0, Math.round(cavityW - 3.2 - 2 * Math.max(5.5, tMat * 1.1) - 2 * tMat));
+              const dD = Math.max(0, Math.round(cavityD - 2.2 - 2 * Math.max(5.5, tMat * 1.1) - 2 * tMat));
+              const dH = Math.max(0, Math.round(cavityH - 2.6 - tMat));
+              return (
+                <>
+                  <div>
+                    <span className="block text-[10.5px] text-muted mb-1">
+                      Tamanho da Caixa (Preset Rápido)
+                    </span>
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {[
+                        { label: 'Compacta', w: 132, d: 118, h: 78, info: '132×118×78mm' },
+                        { label: 'Escritório', w: 165, d: 145, h: 92, info: '165×145×92mm' },
+                        { label: 'Grande', w: 220, d: 185, h: 112, info: '220×185×112mm' },
+                      ].map((preset) => {
+                        const active =
+                          modelSpec.widthMm === preset.w &&
+                          modelSpec.depthMm === preset.d &&
+                          modelSpec.heightMm === preset.h;
+                        return (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() =>
+                              updateModel({ widthMm: preset.w, depthMm: preset.d, heightMm: preset.h })
+                            }
+                            className={`py-1.5 px-2.5 rounded border text-left transition-colors flex items-center justify-between ${
+                              active
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                                : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            <span className="text-[11px] font-medium">{preset.label}</span>
+                            <span className="text-[9.5px] font-mono opacity-80">{preset.info}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="px-2.5 py-2 rounded-md border border-hairline surface-elevated text-[10.5px] text-muted space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span>Vão interno útil da gaveta</span>
+                      <span className="font-mono font-semibold text-emerald-400 tabular-nums">
+                        {dW}×{dD}×{dH} mm
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-subtle leading-snug">
+                      Use o botão <strong className="text-[var(--text-primary)]">Abrir Tampa</strong> no 3D para deslizar a gaveta.
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
+
+            {/* Extended catalog models: openwork style & quick compartments selector */}
+            {isExtendedModelId(modelSpec.modelId) && (
+              <div className="space-y-2.5 pt-1">
+                <div>
+                  <span className="block text-[10.5px] text-muted mb-1">Estilo de Vazado Decorativo</span>
+                  <div className="grid grid-cols-3 gap-1">
+                    {EXTENDED_MODEL_OPENWORK_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateModel({ lampPattern: opt.id })}
+                        className={`py-1 px-1.5 rounded border text-[10px] font-medium transition-colors ${
+                          modelSpec.lampPattern === opt.id
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-hairline surface-elevated text-muted hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {/caddy|organizer|rack|dock|chest|station|tray/.test(modelSpec.modelId) && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] text-muted">Compartimentos / Divisões</span>
+                    <EditableNumberInput
+                      ariaLabel="Compartimentos do modelo"
+                      value={modelSpec.compartments}
+                      min={2}
+                      max={4}
+                      integer
+                      onCommit={(val) => updateModel({ compartments: val })}
+                      className="w-20 px-2 py-1 rounded-md border border-hairline surface-elevated font-mono tabular-nums text-xs text-right focus:outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Engraved text field for all models except lamp */}
             {modelSpec.modelId !== 'table-lamp' && (

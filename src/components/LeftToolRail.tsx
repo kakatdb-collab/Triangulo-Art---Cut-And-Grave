@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Anchor,
   Circle,
   Grid3X3,
   ImageUp,
@@ -11,6 +12,7 @@ import {
   Spline,
   Square,
   Type,
+  Waypoints,
   X,
 } from 'lucide-react';
 import { DrawToolMode, LayerRole } from '../types/cad';
@@ -146,6 +148,32 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
       >
         <Ruler className="w-4 h-4" />
         <span>Régua</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          setPopover('none');
+          onSelectTool(activeTool === 'node-edit' ? 'edit' : 'node-edit');
+        }}
+        className={railBtnClass(activeTool === 'node-edit')}
+        title="Editor de Nós — arrastar vértices, inserir (+), suavizar (duplo clique) e remover"
+      >
+        <Waypoints className="w-4 h-4" />
+        <span>Nós</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          setPopover('none');
+          onSelectTool(activeTool === 'tabs-edit' ? 'edit' : 'tabs-edit');
+        }}
+        className={railBtnClass(activeTool === 'tabs-edit')}
+        title="Pontes / Tabs Manuais — clique no contorno de corte p/ adicionar ou remover pontes"
+      >
+        <Anchor className="w-4 h-4" />
+        <span>Pontes</span>
       </button>
 
       <button

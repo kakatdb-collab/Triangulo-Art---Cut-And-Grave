@@ -54,7 +54,7 @@ export type FitMode = 'press' | 'slip' | 'glue';
 
 export type JointStyle = 'fingers' | 'flex-tabs' | 'chamfered' | 't-slot';
 
-export type LidType = 'open' | 'finger' | 'sliding' | 'hinged';
+export type LidType = 'open' | 'finger' | 'sliding' | 'hinged' | 'living-hinge';
 
 export type PostProcessorId = 'grbl-laser' | 'grblhal' | 'fluidnc' | 'marlin';
 
@@ -89,6 +89,8 @@ export interface VectorPath {
   powerPctOverride?: number;
   speedMmMinOverride?: number;
   passesOverride?: number;
+  /** Manual clickable holding-tab positions along path arc-length (0..1) */
+  manualTabFractions?: number[];
 }
 
 export interface PanelLidAnimation3D {
@@ -105,6 +107,17 @@ export interface PanelTransform3D {
   lidAnimation?: PanelLidAnimation3D;
 }
 
+export interface PanelSheetTransform2D {
+  /** 2x2 orthogonal matrix [a, b, c, d] mapping canonical centered point (u, v) -> local 2D (x, y) via p_local = M * p_canon + center */
+  m: [number, number, number, number];
+  /** Position of canonical panel center (origW/2, origH/2) in current local (0..widthMm, 0..heightMm) coordinates */
+  centerX: number;
+  centerY: number;
+  /** Canonical unrotated width/height (mm) before 2D sheet rotations/mirrors */
+  origW: number;
+  origH: number;
+}
+
 export interface CadPanel {
   id: string;
   label: string;
@@ -119,6 +132,7 @@ export interface CadPanel {
   locked?: boolean;
   groupId?: string;
   rotationDeg?: number;
+  sheetTransform?: PanelSheetTransform2D;
   cornerRadiusMm?: number;
   processTag?: string; // e.g. 'Imprimir e depois cortar', 'Calibração', 'QR Code'
 }
@@ -136,6 +150,8 @@ export type DrawToolMode =
   | 'pan'
   | 'measure'
   | 'lasso'
+  | 'node-edit'
+  | 'tabs-edit'
   | 'rect'
   | 'ellipse'
   | 'arc-3pt'
@@ -213,6 +229,8 @@ export interface CadTextElement {
   fillMode?: TextFillMode;
   hatchSpacingMm?: number; // 0.15..1.5 mm spacing between engraving fill scanlines
   cachedNormalizedPaths?: NormalizedArtworkPath[]; // Live vectorized paths in 0..1 space
+  arcBendDeg?: number; // -360..360 curve bending angle (0 = straight)
+  arcRadiusMm?: number; // Optional explicit bend radius (mm)
 }
 
 export type ArtworkImportMode = 'photo-scanline' | 'contour' | 'svg-vector';
@@ -231,6 +249,13 @@ export type PhotoDitheringAlgorithm =
   | 'halftone'
   | 'threshold';
 
+export type WoodPhotoPresetId =
+  | 'auto-wood'
+  | 'mdf-portrait'
+  | 'plywood-high-clarity'
+  | 'hardwood-bamboo'
+  | 'wood-logo-lineart';
+
 export interface CadArtworkElement {
   id: string;
   name: string;
@@ -248,12 +273,15 @@ export interface CadArtworkElement {
   enabled: boolean;
   threshold: number; // 40..220
   invert: boolean;
-  scanlineDensity: number; // 40..120 rows
+  scanlineDensity: number; // 40..240 rows
   contrast?: number; // -60..+80
   brightness?: number; // -60..+60
   gamma?: number; // 0.5..2.2
   sharpen?: number; // 0..100
   dithering?: PhotoDitheringAlgorithm;
+  woodPresetId?: WoodPhotoPresetId;
+  dotGainCompPct?: number; // 0..100 anti-charring thermal dot-gain compensation
+  localDetailPct?: number; // 0..100 local micro-contrast boost
   recommendedDpi?: number;
   recommendedSpeedMmMin?: number;
   recommendedPowerPct?: number;
@@ -312,6 +340,17 @@ export interface CutLayerConfig {
   tabWidthMm?: number; // Width of each uncut bridge in mm (0.8..5.0)
   overscanMm?: number; // Lead-in/lead-out accel ramp for raster engraving (0..6mm)
   optimizePaths?: boolean; // Bidirectional G0 travel minimizer + inner-before-outer
+  applyKerfOffset?: boolean; // Real directional kerf offset (+kerf/2 outer, -kerf/2 non-slot holes)
+  leadInMm?: number; // Lead-in/lead-out distance for closed cut loops (0..5 mm)
+  overcutMm?: number; // Loop closure overcut distance (0..2 mm)
+  commonLineCutting?: boolean; // Deduplicate shared cut segments between touching parts
+  cncOperation?: 'profile-outside' | 'profile-inside' | 'pocket';
+  toolDiameterMm?: number;
+  stepoverPct?: number;
+  cutDepthMm?: number;
+  stepdownMm?: number;
+  safeZMm?: number;
+  plungeFeedMmMin?: number;
 }
 
 export interface MaterialPreset {
@@ -404,14 +443,86 @@ export interface DecorativeTraySpec {
   partSpacingMm: number;
 }
 
-export type ParametricModelId =
+export type CoreParametricModelId =
   | 'phone-stand'
   | 'headphone-stand'
   | 'desk-organizer'
   | 'table-lamp'
   | 'key-holder'
   | 'coffee-dispenser'
-  | 'wine-bottle-carrier';
+  | 'wine-bottle-carrier'
+  | 'laptop-stand'
+  | 'coaster-set'
+  | 'photo-frame'
+  | 'drawer-organizer';
+
+export type ExtendedParametricModelId =
+  // 1. Tiered Risers (5)
+  | 'cupcake-riser-3tier'
+  | 'perfume-display-riser'
+  | 'miniature-display-stand'
+  | 'spice-rack-3tier'
+  | 'craft-fair-display'
+  // 2. Angled Cradles (5)
+  | 'tablet-easel-stand'
+  | 'cookbook-stand'
+  | 'vinyl-now-playing-stand'
+  | 'plate-display-easel'
+  | 'switch-console-stand'
+  // 3. Slot Racks (5)
+  | 'vertical-laptop-dock'
+  | 'game-controller-rack'
+  | 'paint-bottle-rack'
+  | 'nail-polish-rack'
+  | 'eyeglass-display-rack'
+  // 4. Compartment Caddies (6)
+  | 'remote-control-caddy'
+  | 'cutlery-picnic-caddy'
+  | 'makeup-brush-caddy'
+  | 'tool-screwdriver-caddy'
+  | 'art-marker-organizer'
+  | 'tea-chest-6comp'
+  // 5. Countertop Signs & Clocks (5)
+  | 'qr-pix-counter-stand'
+  | 'menu-table-tent'
+  | 'desk-nameplate-stand'
+  | 'perpetual-desk-calendar'
+  | 'minimalist-desk-clock'
+  // 6. Openwork Lanterns (5)
+  | 'moroccan-candle-lantern'
+  | 'christmas-star-lantern'
+  | 'japanese-kumiko-lamp'
+  | 'ambient-bedside-cube'
+  | 'incense-aroma-box'
+  // 7. Cross-Slot 3D Sculptures (4)
+  | 'christmas-tree-3d'
+  | 'reindeer-trophy-stand'
+  | 'geometric-star-topper'
+  | 'botanical-cactus-3d'
+  // 8. Wall Shelves & Holders (4)
+  | 'wall-floating-shelf'
+  | 'wall-mail-key-station'
+  | 'medal-display-hanger'
+  | 'jewelry-earring-stand'
+  // 9. Specialty Gift Boxes & Crates (5)
+  | 'beer-6pack-carrier'
+  | 'mini-wooden-crate'
+  | 'keepsake-treasure-box'
+  | 'watch-valet-box'
+  | 'pencil-case-box'
+  // 10. Kitchen & Coffee Station (4)
+  | 'napkin-holder-modern'
+  | 'coffee-filter-v60-holder'
+  | 'coffee-station-tray'
+  | 'tissue-box-cover'
+  // 11. Gaming & Tabletop (2)
+  | 'rpg-dice-tower'
+  | 'card-deck-box'
+  // 12. Planters & Shadow Boxes (2)
+  | 'succulent-planter-box'
+  | 'deep-shadow-frame';
+
+export type ParametricModelId = CoreParametricModelId | ExtendedParametricModelId;
 
 export type LampPatternStyle = 'snowflakes' | 'diamonds' | 'stars' | 'arches' | 'slats';
 export type CoffeePodKind = 'nespresso' | 'dolce-gusto' | 'tea-bags';
@@ -429,6 +540,8 @@ export interface ParametricModelSpec {
   socketDiameterMm: number;
   lampPattern: LampPatternStyle;
   coffeePodKind: CoffeePodKind;
+  coasterShape?: 'circle' | 'hexagon' | 'rounded-square';
+  frameOrientation?: 'portrait' | 'landscape';
   cableSlot: boolean;
   engraveText: string;
   fitMode: FitMode;
@@ -470,6 +583,8 @@ export interface ValidationIssue {
   suggestedFix?: string;
   locationMm?: Point2D;
   panelId?: string;
+  pathId?: string;
+  detectedThicknessMm?: number;
   sheetIndex?: number;
   autoFixable: boolean;
 }
@@ -519,6 +634,8 @@ export interface GCodeSegment {
   layerId?: string;
   panelLabel?: string;
   layerName?: string;
+  effectiveSpeedMmMin?: number;
+  heatIntensity?: number; // 0..1 normalized M4 thermal burn risk
 }
 
 export interface GCodeLintIssue {
@@ -540,6 +657,51 @@ export interface GCodeProgram {
   overscanLines?: number;
   rapidSavedMm?: number;
   executableLineCount?: number;
+  commonLinesMerged?: number;
+  kerfCompensatedCount?: number;
+  overcutAppliedCount?: number;
+  rotaryEnabled?: boolean;
+  cnc25DEnabled?: boolean;
+  kinematicSeconds?: number;
+}
+
+export interface RotaryAxisConfig {
+  enabled: boolean;
+  mode: 'chuck' | 'roller';
+  objectDiameterMm: number;
+  rollerDiameterMm: number;
+  stepsPerRotationMm: number;
+  axis: 'Y' | 'A';
+  splitWidthMm: number;
+  invertDirection: boolean;
+}
+
+export interface CncRouter25DConfig {
+  enabled: boolean;
+  toolDiameterMm: number;
+  cutDepthMm: number;
+  stepdownMm: number;
+  safeZMm: number;
+  plungeFeedMmMin: number;
+  stepoverPct: number;
+  autoDogbones: boolean;
+  rampEntry: boolean;
+}
+
+export interface WifiControllerConfig {
+  host: string;
+  wsPort: number;
+  protocol: 'fluidnc' | 'esp3d';
+}
+
+export interface ScrapFreeZone {
+  id: string;
+  x: number;
+  y: number;
+  widthMm: number;
+  heightMm: number;
+  areaMm2: number;
+  confidence: number;
 }
 
 export interface GrblMacro {

@@ -3,6 +3,7 @@ import {
   CadArtworkElement,
   CadPanel,
   CadTextElement,
+  CncRouter25DConfig,
   CutLayerConfig,
   GCodeLintIssue,
   GCodeProgram,
@@ -13,9 +14,19 @@ import {
   ParametricBoxSpec,
   PatternOverlayConfig,
   Point2D,
+  RotaryAxisConfig,
   SheetConfig,
   StartFromMode,
 } from '../types/cad';
+import {
+  applyDirectionalKerfOffset,
+  applyOvercutToClosedLoop,
+  computeLeadInOut,
+  computeTrapezoidalSegmentKinematics,
+  deduplicateCommonLines,
+} from './camAdvancedEngine';
+import { transformPointForRotary } from './rotaryEngine';
+import { emitCnc25DPathGCode, generatePocketToolpaths } from './cncRouter25DEngine';
 
 function getGlobalBounds(panels: CadPanel[]): { minX: number; minY: number; maxX: number; maxY: number } {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -35,12 +46,43 @@ function getGlobalBounds(panels: CadPanel[]): { minX: number; minY: number; maxX
   return { minX, minY, maxX, maxY };
 }
 
+function offsetPanelsBySheet(panels: CadPanel[], sheetGapMm = 20): CadPanel[] {
+  const sheetIndices = Array.from(new Set(panels.map((p) => p.sheetIndex ?? 0))).sort(
+    (a, b) => a - b
+  );
+  if (sheetIndices.length <= 1) return panels;
+
+  const sheetOffsetX = new Map<number, number>();
+  let cursorX = 0;
+  for (const sIdx of sheetIndices) {
+    sheetOffsetX.set(sIdx, cursorX);
+    let sheetMinX = Infinity;
+    let sheetMaxX = -Infinity;
+    for (const p of panels) {
+      if ((p.sheetIndex ?? 0) !== sIdx) continue;
+      const pMin = p.nestedX;
+      const pMax = p.nestedX + p.widthMm;
+      if (pMin < sheetMinX) sheetMinX = pMin;
+      if (pMax > sheetMaxX) sheetMaxX = pMax;
+    }
+    const span = Number.isFinite(sheetMaxX) && Number.isFinite(sheetMinX) ? Math.max(10, sheetMaxX) : 0;
+    cursorX += span + sheetGapMm;
+  }
+
+  return panels.map((p) => {
+    const offX = sheetOffsetX.get(p.sheetIndex ?? 0) ?? 0;
+    if (offX === 0) return p;
+    return { ...p, nestedX: p.nestedX + offX };
+  });
+}
+
 /**
  * 1:1 Millimeter SVG compatible with LightBurn, RDWorks, and LaserGRBL
  */
 export function exportToSvg(panels: CadPanel[], layers: CutLayerConfig[]): string {
+  const laidOut = offsetPanelsBySheet(panels);
   const layerMap = new Map(layers.map((l) => [l.id, l]));
-  const b = getGlobalBounds(panels);
+  const b = getGlobalBounds(laidOut);
   const pad = 5;
   const w = Number((b.maxX - b.minX + pad * 2).toFixed(2));
   const h = Number((b.maxY - b.minY + pad * 2).toFixed(2));
@@ -52,7 +94,7 @@ export function exportToSvg(panels: CadPanel[], layers: CutLayerConfig[]): strin
   };
 
   const groups: string[] = [];
-  for (const panel of panels) {
+  for (const panel of laidOut) {
     const pathEls: string[] = [];
     for (const path of panel.paths) {
       const l = layerMap.get(path.layerId);
@@ -87,8 +129,9 @@ ${groups.join('\n')}
  * DXF R12 / LWPOLYLINE exporter in millimeters ($INSUNITS = 4)
  */
 export function exportToDxf(panels: CadPanel[], layers: CutLayerConfig[]): string {
+  const laidOut = offsetPanelsBySheet(panels);
   const layerMap = new Map(layers.map((l) => [l.id, l]));
-  const b = getGlobalBounds(panels);
+  const b = getGlobalBounds(laidOut);
   const out: string[] = [
     '0', 'SECTION',
     '2', 'HEADER',
@@ -107,7 +150,7 @@ export function exportToDxf(panels: CadPanel[], layers: CutLayerConfig[]): strin
     '2', 'ENTITIES',
   ];
 
-  for (const panel of panels) {
+  for (const panel of laidOut) {
     for (const path of panel.paths) {
       const l = layerMap.get(path.layerId);
       if (l && !l.enabled) continue;
@@ -230,11 +273,18 @@ export function generateGCodeProgram(
     jobOrigin?: JobOriginAnchor;
     includeFrameMacro?: boolean;
     sheetHeightMm?: number;
+    rotaryConfig?: RotaryAxisConfig;
+    cnc25DConfig?: CncRouter25DConfig;
+    materialKerfMm?: number;
   }
 ): GCodeProgram {
   const startFrom = options?.startFrom ?? 'absolute';
   const jobOrigin = options?.jobOrigin ?? 'bottom-left';
   const includeFrame = options?.includeFrameMacro ?? false;
+  const rotaryConfig = options?.rotaryConfig;
+  const rotaryActive = Boolean(rotaryConfig?.enabled);
+  const cnc25DConfig = options?.cnc25DConfig;
+  const materialKerfMm = Math.max(0, options?.materialKerfMm ?? 0.14);
   // Home-Anchored Virtual Sheet: bottom-left corner of the cutting sheet (0, originSheetH)
   // coincides 1:1 with Machine Home (X=0, Y=0) in GRBL Cartesian space (+X right, +Y up)
   const originSheetH =
@@ -261,14 +311,23 @@ export function generateGCodeProgram(
     // Machine Home Y=0 is at the bottom-left of the virtual cutting sheet (screen Y = originSheetH)
     const gy = originSheetH - (panel.nestedY + pt.y);
     const cleanZero = (v: number) => (Math.abs(v) < 0.0005 ? 0 : Number(v.toFixed(3)));
-    if (startFrom === 'absolute') {
-      return { x: cleanZero(gx), y: cleanZero(gy) };
+    const base =
+      startFrom === 'absolute'
+        ? { x: cleanZero(gx), y: cleanZero(gy) }
+        : { x: cleanZero(gx - originOffsetX), y: cleanZero(gy - (originSheetH - originOffsetY)) };
+    if (rotaryActive && rotaryConfig && rotaryConfig.axis === 'Y') {
+      const rp = transformPointForRotary(base, rotaryConfig, 0);
+      return { x: cleanZero(rp.x), y: cleanZero(rp.y) };
     }
-    const baseY = originSheetH - originOffsetY;
-    return {
-      x: cleanZero(gx - originOffsetX),
-      y: cleanZero(gy - baseY),
-    };
+    return base;
+  };
+
+  const formatMoveCoords = (pt: Point2D): string => {
+    if (rotaryActive && rotaryConfig?.axis === 'A') {
+      const rp = transformPointForRotary(pt, rotaryConfig, 0);
+      return `X${rp.x.toFixed(3)} A${(rp.aDeg ?? 0).toFixed(3)}`;
+    }
+    return `X${pt.x.toFixed(3)} Y${pt.y.toFixed(3)}`;
   };
 
   const lines: string[] = [];
@@ -282,6 +341,10 @@ export function generateGCodeProgram(
   let tabsInserted = 0;
   let overscanLines = 0;
   let rapidSavedMm = 0;
+  let commonLinesMerged = 0;
+  let kerfCompensatedCount = 0;
+  let overcutAppliedCount = 0;
+  let cnc25DEnabled = false;
 
   const rapidMmSec = Math.max(10, machine.rapidSpeedMmMin / 60);
   const isMarlin = machine.postProcessor === 'marlin';
@@ -294,11 +357,13 @@ export function generateGCodeProgram(
     return Number(Math.max(0.1, Math.min(machine.bedWidthMm - 0.1, x)).toFixed(3));
   };
 
-  // Splits a closed outer contour into sub-polylines separated by uncut holding tabs (bridges)
+  // Splits a closed outer contour into sub-polylines separated by uncut holding tabs (bridges).
+  // When `manualFractions` is supplied, honors exact user-placed tab positions along perimeter.
   const splitClosedPathWithHoldingTabs = (
     pts: Point2D[],
     tabsCount: number,
-    tabWidthMm: number
+    tabWidthMm: number,
+    manualFractions?: number[]
   ): { subPaths: Point2D[][]; tabsCountUsed: number } => {
     if (pts.length < 3) return { subPaths: [pts], tabsCountUsed: 0 };
     const first = pts[0];
@@ -317,8 +382,12 @@ export function generateGCodeProgram(
       cumLen.push(totalLen);
     }
 
-    // Do not insert tabs on tiny paths where bridges would destroy geometry
-    if (totalLen < Math.max(24, safeCount * safeWidth * 3)) {
+    const useManual = Array.isArray(manualFractions) && manualFractions.length > 0;
+    // Do not insert auto tabs on tiny paths where bridges would destroy geometry
+    if (!useManual && totalLen < Math.max(24, safeCount * safeWidth * 3)) {
+      return { subPaths: [pts], tabsCountUsed: 0 };
+    }
+    if (useManual && totalLen < Math.max(10, safeWidth * 2)) {
       return { subPaths: [pts], tabsCountUsed: 0 };
     }
 
@@ -337,18 +406,23 @@ export function generateGCodeProgram(
       return pts[pts.length - 1];
     };
 
-    const step = totalLen / safeCount;
+    const centers = useManual
+      ? [...manualFractions!]
+          .filter((f) => Number.isFinite(f) && f >= 0.02 && f <= 0.98)
+          .sort((a, bF) => a - bF)
+          .map((f) => f * totalLen)
+      : Array.from({ length: safeCount }, (_, i) => ((i + 0.5) * totalLen) / safeCount);
+
     const halfTab = safeWidth / 2;
     const cutIntervals: Array<[number, number]> = [];
     let cursor = 0;
-    for (let i = 0; i < safeCount; i++) {
-      const center = (i + 0.5) * step;
-      const gapStart = Math.max(cursor + 0.5, center - halfTab);
-      const gapEnd = Math.min(totalLen - 0.5, center + halfTab);
+    for (const center of centers) {
+      const gapStart = Math.max(cursor + 0.3, center - halfTab);
+      const gapEnd = Math.min(totalLen - 0.3, center + halfTab);
       if (gapStart > cursor + 0.3) {
         cutIntervals.push([cursor, gapStart]);
       }
-      cursor = gapEnd;
+      cursor = Math.max(cursor, gapEnd);
     }
     if (totalLen - cursor > 0.3) {
       cutIntervals.push([cursor, totalLen]);
@@ -368,7 +442,7 @@ export function generateGCodeProgram(
 
     return {
       subPaths: subPaths.length > 0 ? subPaths : [pts],
-      tabsCountUsed: subPaths.length > 1 ? safeCount : 0,
+      tabsCountUsed: subPaths.length > 1 ? centers.length : 0,
     };
   };
 
@@ -430,14 +504,18 @@ export function generateGCodeProgram(
     });
 
   const preTabOpenCutLoops: Array<{ lineNumber: number; gapMm: number; label: string }> = [];
+  const skipClosureCheckSegIdx = new Set<number>();
 
   for (const layer of orderedLayers) {
     // Collect all paths on this layer, sorting Inner Holes BEFORE Outer Perimeters (OpenCAMStudio Hole Nesting)
     type JobItem = {
+      id: string;
       panel: CadPanel;
       points: Point2D[];
       closed: boolean;
       isHole: boolean;
+      isIntentionalSlit: boolean;
+      manualTabFractions?: number[];
       role: 'cut' | 'engrave' | 'score';
       powerPct: number;
       speedMmMin: number;
@@ -469,16 +547,72 @@ export function generateGCodeProgram(
       for (const p of panel.paths) {
         if (p.ignored) continue;
         if (p.layerId === layer.id && p.points.length >= 2) {
-          const mapped = normalizeCutPoints(
+          const isIntentionalSlit =
+            p.source === 'pattern' &&
+            (p.label === 'open-pattern-slit' || p.id.includes('-pat-living-hinge-'));
+          let mapped = normalizeCutPoints(
             p.points.map((pt) => mapPoint(panel, pt)),
             Boolean(p.closed)
           );
           if (mapped.length < 2) continue;
+
+          // Directional kerf compensation (Golden Rule safe: structural mortise slots protected!)
+          if (
+            layer.role === 'cut' &&
+            layer.applyKerfOffset &&
+            p.closed &&
+            !isIntentionalSlit &&
+            materialKerfMm > 0.01
+          ) {
+            const compensated = applyDirectionalKerfOffset(
+              mapped,
+              Boolean(p.isHole),
+              materialKerfMm,
+              true
+            );
+            if (compensated !== mapped) {
+              mapped = compensated;
+              kerfCompensatedCount++;
+            }
+          }
+
+          // CNC 2.5D pocket clearing strokes for closed shapes
+          if (
+            cnc25DConfig?.enabled &&
+            isCncSpindle &&
+            layer.cncOperation === 'pocket' &&
+            p.closed &&
+            !isIntentionalSlit
+          ) {
+            cnc25DEnabled = true;
+            const toolDia = layer.toolDiameterMm ?? cnc25DConfig.toolDiameterMm ?? 3.175;
+            const stepover = layer.stepoverPct ?? cnc25DConfig.stepoverPct ?? 45;
+            const pocketStrokes = generatePocketToolpaths(mapped, toolDia, stepover);
+            pocketStrokes.forEach((stroke, sIdx) => {
+              items.push({
+                id: `${p.id}-pkt-${sIdx}`,
+                panel,
+                points: stroke,
+                closed: false,
+                isHole: true,
+                isIntentionalSlit: true,
+                role: p.role,
+                powerPct: p.powerPctOverride ?? layer.powerPct,
+                speedMmMin: p.speedMmMinOverride ?? layer.speedMmMin,
+                passes: 1,
+              });
+            });
+            continue;
+          }
+
           items.push({
+            id: p.id,
             panel,
             points: mapped,
             closed: Boolean(p.closed),
             isHole: Boolean(p.isHole),
+            isIntentionalSlit,
+            manualTabFractions: p.manualTabFractions,
             role: p.role,
             powerPct: p.powerPctOverride ?? layer.powerPct,
             speedMmMin: p.speedMmMinOverride ?? layer.speedMmMin,
@@ -489,9 +623,55 @@ export function generateGCodeProgram(
     }
     if (items.length === 0) continue;
 
+    // Common-Line Cutting deduplication for shared outer cut edges
+    let workingItems = items;
+    if (layer.role === 'cut' && layer.commonLineCutting) {
+      const clRes = deduplicateCommonLines(items, 0.2);
+      if (clRes.mergedSegments > 0) {
+        workingItems = clRes.items;
+        commonLinesMerged += clRes.mergedSegments;
+        cutLengthMm -= 0; // saved length reflected naturally by removed segments
+      }
+    }
+
+    // Extract dense horizontal raster scanline blocks per panel BEFORE O(N^2) vector optimizeGroup
+    // so wood photos emit smooth single-sweep rows with inline S0 blanking and 1 overscan ramp per row!
+    const isRasterEnabled =
+      layer.role === 'engrave' && !isCncSpindle && !(rotaryActive && rotaryConfig?.axis === 'A');
+    const rasterByPanel = new Map<string, JobItem[]>();
+    const nonRasterItems: JobItem[] = [];
+
+    if (isRasterEnabled) {
+      const candidateByPanel = new Map<string, JobItem[]>();
+      for (const it of workingItems) {
+        const isHorizRun =
+          !it.closed &&
+          !it.isHole &&
+          it.points.length === 2 &&
+          Math.abs(it.points[1].y - it.points[0].y) <= 0.025 &&
+          Math.abs(it.points[1].x - it.points[0].x) >= 0.03;
+        if (isHorizRun) {
+          const arr = candidateByPanel.get(it.panel.id) ?? [];
+          arr.push(it);
+          candidateByPanel.set(it.panel.id, arr);
+        } else {
+          nonRasterItems.push(it);
+        }
+      }
+      for (const [panelId, group] of candidateByPanel.entries()) {
+        if (group.length >= 10) {
+          rasterByPanel.set(panelId, group);
+        } else {
+          nonRasterItems.push(...group);
+        }
+      }
+    } else {
+      nonRasterItems.push(...workingItems);
+    }
+
     // Split holes vs perimeters and optimize each group with bidirectional reversal & vertex rotation
-    const holes = items.filter((it) => it.isHole);
-    const outers = items.filter((it) => !it.isHole);
+    const holes = nonRasterItems.filter((it) => it.isHole);
+    const outers = nonRasterItems.filter((it) => !it.isHole);
     const shouldOptimize = layer.optimizePaths !== false;
 
     const measureRapid = (list: JobItem[], startX: number, startY: number): number => {
@@ -589,7 +769,16 @@ export function generateGCodeProgram(
     rapidSavedMm += optHoles.saved + optOuters.saved;
 
     const orderedItems = [...optHoles.sorted, ...optOuters.sorted];
-    const maxLayerPasses = Math.max(1, layer.passes, ...orderedItems.map((it) => it.passes));
+    const maxRasterPasses = Array.from(rasterByPanel.values()).reduce(
+      (acc, grp) => Math.max(acc, ...grp.map((it) => it.passes)),
+      1
+    );
+    const maxLayerPasses = Math.max(
+      1,
+      layer.passes,
+      maxRasterPasses,
+      ...orderedItems.map((it) => it.passes)
+    );
     const layerOverscanMm =
       layer.role === 'engrave' && !isCncSpindle ? Math.max(0, Math.min(6, layer.overscanMm ?? 0)) : 0;
     const layerTabsActive = layer.role === 'cut' && Boolean(layer.tabsEnabled);
@@ -611,6 +800,148 @@ export function generateGCodeProgram(
       if (pass > 0 && Math.abs(layer.zStepMm) > 0.001 && machine.zTravelMm > 0) {
         lines.push(`G0 Z${targetZ} ; Z-Step passe ${pass + 1} (${layer.zStepMm} mm)`);
         curZ = targetZ;
+      }
+
+      // Emit true single-sweep horizontal raster scanline blocks (1 overscan ramp per row!)
+      for (const rasterItems of rasterByPanel.values()) {
+        const passRuns = rasterItems.filter((it) => pass < Math.max(1, it.passes));
+        if (passRuns.length === 0) continue;
+
+        const firstPanel = passRuns[0].panel;
+        const itemPartLabel = firstPanel.label || firstPanel.id || 'Peça';
+        lines.push(`; @PART:${itemPartLabel} | ${layer.name}`);
+
+        const rowsMap = new Map<
+          number,
+          { rowY: number; runs: Array<{ xMin: number; xMax: number; powerPct: number; speedMmMin: number }> }
+        >();
+        for (const it of passRuns) {
+          const p0 = it.points[0];
+          const p1 = it.points[1];
+          const yMid = (p0.y + p1.y) * 0.5;
+          const rowKey = Math.round(yMid * 50); // 0.02 mm tolerance
+          let bucket = rowsMap.get(rowKey);
+          if (!bucket) {
+            bucket = { rowY: Number(yMid.toFixed(3)), runs: [] };
+            rowsMap.set(rowKey, bucket);
+          }
+          bucket.runs.push({
+            xMin: Math.min(p0.x, p1.x),
+            xMax: Math.max(p0.x, p1.x),
+            powerPct: it.powerPct,
+            speedMmMin: it.speedMmMin,
+          });
+        }
+
+        const sortedRows = Array.from(rowsMap.values()).sort((a, bRow) => a.rowY - bRow.rowY);
+        for (let rIdx = 0; rIdx < sortedRows.length; rIdx++) {
+          const row = sortedRows[rIdx];
+          const dir = rIdx % 2 === 0 ? 1 : -1;
+          const rowY = row.rowY;
+          const runs = [...row.runs].sort((a, bRun) =>
+            dir === 1 ? a.xMin - bRun.xMin : bRun.xMax - a.xMax
+          );
+          const feed = Math.round(runs[0].speedMmMin);
+          const rowFeedMmSec = Math.max(1, feed / 60);
+          const firstStart = dir === 1 ? runs[0].xMin : runs[0].xMax;
+          const lastEnd = dir === 1 ? runs[runs.length - 1].xMax : runs[runs.length - 1].xMin;
+          const leadInX =
+            layerOverscanMm > 0.05 ? clampBedX(firstStart - dir * layerOverscanMm) : firstStart;
+          const leadOutX =
+            layerOverscanMm > 0.05 ? clampBedX(lastEnd + dir * layerOverscanMm) : lastEnd;
+
+          const rDist = Math.hypot(leadInX - curX, rowY - curY);
+          if (rDist > 0.01) {
+            const rIdxLine = lines.length;
+            lines.push(`G0 X${leadInX.toFixed(3)} Y${rowY.toFixed(3)}`);
+            segments.push({
+              lineIndex: rIdxLine,
+              type: 'rapid',
+              from: { x: curX, y: curY },
+              to: { x: leadInX, y: rowY },
+              z: curZ,
+              powerPct: 0,
+              feedMmMin: machine.rapidSpeedMmMin,
+              layerId: layer.id,
+              panelLabel: itemPartLabel,
+              layerName: layer.name,
+            });
+            rapidLengthMm += rDist;
+            estimatedSeconds += rDist / rapidMmSec;
+            curX = leadInX;
+            curY = rowY;
+          }
+
+          // Arm laser at S0 before sweeping row
+          lines.push(isMarlin ? 'M106 S0' : `${laserOnCmd} S0`);
+          if (Math.abs(firstStart - leadInX) > 0.02) {
+            const liDist = Math.abs(firstStart - leadInX);
+            lines.push(`G1 X${firstStart.toFixed(3)} Y${rowY.toFixed(3)} F${feed}${isMarlin ? '' : ' S0'}`);
+            estimatedSeconds += liDist / rowFeedMmSec;
+            curX = firstStart;
+            curY = rowY;
+          }
+
+          for (const run of runs) {
+            const rStart = dir === 1 ? run.xMin : run.xMax;
+            const rEnd = dir === 1 ? run.xMax : run.xMin;
+
+            // Blank move across white gap with inline S0 at constant speed
+            if (Math.abs(rStart - curX) > 0.015) {
+              const gapDist = Math.abs(rStart - curX);
+              if (isMarlin) {
+                lines.push('M106 S0');
+                lines.push(`G1 X${rStart.toFixed(3)} Y${rowY.toFixed(3)} F${feed}`);
+              } else {
+                lines.push(`G1 X${rStart.toFixed(3)} Y${rowY.toFixed(3)} F${feed} S0`);
+              }
+              estimatedSeconds += gapDist / rowFeedMmSec;
+              curX = rStart;
+            }
+
+            if (Math.abs(rEnd - curX) <= 0.005) continue;
+            const burnS = Math.round((run.powerPct / 100) * (isMarlin ? 255 : machine.sMax));
+            if (isMarlin) {
+              lines.push(`M106 S${burnS}`);
+            }
+            const burnIdx = lines.length;
+            lines.push(
+              `G1 X${rEnd.toFixed(3)} Y${rowY.toFixed(3)} F${feed}${isMarlin ? '' : ` S${burnS}`}`
+            );
+            const burnDist = Math.abs(rEnd - curX);
+            segments.push({
+              lineIndex: burnIdx,
+              type: 'engrave',
+              from: { x: curX, y: rowY },
+              to: { x: rEnd, y: rowY },
+              z: curZ,
+              powerPct: run.powerPct,
+              feedMmMin: feed,
+              layerId: layer.id,
+              panelLabel: itemPartLabel,
+              layerName: layer.name,
+            });
+            cutLengthMm += burnDist;
+            estimatedSeconds += burnDist / rowFeedMmSec;
+            curX = rEnd;
+            curY = rowY;
+          }
+
+          if (Math.abs(leadOutX - curX) > 0.02) {
+            const loDist = Math.abs(leadOutX - curX);
+            if (isMarlin) {
+              lines.push('M106 S0');
+              lines.push(`G1 X${leadOutX.toFixed(3)} Y${rowY.toFixed(3)} F${feed}`);
+            } else {
+              lines.push(`G1 X${leadOutX.toFixed(3)} Y${rowY.toFixed(3)} F${feed} S0`);
+            }
+            estimatedSeconds += loDist / rowFeedMmSec;
+            curX = leadOutX;
+            curY = rowY;
+            overscanLines++;
+          }
+          lines.push(laserOffCmd);
+        }
       }
 
       let lastPartTag = '';
@@ -710,8 +1041,14 @@ export function generateGCodeProgram(
           continue;
         }
 
-        // Record any cut path that entered G-Code unclosed (even if holding tabs are enabled on other contours)
-        if (pass === 0 && item.role === 'cut' && item.points.length >= 2) {
+        // Record any cut path that entered G-Code unclosed (skip intentional living-hinge slits & common-line split runs)
+        if (
+          pass === 0 &&
+          item.role === 'cut' &&
+          !item.isIntentionalSlit &&
+          !layer.commonLineCutting &&
+          item.points.length >= 2
+        ) {
           const pFirst = item.points[0];
           const pLast = item.points[item.points.length - 1];
           const preTabGap = Math.hypot(pLast.x - pFirst.x, pLast.y - pFirst.y);
@@ -724,13 +1061,80 @@ export function generateGCodeProgram(
           }
         }
 
-        // Apply Holding Tabs / Bridges on closed outer cut perimeters (keeps small parts anchored!)
-        let subPolylines: Point2D[][] = [item.points];
-        if (layerTabsActive && !item.isHole && item.closed) {
+        // CNC Router 2.5D multi-stepdown emission (replaces laser M4 pass)
+        if (cnc25DConfig?.enabled && isCncSpindle && pass === 0) {
+          cnc25DEnabled = true;
+          const cncRes = emitCnc25DPathGCode(item.points, layer, cnc25DConfig);
+          lines.push(...cncRes.lines);
+          const pEnd = item.points[item.points.length - 1];
+          const pStart = item.points[0];
+          const lineIdx = lines.length - cncRes.lines.length;
+          segments.push({
+            lineIndex: lineIdx,
+            type: 'rapid',
+            from: { x: curX, y: curY },
+            to: { x: pStart.x, y: pStart.y },
+            z: layer.safeZMm ?? cnc25DConfig.safeZMm,
+            powerPct: 0,
+            feedMmMin: machine.rapidSpeedMmMin,
+            layerId: layer.id,
+            panelLabel: itemPartLabel,
+            layerName: layer.name,
+          });
+          for (let k = 1; k < item.points.length; k++) {
+            const segDist = Math.hypot(
+              item.points[k].x - item.points[k - 1].x,
+              item.points[k].y - item.points[k - 1].y
+            );
+            segments.push({
+              lineIndex: Math.min(lines.length - 1, lineIdx + k + 2),
+              type: item.role,
+              from: item.points[k - 1],
+              to: item.points[k],
+              z: -(layer.cutDepthMm ?? cnc25DConfig.cutDepthMm),
+              powerPct: item.powerPct,
+              feedMmMin: item.speedMmMin,
+              layerId: layer.id,
+              panelLabel: itemPartLabel,
+              layerName: layer.name,
+            });
+            skipClosureCheckSegIdx.add(segments.length - 1);
+            cutLengthMm += segDist * cncRes.depthPasses;
+            estimatedSeconds += (segDist * cncRes.depthPasses) / itemFeedMmSec;
+          }
+          curX = pEnd.x;
+          curY = pEnd.y;
+          curZ = layer.safeZMm ?? cnc25DConfig.safeZMm;
+          continue;
+        }
+
+        // Apply optional Overcut on closed cut contours (helps detach fibrous MDF/plywood cleanly)
+        let activePts = item.points;
+        let hasOvercut = false;
+        if (
+          layer.role === 'cut' &&
+          !item.isIntentionalSlit &&
+          item.closed &&
+          (layer.overcutMm ?? 0) >= 0.05 &&
+          (!item.manualTabFractions || item.manualTabFractions.length === 0)
+        ) {
+          const overcutPts = applyOvercutToClosedLoop(activePts, layer.overcutMm ?? 0);
+          if (overcutPts.length > activePts.length) {
+            activePts = overcutPts;
+            hasOvercut = true;
+            if (pass === 0) overcutAppliedCount++;
+          }
+        }
+
+        // Apply Holding Tabs / Bridges on closed outer cut perimeters (manual tabs take priority!)
+        const hasManualTabs = Boolean(item.manualTabFractions && item.manualTabFractions.length > 0);
+        let subPolylines: Point2D[][] = [activePts];
+        if ((layerTabsActive || hasManualTabs) && !item.isHole && item.closed) {
           const tabResult = splitClosedPathWithHoldingTabs(
-            item.points,
+            activePts,
             layerTabsCount,
-            layerTabWidthMm
+            layerTabWidthMm,
+            hasManualTabs ? item.manualTabFractions : undefined
           );
           subPolylines = tabResult.subPaths;
           if (pass === 0 && tabResult.tabsCountUsed > 0) {
@@ -738,20 +1142,36 @@ export function generateGCodeProgram(
           }
         }
 
+        // Optional angled Lead-In entry point in waste material
+        const leadIn =
+          layer.role === 'cut' &&
+          !item.isIntentionalSlit &&
+          (layer.leadInMm ?? 0) >= 0.2 &&
+          subPolylines.length > 0 &&
+          subPolylines[0].length >= 3
+            ? computeLeadInOut(subPolylines[0], item.isHole, layer.leadInMm ?? 0)
+            : null;
+        const skipClosureForItem =
+          item.isIntentionalSlit ||
+          Boolean(layer.commonLineCutting) ||
+          leadIn !== null ||
+          hasOvercut;
+
         for (let subIdx = 0; subIdx < subPolylines.length; subIdx++) {
           const pts = subPolylines[subIdx];
           if (pts.length < 2) continue;
           const p0 = pts[0];
-          const rDist = Math.hypot(p0.x - curX, p0.y - curY);
+          const entryPt = subIdx === 0 && leadIn ? leadIn.entry : p0;
+          const rDist = Math.hypot(entryPt.x - curX, entryPt.y - curY);
           if (rDist > 0.01) {
             const lineIdx = lines.length;
             const bridgeNote = subIdx > 0 ? ' ; Ponte de retenção (Tab)' : '';
-            lines.push(`G0 X${p0.x.toFixed(3)} Y${p0.y.toFixed(3)}${bridgeNote}`);
+            lines.push(`G0 ${formatMoveCoords(entryPt)}${bridgeNote}`);
             segments.push({
               lineIndex: lineIdx,
               type: 'rapid',
               from: { x: curX, y: curY },
-              to: { x: p0.x, y: p0.y },
+              to: { x: entryPt.x, y: entryPt.y },
               z: curZ,
               powerPct: 0,
               feedMmMin: machine.rapidSpeedMmMin,
@@ -761,20 +1181,44 @@ export function generateGCodeProgram(
             });
             rapidLengthMm += rDist;
             estimatedSeconds += rDist / rapidMmSec;
-            curX = p0.x;
-            curY = p0.y;
+            curX = entryPt.x;
+            curY = entryPt.y;
           }
 
           lines.push(
             isMarlin ? `M106 S${Math.round((item.powerPct / 100) * 255)}` : `${laserOnCmd} S${itemSValue}`
           );
 
+          // Optional Lead-In cut move from waste into contour start
+          if (subIdx === 0 && leadIn) {
+            const liIdx = lines.length;
+            lines.push(`G1 ${formatMoveCoords(p0)} F${Math.round(item.speedMmMin)} ; Lead-in`);
+            const liDist = Math.hypot(p0.x - curX, p0.y - curY);
+            segments.push({
+              lineIndex: liIdx,
+              type: item.role,
+              from: { x: curX, y: curY },
+              to: { x: p0.x, y: p0.y },
+              z: curZ,
+              powerPct: item.powerPct,
+              feedMmMin: item.speedMmMin,
+              layerId: layer.id,
+              panelLabel: itemPartLabel,
+              layerName: layer.name,
+            });
+            skipClosureCheckSegIdx.add(segments.length - 1);
+            cutLengthMm += liDist;
+            estimatedSeconds += liDist / itemFeedMmSec;
+            curX = p0.x;
+            curY = p0.y;
+          }
+
           for (let k = 1; k < pts.length; k++) {
             const pk = pts[k];
             const segDist = Math.hypot(pk.x - curX, pk.y - curY);
             const lineIdx = lines.length;
-            const feedToken = k === 1 ? ` F${Math.round(item.speedMmMin)}` : '';
-            lines.push(`G1 X${pk.x.toFixed(3)} Y${pk.y.toFixed(3)}${feedToken}`);
+            const feedToken = k === 1 && !(subIdx === 0 && leadIn) ? ` F${Math.round(item.speedMmMin)}` : '';
+            lines.push(`G1 ${formatMoveCoords(pk)}${feedToken}`);
             segments.push({
               lineIndex: lineIdx,
               type: item.role,
@@ -787,6 +1231,9 @@ export function generateGCodeProgram(
               panelLabel: itemPartLabel,
               layerName: layer.name,
             });
+            if (skipClosureForItem) {
+              skipClosureCheckSegIdx.add(segments.length - 1);
+            }
             cutLengthMm += segDist;
             estimatedSeconds += segDist / itemFeedMmSec;
             curX = pk.x;
@@ -876,7 +1323,12 @@ export function generateGCodeProgram(
       chainEnd = null;
     };
 
-    for (const seg of segments) {
+    for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+      if (skipClosureCheckSegIdx.has(sIdx)) {
+        flushChain();
+        continue;
+      }
+      const seg = segments[sIdx];
       if (seg.type === 'cut') {
         if (!chainStart) {
           chainStart = seg.from;
@@ -894,6 +1346,39 @@ export function generateGCodeProgram(
     flushChain();
   }
 
+  // Compute GRBL trapezoidal acceleration kinematics ($120/$121) + M4 thermal burn intensity
+  const accelMmS2 = 500;
+  let kinematicSeconds = 0;
+  const segDir = (idx: number): Point2D | null => {
+    const s = segments[idx];
+    if (!s || s.type === 'rapid') return null;
+    const dx = s.to.x - s.from.x;
+    const dy = s.to.y - s.from.y;
+    const l = Math.hypot(dx, dy);
+    return l > 1e-4 ? { x: dx / l, y: dy / l } : null;
+  };
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg.type === 'rapid') {
+      const dist = Math.hypot(seg.to.x - seg.from.x, seg.to.y - seg.from.y);
+      kinematicSeconds += dist / rapidMmSec;
+      continue;
+    }
+    const kin = computeTrapezoidalSegmentKinematics(
+      seg.from,
+      seg.to,
+      i > 0 ? segDir(i - 1) : null,
+      i < segments.length - 1 ? segDir(i + 1) : null,
+      seg.feedMmMin,
+      accelMmS2,
+      seg.powerPct,
+      1
+    );
+    seg.effectiveSpeedMmMin = kin.effectiveSpeedMmMin;
+    seg.heatIntensity = kin.heatIntensity;
+    kinematicSeconds += kin.durationSec;
+  }
+
   return {
     lines,
     segments,
@@ -906,6 +1391,12 @@ export function generateGCodeProgram(
     overscanLines,
     rapidSavedMm: Number(rapidSavedMm.toFixed(1)),
     executableLineCount,
+    commonLinesMerged,
+    kerfCompensatedCount,
+    overcutAppliedCount,
+    rotaryEnabled: rotaryActive,
+    cnc25DEnabled,
+    kinematicSeconds: Math.max(1, Math.round(kinematicSeconds)),
   };
 }
 

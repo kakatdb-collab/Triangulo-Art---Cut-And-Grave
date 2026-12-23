@@ -70,6 +70,7 @@ interface ExternalImportModalProps {
   machine?: MachineProfile;
   onClose: () => void;
   onCommitImport: (payload: ExternalImportCommitPayload) => void;
+  onOpenMeshSlicer?: () => void;
 }
 
 const SCALE_PRESETS: Array<{ label: string; factor: number }> = [
@@ -133,6 +134,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
   machine,
   onClose,
   onCommitImport,
+  onOpenMeshSlicer,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -951,6 +953,19 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
             </button>
             {parsed && previewData && (
               <>
+                {onOpenMeshSlicer && /\.(stl|obj|3mf)$/i.test(parsed.name ?? '') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenMeshSlicer();
+                    }}
+                    className="px-3.5 py-1.5 rounded-lg border border-amber-500/50 bg-amber-500/15 text-amber-300 text-xs font-semibold flex items-center gap-1.5 hover:bg-amber-500/25"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    Fatiar em Camadas / Waffle 3D
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => handleCommit('2d')}

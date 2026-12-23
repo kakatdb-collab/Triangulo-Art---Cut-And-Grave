@@ -83,6 +83,7 @@ export const GCodeSimulatorViewport = forwardRef<GCodeSimHandle, GCodeSimulatorV
     const [speedMult, setSpeedMult] = useState(15);
     const [zoom, setZoom] = useState(1);
     const [nowMs, setNowMs] = useState(() => Date.now());
+    const [showHeatMap, setShowHeatMap] = useState(false);
 
     const isLiveCutting = Boolean(machineState?.jobRunning || machineState?.jobPaused);
     const isLivePaused = Boolean(machineState?.jobPaused);
@@ -419,7 +420,15 @@ export const GCodeSimulatorViewport = forwardRef<GCodeSimHandle, GCodeSimulatorV
             ctx.lineWidth = 1;
           } else {
             ctx.setLineDash([]);
-            if (isPartMatch && !done) {
+            if (showHeatMap) {
+              const h = Math.max(0, Math.min(1, seg.heatIntensity ?? 0.5));
+              // Cyan (0) -> Amber (0.5) -> Crimson (1.0)
+              const r = h < 0.5 ? Math.round(56 + (245 - 56) * (h * 2)) : Math.round(245 + (239 - 245) * ((h - 0.5) * 2));
+              const g = h < 0.5 ? Math.round(189 + (158 - 189) * (h * 2)) : Math.round(158 + (68 - 158) * ((h - 0.5) * 2));
+              const b = h < 0.5 ? Math.round(248 + (11 - 248) * (h * 2)) : Math.round(11 + (68 - 11) * ((h - 0.5) * 2));
+              ctx.strokeStyle = done ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},0.35)`;
+              ctx.lineWidth = done ? 2.1 : 1.2;
+            } else if (isPartMatch && !done) {
               // Highlight the exact part currently being cut (pending contour of active part)
               ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
               ctx.lineWidth = 2.0;
@@ -565,6 +574,7 @@ export const GCodeSimulatorViewport = forwardRef<GCodeSimHandle, GCodeSimulatorV
       activePartLabel,
       displaySheetIndex,
       allSheets.length,
+      showHeatMap,
     ]);
 
     const criticalLint = displayProgram.lintIssues.filter((i) => i.severity === 'critical');
@@ -606,6 +616,20 @@ export const GCodeSimulatorViewport = forwardRef<GCodeSimHandle, GCodeSimulatorV
                   Simulação Chapa {displaySheetIndex + 1} de {allSheets.length}
                 </span>
               )}
+
+              <button
+                type="button"
+                onClick={() => setShowHeatMap((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold border transition-colors ${
+                  showHeatMap
+                    ? 'bg-rose-500/20 border-rose-500/60 text-rose-200'
+                    : 'bg-slate-800/50 border-slate-700 text-muted hover:text-ink'
+                }`}
+                title="Exibir risco térmico M4 (ciano → âmbar → vermelho) considerando desaceleração em cantos"
+              >
+                <Flame className="w-3 h-3" />
+                Mapa de Calor M4
+              </button>
 
               {activePartLabel && (
                 <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 font-medium text-[11px] truncate max-w-[260px]">
@@ -678,6 +702,12 @@ export const GCodeSimulatorViewport = forwardRef<GCodeSimHandle, GCodeSimulatorV
                   {formatDuration(timeMetrics.estimatedSec)}
                 </strong>
               </span>
+              {typeof displayProgram.kinematicSeconds === 'number' && displayProgram.kinematicSeconds > 0 && (
+                <span className="inline-flex items-center gap-1 text-rose-300/90" title="Tempo real considerando aceleração GRBL $120/$121">
+                  Real ($120/$121):{' '}
+                  <strong>{formatDuration(displayProgram.kinematicSeconds)}</strong>
+                </span>
+              )}
               <span className="inline-flex items-center gap-1">
                 Restante:{' '}
                 <strong className="text-emerald-300">

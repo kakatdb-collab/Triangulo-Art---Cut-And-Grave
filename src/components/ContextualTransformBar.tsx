@@ -13,18 +13,22 @@ import {
   ClipboardPaste,
   Copy,
   CopyPlus,
+  FileSpreadsheet,
   FileText,
   FlipHorizontal2,
   FlipVertical2,
   Grid2X2,
   Layers2,
+  LayoutGrid,
   Link2,
   Link2Off,
   PanelRight,
   Plus,
+  Ruler,
   Scissors,
   Sparkles,
   SquareDashedBottom,
+  Wrench,
 } from 'lucide-react';
 import { CadPanel, LayerRole } from '../types/cad';
 import { AlignMode, ZOrderAction } from '../engine/cadToolsEngine';
@@ -53,6 +57,10 @@ interface ContextualTransformBarProps {
   onMoveSelectedNumeric: (nextX: number, nextY: number) => void;
   onRotateSelected: (deltaDeg: number) => void;
   onApplyCornerRadius: (radiusMm: number) => void;
+  onTrueShapeNest?: () => void;
+  onOpenSlotResizer?: () => void;
+  onOpenCsvBatch?: () => void;
+  onApplyDogbones?: () => void;
   onOpenProjectInfo: () => void;
   showObjectsPanel: boolean;
   onToggleObjectsPanel: () => void;
@@ -96,6 +104,10 @@ export const ContextualTransformBar: React.FC<ContextualTransformBarProps> = ({
   onMoveSelectedNumeric,
   onRotateSelected,
   onApplyCornerRadius,
+  onTrueShapeNest,
+  onOpenSlotResizer,
+  onOpenCsvBatch,
+  onApplyDogbones,
   onOpenProjectInfo,
   showObjectsPanel,
   onToggleObjectsPanel,
@@ -499,6 +511,50 @@ export const ContextualTransformBar: React.FC<ContextualTransformBarProps> = ({
           <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-mono text-[10px]">
             {selectedPanels.length} sel.
           </span>
+        )}
+        {onTrueShapeNest && (
+          <button
+            type="button"
+            onClick={onTrueShapeNest}
+            className="px-2 py-1 rounded border border-hairline bg-[var(--bg-elevated)] hover:border-emerald-400 text-[11px] flex items-center gap-1 whitespace-nowrap transition-colors"
+            title="True-Shape Nesting (aproveita furos internos e múltiplos ângulos)"
+          >
+            <LayoutGrid className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="hidden lg:inline">True-Shape</span>
+          </button>
+        )}
+        {onOpenSlotResizer && (
+          <button
+            type="button"
+            onClick={onOpenSlotResizer}
+            className="px-2 py-1 rounded border border-hairline bg-[var(--bg-elevated)] hover:border-sky-400 text-[11px] flex items-center gap-1 whitespace-nowrap transition-colors"
+            title="Redimensionar furos, rasgos e abas para outra espessura de chapa (mm)"
+          >
+            <Ruler className="w-3.5 h-3.5 text-sky-400" />
+            <span className="hidden lg:inline">Encaixes</span>
+          </button>
+        )}
+        {onOpenCsvBatch && (
+          <button
+            type="button"
+            onClick={onOpenCsvBatch}
+            className="px-2 py-1 rounded border border-hairline bg-[var(--bg-elevated)] hover:border-amber-400 text-[11px] flex items-center gap-1 whitespace-nowrap transition-colors"
+            title="Produção em Lote com dados variáveis (CSV / lista de nomes)"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-amber-400" />
+            <span className="hidden lg:inline">CSV</span>
+          </button>
+        )}
+        {onApplyDogbones && hasSel && (
+          <button
+            type="button"
+            onClick={onApplyDogbones}
+            className="px-2 py-1 rounded border border-hairline bg-[var(--bg-elevated)] hover:border-purple-400 text-[11px] flex items-center gap-1 whitespace-nowrap transition-colors"
+            title="Inserir alívios Dogbone CNC nos cantos internos 90° da peça selecionada"
+          >
+            <Wrench className="w-3.5 h-3.5 text-purple-400" />
+            <span className="hidden xl:inline">Dogbones</span>
+          </button>
         )}
         <button
           type="button"

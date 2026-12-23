@@ -307,34 +307,40 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({
     (!replayMode ? liveCutMeta?.activeLayerName : undefined) || activeSegment?.layerName || undefined;
 
   const headPos = useMemo(() => {
-    if (!replayMode && liveTelemetry && liveTelemetry.jobRunning) {
-      const validWpos =
-        Number.isFinite(liveTelemetry.wposX) &&
-        Number.isFinite(liveTelemetry.wposY) &&
-        (Math.abs(liveTelemetry.wposX) > 0.05 || Math.abs(liveTelemetry.wposY) > 0.05);
-      if (validWpos) {
-        return {
-          x: liveTelemetry.wposX,
-          y: liveTelemetry.wposY,
-          firing:
-            liveTelemetry.liveSpindleS > 0 || (activeSegment ? activeSegment.type !== 'rapid' : false),
-        };
-      }
+    if (activeSegment) {
+      const total = toolpath.segments.length;
+      const frac = activeIdx >= total ? 1 : Math.max(0, Math.min(1, activeProgressFloat - activeIdx));
+      return {
+        x: activeSegment.fromX + (activeSegment.toX - activeSegment.fromX) * frac,
+        y: activeSegment.fromY + (activeSegment.toY - activeSegment.fromY) * frac,
+        firing:
+          activeIdx < total &&
+          (activeSegment.type !== 'rapid' ||
+            Boolean(!replayMode && liveTelemetry && liveTelemetry.liveSpindleS > 0)),
+      };
     }
-    if (!activeSegment) {
-      if (liveTelemetry) {
-        return { x: liveTelemetry.wposX, y: liveTelemetry.wposY, firing: liveTelemetry.liveSpindleS > 0 };
-      }
-      return { x: 0, y: 0, firing: false };
+    if (liveTelemetry) {
+      return {
+        x: Number.isFinite(liveTelemetry.wposX) ? liveTelemetry.wposX : 0,
+        y: Number.isFinite(liveTelemetry.wposY) ? liveTelemetry.wposY : 0,
+        firing: liveTelemetry.liveSpindleS > 0,
+      };
     }
-    const total = toolpath.segments.length;
-    const frac = activeIdx >= total ? 1 : Math.max(0, Math.min(1, activeProgressFloat - activeIdx));
-    return {
-      x: activeSegment.fromX + (activeSegment.toX - activeSegment.fromX) * frac,
-      y: activeSegment.fromY + (activeSegment.toY - activeSegment.fromY) * frac,
-      firing: activeSegment.type !== 'rapid' && activeIdx < total,
-    };
+    return { x: 0, y: 0, firing: false };
   }, [replayMode, liveTelemetry, activeSegment, activeIdx, activeProgressFloat, toolpath.segments.length]);
+
+  const droDisplayPos = useMemo(() => {
+    if (
+      !replayMode &&
+      liveTelemetry &&
+      liveTelemetry.jobRunning &&
+      Number.isFinite(liveTelemetry.wposX) &&
+      Number.isFinite(liveTelemetry.wposY)
+    ) {
+      return { x: liveTelemetry.wposX, y: liveTelemetry.wposY };
+    }
+    return { x: headPos.x, y: headPos.y };
+  }, [replayMode, liveTelemetry, headPos.x, headPos.y]);
 
   // Draw live cutting simulation canvas
   useEffect(() => {
@@ -418,43 +424,104 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({
       let partMaxX = -Infinity;
       let partMaxY = -Infinity;
 
-      for (let i = 0; i < segs.length; i++) {
-        const seg = segs[i];
-        if (seg.type === 'rapid' && !showRapids) continue;
-
-        const done = i < cutIdx;
-        const isActivePart = Boolean(currentPart) && seg.partLabel === currentPart && seg.type !== 'rapid';
-        if (isActivePart) {
-          partMinX = Math.min(partMinX, seg.fromX, seg.toX);
-          partMinY = Math.min(partMinY, seg.fromY, seg.toY);
-          partMaxX = Math.max(partMaxX, seg.fromX, seg.toX);
-          partMaxY = Math.max(partMaxY, seg.fromY, seg.toY);
-        }
-
-        ctx.beginPath();
-        ctx.moveTo(toX(seg.fromX), toY(seg.fromY));
-        ctx.lineTo(toX(seg.toX), toY(seg.toY));
-
-        if (seg.type === 'rapid') {
+      if (segs.length > 3500) {
+        // High-performance batched rendering for dense wood photo rasters (>3500 segments)
+        if (showRapids) {
           ctx.setLineDash([3, 4]);
-          ctx.strokeStyle = done ? 'rgba(148,163,184,0.28)' : 'rgba(148,163,184,0.12)';
-          ctx.lineWidth = 0.9;
-        } else {
-          ctx.setLineDash([]);
-          if (isActivePart && !done) {
-            ctx.strokeStyle = 'rgba(56, 189, 248, 0.8)';
-            ctx.lineWidth = 2.1;
-          } else if (done) {
-            ctx.strokeStyle = isActivePart ? '#fb923c' : seg.type === 'cut' ? '#f43f5e' : '#38bdf8';
-            ctx.lineWidth = isActivePart ? 2.5 : seg.type === 'cut' ? 2.1 : 1.5;
-          } else {
-            ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
-            ctx.lineWidth = 1.05;
+          ctx.strokeStyle = 'rgba(148,163,184,0.16)';
+          ctx.lineWidth = 0.8;
+          ctx.beginPath();
+          for (let i = 0; i < segs.length; i++) {
+            const seg = segs[i];
+            if (seg.type !== 'rapid') continue;
+            ctx.moveTo(toX(seg.fromX), toY(seg.fromY));
+            ctx.lineTo(toX(seg.toX), toY(seg.toY));
+          }
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+
+        // Pending (all non-rapid >= cutIdx)
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        for (let i = Math.max(0, cutIdx); i < segs.length; i++) {
+          const seg = segs[i];
+          if (seg.type === 'rapid') continue;
+          ctx.moveTo(toX(seg.fromX), toY(seg.fromY));
+          ctx.lineTo(toX(seg.toX), toY(seg.toY));
+          if (currentPart && seg.partLabel === currentPart) {
+            partMinX = Math.min(partMinX, seg.fromX, seg.toX);
+            partMinY = Math.min(partMinY, seg.fromY, seg.toY);
+            partMaxX = Math.max(partMaxX, seg.fromX, seg.toX);
+            partMaxY = Math.max(partMaxY, seg.fromY, seg.toY);
           }
         }
         ctx.stroke();
+
+        // Done engrave
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        const doneEnd = Math.min(cutIdx, segs.length);
+        for (let i = 0; i < doneEnd; i++) {
+          const seg = segs[i];
+          if (seg.type !== 'engrave') continue;
+          ctx.moveTo(toX(seg.fromX), toY(seg.fromY));
+          ctx.lineTo(toX(seg.toX), toY(seg.toY));
+        }
+        ctx.stroke();
+
+        // Done cut
+        ctx.strokeStyle = '#f43f5e';
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        for (let i = 0; i < doneEnd; i++) {
+          const seg = segs[i];
+          if (seg.type !== 'cut') continue;
+          ctx.moveTo(toX(seg.fromX), toY(seg.fromY));
+          ctx.lineTo(toX(seg.toX), toY(seg.toY));
+        }
+        ctx.stroke();
+      } else {
+        for (let i = 0; i < segs.length; i++) {
+          const seg = segs[i];
+          if (seg.type === 'rapid' && !showRapids) continue;
+
+          const done = i < cutIdx;
+          const isActivePart = Boolean(currentPart) && seg.partLabel === currentPart && seg.type !== 'rapid';
+          if (isActivePart) {
+            partMinX = Math.min(partMinX, seg.fromX, seg.toX);
+            partMinY = Math.min(partMinY, seg.fromY, seg.toY);
+            partMaxX = Math.max(partMaxX, seg.fromX, seg.toX);
+            partMaxY = Math.max(partMaxY, seg.fromY, seg.toY);
+          }
+
+          ctx.beginPath();
+          ctx.moveTo(toX(seg.fromX), toY(seg.fromY));
+          ctx.lineTo(toX(seg.toX), toY(seg.toY));
+
+          if (seg.type === 'rapid') {
+            ctx.setLineDash([3, 4]);
+            ctx.strokeStyle = done ? 'rgba(148,163,184,0.28)' : 'rgba(148,163,184,0.12)';
+            ctx.lineWidth = 0.9;
+          } else {
+            ctx.setLineDash([]);
+            if (isActivePart && !done) {
+              ctx.strokeStyle = 'rgba(56, 189, 248, 0.8)';
+              ctx.lineWidth = 2.1;
+            } else if (done) {
+              ctx.strokeStyle = isActivePart ? '#fb923c' : seg.type === 'cut' ? '#f43f5e' : '#38bdf8';
+              ctx.lineWidth = isActivePart ? 2.5 : seg.type === 'cut' ? 2.1 : 1.5;
+            } else {
+              ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
+              ctx.lineWidth = 1.05;
+            }
+          }
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
       }
-      ctx.setLineDash([]);
 
       if (currentPart && Number.isFinite(partMinX) && partMaxX > partMinX && partMaxY > partMinY) {
         const bx = toX(partMinX) - 4;
@@ -725,7 +792,7 @@ export const IphoneLiveCutSim: React.FC<IphoneLiveCutSimProps> = ({
         {/* Bottom Live Coordinates & Active Part/G-Code Line */}
         <div className="absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/85 border border-slate-800/90 backdrop-blur-sm text-[10px] font-mono">
           <span className="text-emerald-300 font-semibold shrink-0 tabular-nums">
-            X:{headPos.x.toFixed(1)} Y:{headPos.y.toFixed(1)} mm
+            X:{droDisplayPos.x.toFixed(1)} Y:{droDisplayPos.y.toFixed(1)} mm
           </span>
           <span className="text-slate-300 truncate">
             {activePartLabel

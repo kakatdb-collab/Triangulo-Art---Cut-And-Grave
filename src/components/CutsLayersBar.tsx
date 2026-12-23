@@ -151,186 +151,280 @@ export const CutsLayersBar: React.FC<CutsLayersBarProps> = ({
           </thead>
           <tbody className="divide-y divide-[var(--border-hairline)] font-mono tabular-nums text-[11px]">
             {sorted.map((layer, idx) => (
-              <tr key={layer.id} className="hover:bg-white/[0.02]">
-                <td className="py-1.5 pr-2 font-sans font-medium whitespace-nowrap">
-                  <span className="inline-flex items-center gap-2">
-                    <span className="px-1 py-0.2 rounded bg-white/5 border border-hairline font-mono text-[9px] text-muted">
-                      {idx + 1}º
+              <React.Fragment key={layer.id}>
+                <tr className="hover:bg-white/[0.02]">
+                  <td className="py-1.5 pr-2 font-sans font-medium whitespace-nowrap">
+                    <span className="inline-flex items-center gap-2">
+                      <span className="px-1 py-0.2 rounded bg-white/5 border border-hairline font-mono text-[9px] text-muted">
+                        {idx + 1}º
+                      </span>
+                      <span
+                        className="w-2.5 h-2.5 rounded-sm shrink-0"
+                        style={{ backgroundColor: layer.color }}
+                      />
+                      {layer.name}
                     </span>
-                    <span
-                      className="w-2.5 h-2.5 rounded-sm shrink-0"
-                      style={{ backgroundColor: layer.color }}
+                  </td>
+                  <td className="py-1 px-1.5 text-center">
+                    <button
+                      type="button"
+                      onClick={() => onUpdateLayer(layer.id, { visible: !layer.visible })}
+                      className="p-1 rounded hover:bg-white/10 text-muted"
+                      title="Mostrar/ocultar no canvas"
+                    >
+                      {layer.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5 opacity-40" />}
+                    </button>
+                  </td>
+                  <td className="py-1 px-1.5 text-center">
+                    <input
+                      type="checkbox"
+                      checked={layer.enabled}
+                      onChange={(e) => onUpdateLayer(layer.id, { enabled: e.target.checked })}
+                      className="accent-[var(--accent)]"
                     />
-                    {layer.name}
-                  </span>
-                </td>
-                <td className="py-1 px-1.5 text-center">
-                  <button
-                    type="button"
-                    onClick={() => onUpdateLayer(layer.id, { visible: !layer.visible })}
-                    className="p-1 rounded hover:bg-white/10 text-muted"
-                    title="Mostrar/ocultar no canvas"
-                  >
-                    {layer.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5 opacity-40" />}
-                  </button>
-                </td>
-                <td className="py-1 px-1.5 text-center">
-                  <input
-                    type="checkbox"
-                    checked={layer.enabled}
-                    onChange={(e) => onUpdateLayer(layer.id, { enabled: e.target.checked })}
-                    className="accent-[var(--accent)]"
-                  />
-                </td>
-                <td className="py-1 px-1.5 text-right">
-                  <input
-                    type="number"
-                    min={20}
-                    max={12000}
-                    step={20}
-                    value={layer.speedMmMin}
-                    onChange={(e) =>
-                      onUpdateLayer(layer.id, { speedMmMin: Math.max(20, Number(e.target.value) || 200) })
-                    }
-                    className="w-16 px-1.5 py-0.5 rounded border border-hairline surface-elevated text-right"
-                  />
-                </td>
-                <td className="py-1 px-1.5 text-right">
-                  <input
-                    type="number"
-                    min={1}
-                    max={100}
-                    value={layer.powerPct}
-                    onChange={(e) =>
-                      onUpdateLayer(layer.id, {
-                        powerPct: Math.max(1, Math.min(100, Number(e.target.value) || 50)),
-                      })
-                    }
-                    className="w-14 px-1.5 py-0.5 rounded border border-hairline surface-elevated text-right"
-                  />
-                </td>
-                <td className="py-1 px-1.5 text-right">
-                  <input
-                    type="number"
-                    min={1}
-                    max={12}
-                    value={layer.passes}
-                    onChange={(e) =>
-                      onUpdateLayer(layer.id, {
-                        passes: Math.max(1, Math.min(12, Number(e.target.value) || 1)),
-                      })
-                    }
-                    className="w-11 px-1.5 py-0.5 rounded border border-hairline surface-elevated text-right"
-                  />
-                </td>
-                <td className="py-1 px-1.5 text-right">
-                  <input
-                    type="number"
-                    min={-10}
-                    max={5}
-                    step={0.5}
-                    disabled={machine.zTravelMm === 0}
-                    value={layer.zStepMm}
-                    onChange={(e) =>
-                      onUpdateLayer(layer.id, { zStepMm: Number(e.target.value) || 0 })
-                    }
-                    title="Descida do eixo Z a cada passe"
-                    className="w-14 px-1.5 py-0.5 rounded border border-hairline surface-elevated text-right disabled:opacity-35"
-                  />
-                </td>
-                <td className="py-1 px-1.5 whitespace-nowrap">
-                  {layer.role === 'cut' ? (
-                    <div className="inline-flex items-center gap-1.5">
-                      <label
-                        className="inline-flex items-center gap-1 cursor-pointer font-sans text-[10px] text-muted"
-                        title="Pontes de retenção (Tabs/Bridges): mantém peças pequenas presas na chapa durante o corte"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={Boolean(layer.tabsEnabled)}
-                          onChange={(e) =>
-                            onUpdateLayer(layer.id, {
-                              tabsEnabled: e.target.checked,
-                              tabsCount: layer.tabsCount ?? 4,
-                              tabWidthMm: layer.tabWidthMm ?? 1.5,
-                            })
-                          }
-                          className="accent-[var(--accent)]"
-                        />
-                        <span>Tabs</span>
-                      </label>
-                      {layer.tabsEnabled && (
-                        <>
+                  </td>
+                  <td className="py-1 px-1.5 text-right">
+                    <input
+                      type="number"
+                      min={20}
+                      max={12000}
+                      step={20}
+                      value={layer.speedMmMin}
+                      onChange={(e) =>
+                        onUpdateLayer(layer.id, { speedMmMin: Math.max(20, Number(e.target.value) || 200) })
+                      }
+                      className="w-16 px-1.5 py-0.5 rounded border border-hairline surface-elevated text-right"
+                    />
+                  </td>
+                  <td className="py-1 px-1.5 text-right">
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={layer.powerPct}
+                      onChange={(e) =>
+                        onUpdateLayer(layer.id, {
+                          powerPct: Math.max(1, Math.min(100, Number(e.target.value) || 50)),
+                        })
+                      }
+                      className="w-14 px-1.5 py-0.5 rounded border border-hairline surface-elevated text-right"
+                    />
+                  </td>
+                  <td className="py-1 px-1.5 text-right">
+                    <input
+                      type="number"
+                      min={1}
+                      max={12}
+                      value={layer.passes}
+                      onChange={(e) =>
+                        onUpdateLayer(layer.id, {
+                          passes: Math.max(1, Math.min(12, Number(e.target.value) || 1)),
+                        })
+                      }
+                      className="w-11 px-1.5 py-0.5 rounded border border-hairline surface-elevated text-right"
+                    />
+                  </td>
+                  <td className="py-1 px-1.5 text-right">
+                    <input
+                      type="number"
+                      min={-10}
+                      max={5}
+                      step={0.5}
+                      disabled={machine.zTravelMm === 0}
+                      value={layer.zStepMm}
+                      onChange={(e) =>
+                        onUpdateLayer(layer.id, { zStepMm: Number(e.target.value) || 0 })
+                      }
+                      title="Descida do eixo Z a cada passe"
+                      className="w-14 px-1.5 py-0.5 rounded border border-hairline surface-elevated text-right disabled:opacity-35"
+                    />
+                  </td>
+                  <td className="py-1 px-1.5 whitespace-nowrap">
+                    {layer.role === 'cut' ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <label
+                          className="inline-flex items-center gap-1 cursor-pointer font-sans text-[10px] text-muted"
+                          title="Pontes de retenção (Tabs/Bridges): mantém peças pequenas presas na chapa durante o corte"
+                        >
                           <input
-                            type="number"
-                            min={2}
-                            max={12}
-                            value={layer.tabsCount ?? 4}
+                            type="checkbox"
+                            checked={Boolean(layer.tabsEnabled)}
                             onChange={(e) =>
                               onUpdateLayer(layer.id, {
-                                tabsCount: Math.max(2, Math.min(12, Number(e.target.value) || 4)),
+                                tabsEnabled: e.target.checked,
+                                tabsCount: layer.tabsCount ?? 4,
+                                tabWidthMm: layer.tabWidthMm ?? 1.5,
                               })
                             }
-                            title="Quantidade de pontes por contorno externo"
-                            className="w-10 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
+                            className="accent-[var(--accent)]"
                           />
-                          <span className="text-[9px] text-subtle">×</span>
+                          <span>Tabs</span>
+                        </label>
+                        {layer.tabsEnabled && (
+                          <>
+                            <input
+                              type="number"
+                              min={2}
+                              max={12}
+                              value={layer.tabsCount ?? 4}
+                              onChange={(e) =>
+                                onUpdateLayer(layer.id, {
+                                  tabsCount: Math.max(2, Math.min(12, Number(e.target.value) || 4)),
+                                })
+                              }
+                              title="Quantidade de pontes por contorno externo"
+                              className="w-10 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
+                            />
+                            <span className="text-[9px] text-subtle">×</span>
+                            <input
+                              type="number"
+                              min={0.6}
+                              max={5}
+                              step={0.2}
+                              value={layer.tabWidthMm ?? 1.5}
+                              onChange={(e) =>
+                                onUpdateLayer(layer.id, {
+                                  tabWidthMm: Math.max(0.6, Math.min(5, Number(e.target.value) || 1.5)),
+                                })
+                              }
+                              title="Largura de cada ponte em mm"
+                              className="w-12 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
+                            />
+                            <span className="text-[9px] text-subtle">mm</span>
+                          </>
+                        )}
+                        <label
+                          className="inline-flex items-center gap-1 cursor-pointer font-sans text-[10px] text-sky-300/90 ml-1"
+                          title="Compensação direcional de kerf (externos +kerf/2; rasgos estruturais protegidos)"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(layer.applyKerfOffset)}
+                            onChange={(e) =>
+                              onUpdateLayer(layer.id, { applyKerfOffset: e.target.checked })
+                            }
+                            className="accent-sky-400"
+                          />
+                          <span>Kerf</span>
+                        </label>
+                        <label
+                          className="inline-flex items-center gap-1 cursor-pointer font-sans text-[10px] text-emerald-300/90"
+                          title="Corte de linha comum: remove arestas compartilhadas entre peças encostadas"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(layer.commonLineCutting)}
+                            onChange={(e) =>
+                              onUpdateLayer(layer.id, { commonLineCutting: e.target.checked })
+                            }
+                            className="accent-emerald-400"
+                          />
+                          <span>Comum</span>
+                        </label>
+                        <span className="inline-flex items-center gap-0.5 font-sans text-[9.5px] text-muted" title="Lead-in em mm (entrada fora da peça)">
+                          LI
                           <input
                             type="number"
-                            min={0.6}
+                            min={0}
                             max={5}
                             step={0.2}
-                            value={layer.tabWidthMm ?? 1.5}
+                            value={layer.leadInMm ?? 0}
                             onChange={(e) =>
                               onUpdateLayer(layer.id, {
-                                tabWidthMm: Math.max(0.6, Math.min(5, Number(e.target.value) || 1.5)),
+                                leadInMm: Math.max(0, Math.min(5, Number(e.target.value) || 0)),
                               })
                             }
-                            title="Largura de cada ponte em mm"
-                            className="w-12 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
+                            className="w-10 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
                           />
-                          <span className="text-[9px] text-subtle">mm</span>
-                        </>
-                      )}
-                    </div>
-                  ) : layer.role === 'engrave' ? (
-                    <div
-                      className="inline-flex items-center gap-1"
-                      title="Overscan: rampa de aceleração com laser apagado nas bordas para fotos sem bordas queimadas"
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 font-sans text-[9.5px] text-muted" title="Overcut em mm (avanço extra p/ destacar MDF fibroso)">
+                          OC
+                          <input
+                            type="number"
+                            min={0}
+                            max={2.5}
+                            step={0.1}
+                            value={layer.overcutMm ?? 0}
+                            onChange={(e) =>
+                              onUpdateLayer(layer.id, {
+                                overcutMm: Math.max(0, Math.min(2.5, Number(e.target.value) || 0)),
+                              })
+                            }
+                            className="w-10 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
+                          />
+                        </span>
+                        {machine.equipmentType === 'cnc-spindle' && (
+                          <span className="inline-flex items-center gap-1 ml-1 font-sans text-[9.5px] text-purple-300">
+                            <select
+                              value={layer.cncOperation ?? 'profile'}
+                              onChange={(e) =>
+                                onUpdateLayer(layer.id, {
+                                  cncOperation: e.target.value as CutLayerConfig['cncOperation'],
+                                })
+                              }
+                              className="px-1 py-0.5 rounded border border-hairline surface-elevated text-[10px]"
+                              title="Operação CNC 2.5D"
+                            >
+                              <option value="profile">Perfil</option>
+                              <option value="pocket">Bolso (Pocket)</option>
+                            </select>
+                            Ø
+                            <input
+                              type="number"
+                              min={0.5}
+                              max={12.7}
+                              step={0.25}
+                              value={layer.toolDiameterMm ?? 3.175}
+                              onChange={(e) =>
+                                onUpdateLayer(layer.id, {
+                                  toolDiameterMm: Math.max(0.5, Number(e.target.value) || 3.175),
+                                })
+                              }
+                              className="w-12 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
+                              title="Diâmetro da fresa (mm)"
+                            />
+                          </span>
+                        )}
+                      </div>
+                    ) : layer.role === 'engrave' ? (
+                      <div
+                        className="inline-flex items-center gap-1"
+                        title="Overscan: rampa de aceleração com laser apagado nas bordas para fotos sem bordas queimadas"
+                      >
+                        <span className="font-sans text-[10px] text-muted">Overscan</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={6}
+                          step={0.5}
+                          value={layer.overscanMm ?? 2.5}
+                          onChange={(e) =>
+                            onUpdateLayer(layer.id, {
+                              overscanMm: Math.max(0, Math.min(6, Number(e.target.value) || 0)),
+                            })
+                          }
+                          className="w-12 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
+                        />
+                        <span className="text-[9px] text-subtle">mm</span>
+                      </div>
+                    ) : (
+                      <span className="font-sans text-[10px] text-subtle">G0 Otimizado</span>
+                    )}
+                  </td>
+                  <td className="py-1 pl-1.5 text-center">
+                    <button
+                      type="button"
+                      onClick={() => onUpdateLayer(layer.id, { airAssist: !layer.airAssist })}
+                      className={`p-1 rounded transition-colors ${
+                        layer.airAssist ? 'text-[var(--accent)]' : 'text-subtle opacity-45'
+                      }`}
+                      title="Ativar/Desativar Air Assist (M8/M9)"
                     >
-                      <span className="font-sans text-[10px] text-muted">Overscan</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={6}
-                        step={0.5}
-                        value={layer.overscanMm ?? 2.5}
-                        onChange={(e) =>
-                          onUpdateLayer(layer.id, {
-                            overscanMm: Math.max(0, Math.min(6, Number(e.target.value) || 0)),
-                          })
-                        }
-                        className="w-12 px-1 py-0.5 rounded border border-hairline surface-elevated text-right text-[10px]"
-                      />
-                      <span className="text-[9px] text-subtle">mm</span>
-                    </div>
-                  ) : (
-                    <span className="font-sans text-[10px] text-subtle">G0 Otimizado</span>
-                  )}
-                </td>
-                <td className="py-1 pl-1.5 text-center">
-                  <button
-                    type="button"
-                    onClick={() => onUpdateLayer(layer.id, { airAssist: !layer.airAssist })}
-                    className={`p-1 rounded transition-colors ${
-                      layer.airAssist ? 'text-[var(--accent)]' : 'text-subtle opacity-45'
-                    }`}
-                    title="Ativar/Desativar Air Assist (M8/M9)"
-                  >
-                    <Wind className="w-3.5 h-3.5" />
-                  </button>
-                </td>
-              </tr>
+                      <Wind className="w-3.5 h-3.5" />
+                    </button>
+                  </td>
+                </tr>
+              </React.Fragment>
             ))}
           </tbody>
         </table>

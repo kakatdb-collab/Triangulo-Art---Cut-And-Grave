@@ -46,6 +46,7 @@ import {
   RemoteCameraCommand,
   RemoteCutStation,
   RemoteLiveFeedDoc,
+  ScrapFreeZone,
   SheetConfig,
   WebcamSheetCalibration,
   WebcamSheetQuad,
@@ -60,6 +61,11 @@ import {
 } from '../engine/webcamHomography';
 import { buildTextElementPaths } from '../engine/vectorFont';
 import { buildArtworkElementPaths } from '../engine/artworkEngine';
+import {
+  detectRegistrationMarksFromImageData,
+  detectScrapFreeZonesFromImageData,
+  generateRegistrationSheetSvg,
+} from '../engine/printCutScrapEngine';
 
 interface WebcamStudioViewportProps {
   webcamActive: boolean;
@@ -102,6 +108,7 @@ interface WebcamStudioViewportProps {
   onRunFrame: (mode?: LaserFrameMode) => void;
   onStopFrame: () => void;
   onBackToCad: () => void;
+  onNestIntoScrapZones?: (zones: ScrapFreeZone[]) => void;
 }
 
 type CornerKey = keyof WebcamSheetQuad;
@@ -239,6 +246,7 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
   onRunFrame,
   onStopFrame,
   onBackToCad,
+  onNestIntoScrapZones,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -250,6 +258,7 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
 
   const [useDemoBed, setUseDemoBed] = useState(false);
   const [detectMessage, setDetectMessage] = useState<string | null>(null);
+  const [scrapZones, setScrapZones] = useState<ScrapFreeZone[]>([]);
   const [nudgeStepMm, setNudgeStepMm] = useState<1 | 5>(5);
   const [draggingHandle, setDraggingHandle] = useState<ActivePinHandle | null>(null);
   const [draggingProject, setDraggingProject] = useState(false);
@@ -1002,6 +1011,41 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
         }
       }
 
+      // 5b) Draw detected Scrap-Free Zones (Modo Retalho)
+      if (scrapZones.length > 0 && homographyPair) {
+        scrapZones.forEach((z, idx) => {
+          const p0 = sheetToCanvas(z.x, z.y);
+          const p1 = sheetToCanvas(z.x + z.widthMm, z.y);
+          const p2 = sheetToCanvas(z.x + z.widthMm, z.y + z.heightMm);
+          const p3 = sheetToCanvas(z.x, z.y + z.heightMm);
+          if (!p0 || !p1 || !p2 || !p3) return;
+          ctx.save();
+          ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+          ctx.strokeStyle = '#34d399';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([6, 4]);
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.lineTo(p3.x, p3.y);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.setLineDash([]);
+          const lbl = `Retalho #${idx + 1} (${Math.round(z.widthMm)}×${Math.round(z.heightMm)}mm)`;
+          ctx.font = 'bold 10px ui-monospace, SFMono-Regular, monospace';
+          const cx = (p0.x + p2.x) * 0.5;
+          const cy = (p0.y + p2.y) * 0.5;
+          ctx.textAlign = 'center';
+          ctx.fillStyle = '#022c22';
+          ctx.fillRect(cx - ctx.measureText(lbl).width * 0.5 - 5, cy - 8, ctx.measureText(lbl).width + 10, 16);
+          ctx.fillStyle = '#6ee7b7';
+          ctx.fillText(lbl, cx, cy + 3);
+          ctx.restore();
+        });
+      }
+
       // 6) Draw Interactive 8-Point Pinning Frame (4 Corner Pins + 4 Side Midpoint Pins) for Active Quad
       if (!calibration.lockCorners) {
         const activeQuad =
@@ -1163,6 +1207,7 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
     homographyPair,
     bedHomographyPair,
     boundsAnalysis,
+    scrapZones,
     layerColorByRole,
     effectiveWpos,
     effectiveLaserRunning,
@@ -1978,6 +2023,110 @@ export const WebcamStudioViewport: React.FC<WebcamStudioViewportProps> = ({
               >
                 Redefinir {calibrationTarget === 'bed' ? 'Mesa' : 'Chapa'}
               </button>
+            </div>
+
+            {/* Print & Cut (4 Marcas) + Modo Retalho */}
+            <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
+                Print & Cut (4 Miras) & Modo Retalho
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const svg = generateRegistrationSheetSvg(panels, sheetConfig);
+                    const blob = new Blob([svg], { type: 'image/svg+xml' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'folha_print_cut_4_miras.svg';
+                    a.click();
+                    URL.revokeObjectURL(url);
+                    setDetectMessage('Folha SVG com 4 miras de registro baixada.');
+                  }}
+                  className="py-1.5 px-2 rounded-lg text-[10.5px] font-medium border border-sky-500/40 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20"
+                >
+                  Baixar Folha 4 Miras
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const src = transformedCanvasRef.current;
+                    if (!src || src.width < 40 || src.height < 40) {
+                      setDetectMessage('Ative a câmera ou carregue uma foto primeiro.');
+                      return;
+                    }
+                    const ctx = src.getContext('2d');
+                    if (!ctx) return;
+                    const img = ctx.getImageData(0, 0, src.width, src.height);
+                    const res = detectRegistrationMarksFromImageData(img.data, src.width, src.height);
+                    setDetectMessage(res.message);
+                    if (res.found && res.cornersPx.length === 4) {
+                      onChangeCalibration({
+                        corners: {
+                          topLeft: { x: res.cornersPx[0].x / src.width, y: res.cornersPx[0].y / src.height },
+                          topRight: { x: res.cornersPx[1].x / src.width, y: res.cornersPx[1].y / src.height },
+                          bottomRight: { x: res.cornersPx[2].x / src.width, y: res.cornersPx[2].y / src.height },
+                          bottomLeft: { x: res.cornersPx[3].x / src.width, y: res.cornersPx[3].y / src.height },
+                        },
+                        detected: true,
+                        detectionConfidence: res.confidencePct,
+                      });
+                    }
+                  }}
+                  className="py-1.5 px-2 rounded-lg text-[10.5px] font-medium border border-cyan-500/40 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20"
+                >
+                  Detectar 4 Miras
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const src = transformedCanvasRef.current;
+                  if (!src || src.width < 40 || src.height < 40) {
+                    setDetectMessage('Ative a câmera ou carregue uma foto para detectar retalhos.');
+                    return;
+                  }
+                  const ctx = src.getContext('2d');
+                  if (!ctx) return;
+                  const img = ctx.getImageData(0, 0, src.width, src.height);
+                  const zones = detectScrapFreeZonesFromImageData(
+                    img.data,
+                    src.width,
+                    src.height,
+                    sheetConfig.widthMm,
+                    sheetConfig.heightMm
+                  );
+                  setScrapZones(zones);
+                  setDetectMessage(
+                    zones.length > 0
+                      ? `${zones.length} zona(s) de retalho livre detectada(s) em verde.`
+                      : 'Nenhum retalho contínuo encontrado nesta iluminação.'
+                  );
+                }}
+                className="w-full py-1.5 px-2 rounded-lg text-[10.5px] font-semibold border border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+              >
+                Detectar Retalhos Livres
+              </button>
+              {scrapZones.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[10px] font-mono text-emerald-300">
+                    {scrapZones.length} zona(s): {scrapZones.slice(0, 2).map((z) => `${Math.round(z.widthMm)}×${Math.round(z.heightMm)}mm`).join(', ')}
+                  </div>
+                  {onNestIntoScrapZones && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onNestIntoScrapZones(scrapZones);
+                        setDetectMessage('Peças reorganizadas nos retalhos livres!');
+                      }}
+                      className="w-full py-1.5 px-2 rounded-lg bg-emerald-600 text-white text-[10.5px] font-semibold hover:bg-emerald-500"
+                    >
+                      Encaixar Projeto nos Retalhos
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-1.5">
